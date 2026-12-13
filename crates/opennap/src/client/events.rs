@@ -1,0 +1,330 @@
+//! Replies and events of a client session.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_util::Stream;
+use tokio::sync::mpsc;
+
+use crate::error::Error;
+use crate::proto::{ChannelMember, ServerMsg, ShareFile, Stats, Text, Whois};
+use crate::proto::{Level, LinkSpeed};
+
+/// Why a session ended.
+#[derive(Debug)]
+pub enum Disconnect {
+    /// [`Client::shutdown`](super::Client::shutdown) was called or every handle was dropped.
+    Shutdown,
+    /// The server closed the connection.
+    PeerClosed,
+    /// A protocol, timeout or socket error ended the session.
+    Error(Error),
+}
+
+/// The files of a user, from either kind of browse (07 §5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Browse {
+    /// The browsed user.
+    pub nick: Text,
+    /// The share listing.
+    pub files: Vec<ShareFile>,
+    /// The user's address when the server told (`213`, server relayed browse only).
+    pub ip: Option<Ipv4Addr>,
+    /// False when the server reported the user as not online (`210` before `213`).
+    pub online: bool,
+}
+
+/// The answer to a whois (07 §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhoisReply {
+    /// `604`: the user is online.
+    Online(Box<Whois>),
+    /// `605`: a registered user that is offline.
+    Offline {
+        /// Nick.
+        nick: Text,
+        /// Level.
+        level: Level,
+        /// Unix time of the last login.
+        last_seen: u64,
+    },
+}
+
+/// The result of joining a channel: the member list sent after `405` (07 §7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelJoin {
+    /// Channel, as the server spells it.
+    pub channel: Text,
+    /// Members including yourself.
+    pub members: Vec<ChannelMember>,
+}
+
+/// Something that happened in a channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelEvent {
+    /// `405`: you are in.
+    Joined(Text),
+    /// `401`: you left.
+    Parted(Text),
+    /// `406`: somebody joined.
+    UserJoined(ChannelMember),
+    /// `407`: somebody left.
+    UserLeft(ChannelMember),
+    /// `408`: one entry of the member list sent after joining.
+    Member(ChannelMember),
+    /// `409`: end of that list.
+    MembersEnd(Text),
+    /// `410`: the topic.
+    Topic {
+        /// Channel.
+        channel: Text,
+        /// Topic.
+        topic: Text,
+    },
+    /// `403`: public message (also your own).
+    Message {
+        /// Channel.
+        channel: Text,
+        /// Sender.
+        nick: Text,
+        /// Text.
+        text: Text,
+    },
+    /// `824`: emote.
+    Emote {
+        /// Channel.
+        channel: Text,
+        /// Sender.
+        nick: Text,
+        /// Text.
+        text: Text,
+    },
+}
+
+/// Progress and outcome of data transfers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransferEvent {
+    /// A download began receiving data.
+    DownloadStarted {
+        /// Download ID.
+        id: u64,
+        /// Uploader.
+        nick: Text,
+        /// Path on the uploader.
+        path: Text,
+        /// Total file size.
+        size: u64,
+        /// Bytes already on disk from an earlier try.
+        offset: u64,
+    },
+    /// A download finished and the file is in place.
+    DownloadDone {
+        /// Download ID.
+        id: u64,
+        /// Uploader.
+        nick: Text,
+        /// Path on the uploader.
+        path: Text,
+        /// The finished file.
+        dest: PathBuf,
+    },
+    /// A download ended without the file.
+    DownloadFailed {
+        /// Download ID.
+        id: u64,
+        /// Uploader.
+        nick: Text,
+        /// Path on the uploader.
+        path: Text,
+        /// Why.
+        reason: String,
+    },
+    /// A user began fetching one of our files.
+    UploadStarted {
+        /// Upload ID.
+        id: u64,
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// File size.
+        size: u64,
+        /// Where the transfer starts.
+        offset: u64,
+    },
+    /// An upload sent everything it was asked for.
+    UploadDone {
+        /// Upload ID.
+        id: u64,
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// Bytes sent.
+        bytes: u64,
+    },
+    /// An upload ended early.
+    UploadFailed {
+        /// Upload ID.
+        id: u64,
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// Why.
+        reason: String,
+    },
+    /// A `607` was declined (`609` or `619` sent).
+    UploadRefused {
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// Why.
+        reason: &'static str,
+    },
+    /// `620`: the uploader's queue limit stopped a download.
+    QueueLimit {
+        /// Uploader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// Its limit.
+        limit: u32,
+    },
+}
+
+/// Something that happened on the session that no pending request was waiting for.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// The first statistics arrived: the session is usable (WinMX shows "Ready" here).
+    Ready(Stats),
+    /// One line of the message of the day (`621`).
+    Motd(Text),
+    /// `214`: server totals.
+    Stats(Stats),
+    /// `404`: text from the server (errors and information).
+    Notice(Text),
+    /// `0` after login: an error text.
+    ServerError(Text),
+    /// `205`: a private message.
+    PrivateMessage {
+        /// Sender.
+        from: Text,
+        /// Text.
+        text: Text,
+    },
+    /// `209`: a hotlisted user came online (or was online when added).
+    UserOnline {
+        /// Nick.
+        nick: Text,
+        /// Speed.
+        speed: LinkSpeed,
+    },
+    /// `210`: a hotlisted user left.
+    UserOffline(Text),
+    /// `642`: a direct browse that no request is waiting for.
+    BrowseRefused {
+        /// The target.
+        nick: Text,
+        /// The reason.
+        text: Text,
+    },
+    /// Channel traffic.
+    Channel(ChannelEvent),
+    /// Data transfers.
+    Transfer(TransferEvent),
+    /// `821`: the server asks to use another one.
+    Redirect {
+        /// Host.
+        host: Text,
+        /// Port.
+        port: u16,
+    },
+    /// Any other server message, undecoded or without a typed event here (hotlist and ignore
+    /// acknowledgements, moderator messages, resume results, unknown numbers).
+    Message(ServerMsg),
+    /// The session ended; the last event.
+    Disconnected(std::sync::Arc<Disconnect>),
+}
+
+/// Receiving end of a session's [`Event`]s. A `Stream`; ends after [`Event::Disconnected`].
+///
+/// The queue behind it is bounded ([`ClientConfig::event_buffer`](super::ClientConfig)): while
+/// the consumer lags, further events are dropped (counted by [`Events::dropped`]) instead of
+/// growing memory. [`Event::Disconnected`] is still delivered once the consumer catches up.
+#[derive(Debug)]
+pub struct Events {
+    rx: mpsc::Receiver<Event>,
+    dropped: Arc<AtomicU64>,
+}
+
+/// Sending end of [`Events`].
+#[derive(Clone, Debug)]
+pub(crate) struct EventTx {
+    tx: mpsc::Sender<Event>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl EventTx {
+    /// A queue of `capacity` events.
+    pub(crate) fn channel(capacity: usize) -> (Self, Events) {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let dropped = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                tx,
+                dropped: Arc::clone(&dropped),
+            },
+            Events { rx, dropped },
+        )
+    }
+
+    /// Queue `e`; dropped when the consumer lags.
+    pub(crate) fn emit(&self, e: Event) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(e) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Queue the final event, waiting a little for room.
+    pub(crate) async fn emit_last(&self, e: Event) {
+        let _ = tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(e)).await;
+    }
+}
+
+/// How long the closing event waits for a consumer that lags.
+const LAST_EVENT_WAIT: Duration = Duration::from_secs(5);
+
+impl Events {
+    /// The next event; `None` after the session ended and everything was read.
+    pub async fn recv(&mut self) -> Option<Event> {
+        self.rx.recv().await
+    }
+
+    /// An event that is already waiting, if any.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Events dropped so far because the consumer did not keep up.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Stream for Events {
+    type Item = Event;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        self.rx.poll_recv(cx)
+    }
+}

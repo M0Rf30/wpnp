@@ -1,0 +1,25 @@
+[package]
+name = "wpnp-transfer"
+description = "WPNP file transfer: share index, file hash and MP3 metadata, upload server and queue, downloader with resume, firewalled (push) transfers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wpnp-proto.workspace = true
+wpnp-net.workspace = true
+bytes.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time", "macros"] }
+tracing.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "macros"] }
+
+[lints]
+workspace = true

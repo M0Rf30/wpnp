@@ -1,0 +1,25 @@
+[package]
+name = "wpnp-proto"
+description = "WPNP wire formats: packet framing, secondary-primary messages, search model, peer-cache node records, blocklist"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["codec"]
+# tokio-util `Decoder`/`Encoder` for the packet framing.
+codec = ["dep:tokio-util"]
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+tokio-util = { workspace = true, features = ["codec"], optional = true }
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

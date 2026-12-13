@@ -1,0 +1,790 @@
+//! Loopback scenarios: two primaries (127.0.0.1 and 127.0.0.2) linked over P-link and UDP, with
+//! secondary clients of `wpnp-net` on both. Real sockets and real time with shortened timers.
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::StreamExt;
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+use wpnp_crypto::{udp_decode_in_place, udp_encode, udp_token_generate};
+use wpnp_net::Error as NetError;
+use wpnp_net::secondary::{
+    Event, Events, SearchOptions, Secondary, SecondaryConfig, ShareEntry, UserRef,
+};
+use wpnp_node::{ChannelAnnouncer, NodeConfig, NodeHandle, PrimaryNode, SlotLimits, Timers};
+use wpnp_proto::Payload;
+use wpnp_proto::cache::Blocklist;
+use wpnp_proto::chat::id::{LIST_ENTRY, LIST_REQUEST};
+use wpnp_proto::chat::{Announce, ListEntry};
+use wpnp_proto::frame::Frame;
+use wpnp_proto::secondary::PrimaryMessage;
+use wpnp_proto::transfer::signal::{REQUEST_TIMED_OUT, RequestFile};
+use wpnp_proto::transfer::{ClientMessage, PrimaryMessage as TransferMessage};
+use wpnp_proto::types::{FileHash, FileInfo, MediaInfo, PeerId, RawString};
+use wpnp_proto::udp::tx::{Family, PmRequest, PmStatusReply, Step};
+use wpnp_proto::udp::{LegacyProbe, LinkConfirm, LinkProbe, TxPacket, UdpMessage};
+
+const A_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const B_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const LONG: Duration = Duration::from_secs(10);
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn timers() -> Timers {
+    Timers {
+        tick: ms(20),
+        link_keepalive: ms(100),
+        link_idle: ms(1500),
+        link_retry: ms(100),
+        retry_node: ms(300),
+        tx_resend: ms(300),
+        tx_record: Duration::from_secs(5),
+        whois: Duration::from_secs(2),
+        browse_first: Duration::from_secs(2),
+        browse_total: Duration::from_secs(5),
+        alt_nodes: ms(300),
+        channel_query: ms(100),
+        ..Timers::default()
+    }
+}
+
+fn limits() -> SlotLimits {
+    SlotLimits::new(10, 10, 5, 5, 5)
+}
+
+async fn start_with(
+    ip: Ipv4Addr,
+    name: &str,
+    peers: &[wpnp_proto::cache::NodeRecord],
+    limits: SlotLimits,
+    channel: Option<Arc<dyn ChannelAnnouncer>>,
+) -> NodeHandle {
+    start_tuned(ip, name, peers, limits, channel, |_| {}, None).await
+}
+
+async fn start_tuned(
+    ip: Ipv4Addr,
+    name: &str,
+    peers: &[wpnp_proto::cache::NodeRecord],
+    limits: SlotLimits,
+    channel: Option<Arc<dyn ChannelAnnouncer>>,
+    tune: impl FnOnce(&mut NodeConfig),
+    blocklist: Option<Blocklist>,
+) -> NodeHandle {
+    let mut cfg = NodeConfig::new(name);
+    cfg.tcp_bind = SocketAddrV4::new(ip, 0);
+    cfg.udp_bind = SocketAddrV4::new(ip, 0);
+    cfg.allow_private_own_ip = true;
+    cfg.limits = Some(limits);
+    cfg.timers = timers();
+    cfg.peers = peers.to_vec();
+    tune(&mut cfg);
+    let mut b = PrimaryNode::builder(cfg);
+    if let Some(c) = channel {
+        b = b.channel_announcer(c);
+    }
+    if let Some(list) = blocklist {
+        b = b.static_blocklist(list);
+    }
+    b.bind().await.unwrap().spawn()
+}
+
+/// Node B alone, node A that knows B, waiting until they are linked.
+async fn mesh() -> (NodeHandle, NodeHandle) {
+    mesh_with(None).await
+}
+
+async fn mesh_with(channel_on_b: Option<Arc<dyn ChannelAnnouncer>>) -> (NodeHandle, NodeHandle) {
+    let b = start_with(B_IP, "nodeb", &[], limits(), channel_on_b).await;
+    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    for (n, other) in [(&a, B_IP), (&b, A_IP)] {
+        let s = n
+            .wait_status(|s| s.links == [other], LONG)
+            .await
+            .unwrap_or_else(|| panic!("no link to {other}: {:?}", n.status()));
+        assert_eq!(s.links, [other]);
+    }
+    (a, b)
+}
+
+fn entry(path: &str, size: u32) -> ShareEntry {
+    ShareEntry {
+        path: RawString::new(path).unwrap(),
+        info: FileInfo {
+            hash: FileHash {
+                digest: [size as u8; 16],
+                size,
+            },
+            size,
+            media: MediaInfo::NONE,
+        },
+    }
+}
+
+async fn login(node: &NodeHandle, name: &str, share: Vec<ShareEntry>) -> (Secondary, Events) {
+    let mut cfg = SecondaryConfig::new(RawString::new(name).unwrap());
+    cfg.share = share;
+    cfg.port = 7000;
+    cfg.index_interval = ms(10);
+    Secondary::connect_addr(SocketAddr::V4(node.tcp_addr()), &cfg)
+        .await
+        .unwrap()
+}
+
+/// The user as a client on the other node addresses it.
+fn user_on(node: &NodeHandle, s: &Secondary) -> UserRef {
+    UserRef::new(
+        PeerId::new(node.ip(), node.udp_addr().port()),
+        s.info().user_name.clone(),
+    )
+}
+
+async fn next_event<T>(events: &mut Events, mut f: impl FnMut(Event) -> Option<T>) -> T {
+    timeout(LONG, async {
+        while let Some(e) = events.recv().await {
+            if let Some(t) = f(e) {
+                return t;
+            }
+        }
+        panic!("session ended");
+    })
+    .await
+    .expect("timed out waiting for an event")
+}
+
+#[tokio::test]
+async fn links_stay_up_by_keepalive() {
+    let (a, b) = mesh().await;
+    // More than twice the idle limit of silence on the mesh: only the node's own keepalives can
+    // keep the links alive.
+    tokio::time::sleep(ms(3500)).await;
+    assert_eq!(a.status().links, [B_IP]);
+    assert_eq!(b.status().links, [A_IP]);
+    assert_eq!(a.status().own_ip, Some(A_IP));
+    assert_eq!(b.status().own_ip, Some(B_IP));
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_address_is_not_adopted_by_default() {
+    let mut cfg = NodeConfig::new("lonely");
+    cfg.tcp_bind = SocketAddrV4::new(A_IP, 0);
+    cfg.udp_bind = SocketAddrV4::new(A_IP, 0);
+    cfg.timers = timers();
+    let n = PrimaryNode::builder(cfg).bind().await.unwrap().spawn();
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(n.status().own_ip, None);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn search_crosses_the_mesh() {
+    let (a, b) = mesh().await;
+    let (_sb, _eb) = login(
+        &b,
+        "bobby123",
+        vec![
+            entry("Music\\Blue Song.mp3", 1000),
+            entry("Music\\Other.mp3", 2000),
+        ],
+    )
+    .await;
+    let (sa, _ea) = login(&a, "alice123", vec![entry("Docs\\notes.txt", 10)]).await;
+    tokio::time::sleep(ms(300)).await;
+
+    let opts = SearchOptions {
+        timeout: Duration::from_secs(5),
+        ..SearchOptions::default()
+    };
+    let mut stream = sa.search("blue song", opts).unwrap();
+    let r = timeout(LONG, stream.next())
+        .await
+        .expect("no result in time")
+        .expect("search ended without a result");
+    assert_eq!(r.file.path.as_bytes(), b"Music\\Blue Song.mp3");
+    assert_eq!(r.file.size, 1000);
+    assert_eq!(r.primary_ip, B_IP);
+    assert_eq!(r.primary_udp_port, b.udp_addr().port());
+    assert!(r.user.0.as_bytes().starts_with(b"bobby123"));
+
+    // A hash search finds the same file.
+    let mut by_hash = sa.search_hash([232; 16], opts).unwrap();
+    let r = timeout(LONG, by_hash.next()).await.unwrap().unwrap();
+    assert_eq!(r.file.path.as_bytes(), b"Music\\Blue Song.mp3");
+    assert_eq!(a.metrics().searches_flooded, 2);
+    assert!(b.metrics().results_sent >= 2);
+    assert!(a.metrics().results_delivered >= 2);
+
+    // A local result comes back without the mesh.
+    let mut local = sa.search("notes", opts).unwrap();
+    let r = timeout(LONG, local.next()).await.unwrap().unwrap();
+    assert_eq!(r.file.path.as_bytes(), b"Docs\\notes.txt");
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn whois_pm_and_browse_cross_the_mesh() {
+    let (a, b) = mesh().await;
+    let files = vec![
+        entry("x\\one.mp3", 1),
+        entry("x\\two.mp3", 2),
+        entry("y\\three.mp3", 3),
+    ];
+    let (sb, mut eb) = login(&b, "bobby123", files).await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    tokio::time::sleep(ms(300)).await;
+    let bob = user_on(&b, &sb);
+    let alice = user_on(&a, &sa);
+
+    // Whois of a user on the other node.
+    let w = sa.whois(&bob).await.unwrap();
+    assert_eq!(w.file_count, 3);
+    // Whois of an unknown user fails with the offline text.
+    let ghost = UserRef::new(
+        bob.peer.clone(),
+        wpnp_proto::types::UserName(RawString::new("ghost_9999").unwrap()),
+    );
+    assert!(sa.whois(&ghost).await.is_err());
+
+    // Private message, delivered and acknowledged.
+    sa.send_pm(&bob, "hello bob").await.unwrap();
+    let pm = next_event(&mut eb, |e| match e {
+        Event::PrivateMessage(pm) => Some(pm),
+        _ => None,
+    })
+    .await;
+    assert_eq!(pm.text.as_bytes(), b"hello bob");
+    assert_eq!(pm.from.user, alice.user);
+    // And the other way round, to a user that does not exist.
+    assert!(
+        sb.send_pm(&UserRef::new(alice.peer.clone(), ghost.user.clone()), "x")
+            .await
+            .is_err()
+    );
+    sb.send_pm(&alice, "hi alice").await.unwrap();
+    let pm = next_event(&mut ea, |e| match e {
+        Event::PrivateMessage(pm) => Some(pm),
+        _ => None,
+    })
+    .await;
+    assert_eq!(pm.text.as_bytes(), b"hi alice");
+
+    // Browse.
+    let mut listing = sa.browse(&bob).await.unwrap();
+    listing.sort_by(|x, y| x.path.as_bytes().cmp(y.path.as_bytes()));
+    let paths: Vec<&[u8]> = listing.iter().map(|f| f.path.as_bytes()).collect();
+    assert_eq!(paths, [&b"x\\one.mp3"[..], b"x\\two.mp3", b"y\\three.mp3"]);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn transfer_notices_are_relayed() {
+    let (a, b) = mesh().await;
+    let (sb, mut eb) = login(&b, "bobby123", Vec::new()).await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    tokio::time::sleep(ms(200)).await;
+    let bob = user_on(&b, &sb);
+
+    let request = RequestFile {
+        node: bob.peer.clone(),
+        user: bob.user.clone(),
+        path: RawString::new("x\\one.mp3").unwrap(),
+        queue: false,
+    };
+    sa.send_frame(
+        ClientMessage::RequestFile(request.clone())
+            .to_frame()
+            .unwrap(),
+    )
+    .unwrap();
+    let got = next_event(&mut eb, |e| match e {
+        Event::Message(PrimaryMessage::Unknown(f)) => {
+            TransferMessage::from_frame(&f).ok().flatten()
+        }
+        _ => None,
+    })
+    .await;
+    let TransferMessage::UploadRequest(req) = got else {
+        panic!("not an upload request: {got:?}");
+    };
+    assert_eq!(req.path.as_bytes(), b"x\\one.mp3");
+
+    // A request to a node that never answers ends with the secondary's timeout notice
+    // (05-transfer §3.7); an unknown user on a node that did answer ends silently.
+    let ghost = RequestFile {
+        node: PeerId::new(Ipv4Addr::new(127, 0, 0, 9), 9),
+        ..request
+    };
+    sa.send_frame(ClientMessage::RequestFile(ghost).to_frame().unwrap())
+        .unwrap();
+    let failure = next_event(&mut ea, |e| match e {
+        Event::Message(PrimaryMessage::Unknown(f)) => match TransferMessage::from_frame(&f) {
+            Ok(Some(TransferMessage::Failure(x))) => Some(x),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    assert_eq!(failure.status.as_bytes(), REQUEST_TIMED_OUT.as_bytes());
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+struct Room;
+
+impl ChannelAnnouncer for Room {
+    fn announce(&self, token: u32) -> Option<Announce> {
+        Some(Announce {
+            token,
+            users: 3,
+            max: 50,
+            port: 7001,
+            base: RawString::new("testroom").unwrap(),
+            topic: RawString::new("hello").unwrap(),
+        })
+    }
+
+    fn listing(&self) -> Option<ListEntry> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn channel_list_asks_the_mesh() {
+    let (a, b) = mesh_with(Some(Arc::new(Room))).await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    sa.send_frame(Frame::new(LIST_REQUEST, Bytes::new()))
+        .unwrap();
+    let entry = next_event(&mut ea, |e| match e {
+        Event::Message(PrimaryMessage::Unknown(f)) if f.id == LIST_ENTRY => {
+            ListEntry::decode(&f.payload).ok()
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!((entry.users, entry.max), (3, 50));
+    assert!(entry.name.as_bytes().starts_with(b"testroom"));
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_full_node_answers_like_a_cache() {
+    let b = start_with(B_IP, "nodeb", &[], limits(), None).await;
+    let a = start_with(
+        A_IP,
+        "nodea",
+        &[b.record()],
+        SlotLimits::new(5, 1, 5, 5, 5),
+        None,
+    )
+    .await;
+    let (_first, _events) = login(&a, "alice123", Vec::new()).await;
+
+    let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
+    let err = Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+        .await
+        .expect_err("the node has no free slot");
+    let NetError::CacheMode(nodes) = err else {
+        panic!("expected a node list, got {err}");
+    };
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.ip == B_IP && n.tcp_port == b.tcp_addr().port()),
+        "{nodes:?}"
+    );
+    assert_eq!(a.status().secondaries, 1);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+async fn exchange(sock: &UdpSocket, to: SocketAddrV4, m: &UdpMessage) -> UdpMessage {
+    sock.send_to(
+        &udp_encode([9, 8, 7, 6], &m.to_bytes().unwrap()).unwrap(),
+        to,
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 2048];
+    let (n, _) = timeout(LONG, sock.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let payload = udp_decode_in_place(&mut buf[..n]).unwrap().to_vec();
+    UdpMessage::decode(&payload).unwrap()
+}
+
+/// The link set-up handshakes as a remote node drives them: `A`/`B`/`C` ending in `E` (free slot,
+/// with the TCP port) and the legacy `5`/`2`/`3` ending in `4`.
+#[tokio::test]
+async fn udp_handshakes() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let sock = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let to = n.udp_addr();
+    let token = udp_token_generate(0x55, [1, 2, 3, 4]);
+
+    let probe = LinkProbe {
+        token,
+        spare_primary: 1,
+        spare_secondary: 1,
+        tcp_port: 4000,
+    };
+    let UdpMessage::LinkChallenge(b) = exchange(&sock, to, &UdpMessage::LinkProbe(probe)).await
+    else {
+        panic!("no challenge");
+    };
+    assert_eq!(b.echo, token);
+    let reply = exchange(
+        &sock,
+        to,
+        &UdpMessage::LinkConfirm(LinkConfirm {
+            echo: b.echo_bytes(),
+        }),
+    )
+    .await;
+    let UdpMessage::LinkConnect(e) = reply else {
+        panic!("expected a connect reply, got {reply:?}");
+    };
+    assert_eq!(e.tcp_port, n.tcp_addr().port());
+    assert_eq!(e.your_ip, B_IP);
+    assert_eq!(e.echo, b.echo_bytes());
+
+    let legacy = LegacyProbe {
+        token: udp_token_generate(0x66, [5, 6, 7, 8]),
+        spare_primary: 1,
+        spare_secondary: 1,
+        tcp_port: 4000,
+        location: 0,
+    };
+    let UdpMessage::LegacyChallenge(b) =
+        exchange(&sock, to, &UdpMessage::LegacyProbe(legacy)).await
+    else {
+        panic!("no legacy challenge");
+    };
+    let reply = exchange(
+        &sock,
+        to,
+        &UdpMessage::LegacyConfirm(LinkConfirm {
+            echo: b.echo_bytes(),
+        }),
+    )
+    .await;
+    let UdpMessage::LegacyNodes(d) = reply else {
+        panic!("expected a legacy node list, got {reply:?}");
+    };
+    assert_eq!(d.your_ip, B_IP);
+    n.shutdown().await;
+}
+
+/// A datagram with the send address of `sock`, answered or not within `wait`.
+async fn probe_silent(sock: &UdpSocket, to: SocketAddrV4, m: &UdpMessage, wait: Duration) -> bool {
+    sock.send_to(
+        &udp_encode([9, 8, 7, 6], &m.to_bytes().unwrap()).unwrap(),
+        to,
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 2048];
+    timeout(wait, sock.recv_from(&mut buf)).await.is_err()
+}
+
+/// Review #1, #14: the `'n'` datagram is not answered (it would reflect an announcement to any
+/// forged source), and `'z'` addresses are not taken into the node table.
+#[tokio::test]
+async fn udp_heartbeat_is_not_reflected_and_node_addrs_are_ignored() {
+    let n = start_with(A_IP, "nodea", &[], limits(), Some(Arc::new(Room))).await;
+    let sock = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let to = n.udp_addr();
+    assert!(
+        probe_silent(&sock, to, &UdpMessage::Heartbeat { token: 77 }, ms(400)).await,
+        "an announcement went back to the sender of a heartbeat"
+    );
+    let addrs = [
+        (Ipv4Addr::new(8, 8, 8, 8), 6257),
+        (Ipv4Addr::new(8, 8, 4, 4), 6257),
+        (Ipv4Addr::new(9, 9, 9, 9), 6257),
+        (Ipv4Addr::new(1, 1, 1, 1), 6257),
+    ];
+    assert!(probe_silent(&sock, to, &UdpMessage::NodeAddrs(addrs), ms(200)).await);
+    assert_eq!(n.status().known_nodes, 0);
+    n.shutdown().await;
+}
+
+/// Review #8: one address cannot hold more than `max_sessions_per_ip` sessions.
+#[tokio::test]
+async fn sessions_per_address_are_capped() {
+    let n = start_tuned(
+        A_IP,
+        "nodea",
+        &[],
+        limits(),
+        None,
+        |c| c.max_sessions_per_ip = 2,
+        None,
+    )
+    .await;
+    let (_s1, _e1) = login(&n, "alice123", Vec::new()).await;
+    let (_s2, _e2) = login(&n, "bobby123", Vec::new()).await;
+    let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
+    assert!(
+        Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+            .await
+            .is_err(),
+        "a third session from the same address was admitted"
+    );
+    assert_eq!(n.status().secondaries, 2);
+    n.shutdown().await;
+}
+
+/// The community blocklist: sessions and datagrams from listed addresses are refused.
+#[tokio::test]
+async fn blocklisted_addresses_are_refused() {
+    let list = Blocklist::parse(b"test:127.0.0.1-127.0.0.2\n");
+    let n = start_tuned(A_IP, "nodea", &[], limits(), None, |_| {}, Some(list)).await;
+    let cfg = SecondaryConfig::new(RawString::new("alice123").unwrap());
+    assert!(
+        Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+            .await
+            .is_err(),
+        "a blocklisted address got a session"
+    );
+    let sock = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let probe = LinkProbe {
+        token: udp_token_generate(0x55, [1, 2, 3, 4]),
+        spare_primary: 1,
+        spare_secondary: 1,
+        tcp_port: 4000,
+    };
+    assert!(probe_silent(&sock, n.udp_addr(), &UdpMessage::LinkProbe(probe), ms(400)).await);
+    assert_eq!(n.status().secondaries, 0);
+    n.shutdown().await;
+}
+
+/// Review #10: searches of other nodes over the node's budget are dropped, not answered.
+#[tokio::test]
+async fn remote_searches_are_rate_bounded() {
+    let b = start_tuned(
+        B_IP,
+        "nodeb",
+        &[],
+        limits(),
+        None,
+        |c| c.remote_searches_per_second = 0,
+        None,
+    )
+    .await;
+    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    for (n, other) in [(&a, B_IP), (&b, A_IP)] {
+        n.wait_status(|s| s.links == [other], LONG)
+            .await
+            .expect("no link");
+    }
+    let (_sb, _eb) = login(&b, "bobby123", vec![entry("Music\\Blue Song.mp3", 1000)]).await;
+    let (sa, _ea) = login(&a, "alice123", Vec::new()).await;
+    tokio::time::sleep(ms(300)).await;
+    let opts = SearchOptions {
+        timeout: ms(800),
+        ..SearchOptions::default()
+    };
+    let mut stream = sa.search("blue song", opts).unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), stream.next())
+            .await
+            .is_ok_and(|r| r.is_none()),
+        "a search over budget was answered"
+    );
+    assert_eq!(b.metrics().results_sent, 0);
+    assert!(b.metrics().frames_dropped >= 1);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Review #11: a local browse is not cut off at the size of the session queue.
+#[tokio::test]
+async fn local_browse_returns_every_file() {
+    const N: usize = 9000;
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let files: Vec<ShareEntry> = (0..N)
+        .map(|i| entry(&format!("d\\f{i:05}.mp3"), 1))
+        .collect();
+    let mut cfg = SecondaryConfig::new(RawString::new("alice123").unwrap());
+    cfg.share = files;
+    cfg.port = 7000;
+    cfg.index_batch = 500;
+    cfg.index_interval = ms(5);
+    let (s, _events) = Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+        .await
+        .unwrap();
+    let me = user_on(&n, &s);
+    timeout(Duration::from_secs(30), async {
+        while s.whois(&me).await.map_or(0, |w| usize::from(w.file_count)) < N {
+            tokio::time::sleep(ms(50)).await;
+        }
+    })
+    .await
+    .expect("the index did not arrive");
+    let listing = timeout(Duration::from_secs(30), s.browse(&me))
+        .await
+        .expect("browse timed out")
+        .unwrap();
+    assert_eq!(listing.len(), N);
+    n.shutdown().await;
+}
+
+/// The cache-mode answer of a full node survives a client that sends more than its key block
+/// (the original client writes after the greeting): the node drains instead of closing with
+/// unread input, which would reset the connection and destroy the list (02 §6.2).
+#[tokio::test]
+async fn cache_mode_answer_is_closed_without_a_reset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let b = start_with(B_IP, "nodeb", &[], limits(), None).await;
+    let a = start_with(
+        A_IP,
+        "nodea",
+        &[b.record()],
+        SlotLimits::new(5, 1, 5, 5, 5),
+        None,
+    )
+    .await;
+    let (_first, _events) = login(&a, "alice123", Vec::new()).await;
+
+    let mut sock = tokio::net::TcpStream::connect(SocketAddr::V4(a.tcp_addr()))
+        .await
+        .unwrap();
+    let mut digit = [0u8; 1];
+    sock.read_exact(&mut digit).await.unwrap();
+    let mut hello = wpnp_net::conn::random_block(0x52).0.to_vec();
+    hello.extend_from_slice(&[0u8; 48]);
+    sock.write_all(&hello).await.unwrap();
+    let mut reply = Vec::new();
+    timeout(LONG, sock.read_to_end(&mut reply))
+        .await
+        .expect("no end of reply")
+        .expect("reply read failed");
+    assert!(reply.len() > 16, "no node list: {} bytes", reply.len());
+    // Late input after the node's FIN must not be answered with a reset.
+    sock.write_all(&[0u8; 32]).await.unwrap();
+    tokio::time::sleep(ms(200)).await;
+    let mut rest = [0u8; 8];
+    let n = timeout(LONG, sock.read(&mut rest))
+        .await
+        .expect("read hung")
+        .expect("the connection was reset");
+    assert_eq!(n, 0);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// 04 §11.3: a responder sends one `J D`, carrying the status string, as the original does.
+#[tokio::test]
+async fn pm_is_answered_with_a_single_status_datagram() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let (bob, _events) = login(&n, "bobby123", Vec::new()).await;
+    let target = user_on(&n, &bob).user;
+    let sock = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let to = n.udp_addr();
+    let tok1 = udp_token_generate(0x55, [1, 2, 3, 4]);
+
+    let UdpMessage::Tx(b) = exchange(
+        &sock,
+        to,
+        &UdpMessage::Tx(TxPacket::offer(Family::Pm, tok1, Bytes::new())),
+    )
+    .await
+    else {
+        panic!("no J B");
+    };
+    assert_eq!((b.family, b.step), (Family::Pm, Step::B));
+    let data = PmRequest {
+        from: wpnp_proto::types::UserName(RawString::new("alice123_4321").unwrap()),
+        to: target,
+        text: RawString::new("hello").unwrap(),
+    }
+    .to_bytes()
+    .unwrap();
+    let c = TxPacket::with_tokens(Family::Pm, Step::C, tok1, b.token2.unwrap(), data);
+    sock.send_to(
+        &udp_encode([9, 8, 7, 6], &UdpMessage::Tx(c).to_bytes().unwrap()).unwrap(),
+        to,
+    )
+    .await
+    .unwrap();
+
+    let mut replies = Vec::new();
+    let mut buf = vec![0u8; 2048];
+    while let Ok(Ok((len, _))) = timeout(ms(1000), sock.recv_from(&mut buf)).await {
+        let plain = udp_decode_in_place(&mut buf[..len]).unwrap().to_vec();
+        replies.push(UdpMessage::decode(&plain).unwrap());
+    }
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    let UdpMessage::Tx(d) = &replies[0] else {
+        panic!("not a J D: {:?}", replies[0]);
+    };
+    assert_eq!((d.family, d.step), (Family::Pm, Step::D));
+    let status = PmStatusReply::decode(&d.data).expect("the D carries the status string");
+    assert!(!status.status.is_empty());
+    n.shutdown().await;
+}
+
+/// 04 §5.2: a completed write is link activity. A peer that never sends after the handshake
+/// (the original primary when idle) keeps its link as long as the node keeps writing
+/// keepalives; the idle timer must not count received bytes only.
+#[tokio::test]
+async fn link_to_a_silent_peer_stays_up() {
+    use tokio::io::AsyncReadExt;
+    use wpnp_crypto::HandshakePair;
+    use wpnp_net::conn::{self, ConnectOutcome, HandshakeOptions};
+
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let mut events = n.subscribe();
+    let ConnectOutcome::Session(c) = conn::connect_tcp(
+        SocketAddr::V4(n.tcp_addr()),
+        HandshakePair::Primary,
+        &HandshakeOptions::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!("a cache answer");
+    };
+    n.wait_status(|s| s.links.len() == 1, LONG)
+        .await
+        .expect("no link");
+    // The peer only reads and discards, never writes.
+    let (_, reader, _writer) = c.into_split();
+    let mut reader = reader.into_inner();
+    let drain = tokio::spawn(async move {
+        let mut got = 0usize;
+        let mut buf = [0u8; 512];
+        while let Ok(k) = reader.read(&mut buf).await {
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        got
+    });
+    // Three times the node's idle limit (1.5 s in `timers()`).
+    tokio::time::sleep(ms(4500)).await;
+    assert_eq!(n.status().links.len(), 1, "the link was dropped as idle");
+    while let Ok(e) = events.try_recv() {
+        assert!(
+            !matches!(e, wpnp_node::NodeEvent::LinkDown { .. }),
+            "link went down: {e:?}"
+        );
+    }
+    n.shutdown().await;
+    assert!(drain.await.unwrap() > 0, "no keepalive was written");
+}

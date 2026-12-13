@@ -1,0 +1,676 @@
+[
+ {
+  "name": "block_step len=0",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "",
+  "state_out": "00000000000000000000000000000000"
+ },
+ {
+  "name": "block_step len=1",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "6d",
+  "state_out": "00000000000000000000000000000000"
+ },
+ {
+  "name": "block_step len=16",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "652c314d00369d75da579092d7f55591",
+  "state_out": "00000000000000000000000000000000"
+ },
+ {
+  "name": "block_step len=17",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "72b8fcd77bf48f5605067635b4ec9fbf83",
+  "state_out": "bb03ff2853a7287e7b7d0b3e8a66f946"
+ },
+ {
+  "name": "block_step len=18",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "9e9dc728343e5bb22cfbcae4170d1fca",
+  "data": "5f302fbc12ba751e2ea92c1c82fd162ee9b6",
+  "state_out": "34f90febad5585550fab5d5dc4cefb03"
+ },
+ {
+  "name": "block_step len=32",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "42f628ff5f478eeb6f64c61ce08c6af61b5fdd8f68547d635f7355d08b52db4c",
+  "state_out": "8b7d55aaf5b23cd7b8dc1a06e66a00f6"
+ },
+ {
+  "name": "block_step len=33",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "5969ab5ada1dce982f0ea02baf472815",
+  "data": "469eba12b8c56f0fbd619e83697bb67bcadeb2e9b2c78e35fb2e318cc635c4f63f",
+  "state_out": "4a6583c2be51f2154c13537e01b1d8f3"
+ },
+ {
+  "name": "block_step len=48",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "00000000000000000000000000000000",
+  "data": "65a6a6d6978517bcbb9d2e1b5e71a72e2a75326fabef668dfd7f78942c75bb3261e4f72381fa11c38d08dffd032b6bb4",
+  "state_out": "3a459b72eabd58087d195a3e84f0e34b"
+ },
+ {
+  "name": "block_step len=49",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "a5751e99b3877483ba747ce0034aba76",
+  "data": "868cf12b00b82a1b04464370949f6be94ea43c5a1e97cea740d7fd786b63943a6573496bdb8d059fbd74b5e3818636e622",
+  "state_out": "851143b5b82e28c10cd7e778f809f0dc"
+ },
+ {
+  "name": "block_step len=100",
+  "source": "original-client",
+  "kind": "block_step",
+  "state_in": "5805fb89611da83b500f94b14133f49b",
+  "data": "d4cc0cf836dcf7b8dd9c7154c3c4a965035fa0dd53b1046ef9775c71cca016399c5e702d946ab4d3b0f15a4956073d81483cd67b052a43748b23572d3a456de0300f0f87e600b3fad7681385fda6c33c5bd292a34b33cefb21b2783e65c165c038a3e7d6",
+  "state_out": "1b96eba343a733456e7288cae0be6b73"
+ },
+ {
+  "name": "file_hash size=0",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 0,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "00000000000000000000000000000000",
+  "index_hash20": "0000000000000000000000000000000000000000",
+  "hashed_blocks": []
+ },
+ {
+  "name": "file_hash size=1",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 1,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "00000000000000000000000000000000",
+  "index_hash20": "0000000000000000000000000000000001000000",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=16",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 16,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "00000000000000000000000000000000",
+  "index_hash20": "0000000000000000000000000000000010000000",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=17",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 17,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "c94a4cc5c94654c1d9425cfdd97e54f9",
+  "index_hash20": "c94a4cc5c94654c1d9425cfdd97e54f911000000",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=100",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 100,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "feb20b0c3f039387568a73ac8f43fba7",
+  "index_hash20": "feb20b0c3f039387568a73ac8f43fba764000000",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=131072",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 131072,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "d3ccb33b54e4263319e5ff4ed2972104",
+  "index_hash20": "d3ccb33b54e4263319e5ff4ed297210400000200",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=131077",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 131077,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "d3ccb33b54e4263319e5ff4ed2972104",
+  "index_hash20": "d3ccb33b54e4263319e5ff4ed297210405000200",
+  "hashed_blocks": [
+   0
+  ]
+ },
+ {
+  "name": "file_hash size=656360",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 656360,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "774de2e2b65b19c09f4bcce1e7700009",
+  "index_hash20": "774de2e2b65b19c09f4bcce1e7700009e8030a00",
+  "hashed_blocks": [
+   0,
+   5
+  ]
+ },
+ {
+  "name": "file_hash size=1622864",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 1622864,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "3cb359fe87bd1399d3720b1123b8794b",
+  "index_hash20": "3cb359fe87bd1399d3720b1123b8794b50c31800",
+  "hashed_blocks": [
+   0,
+   5,
+   10
+  ]
+ },
+ {
+  "name": "file_hash size=13107200",
+  "source": "derived",
+  "kind": "file_hash",
+  "note": "derived from the block_step function verified against the original client; sampling rule per spec",
+  "size": 13107200,
+  "generator": "byte[i]=(i*131+(i>>8))&0xff",
+  "hash16": "decc44aa9187ad07b9e86e851e507402",
+  "index_hash20": "decc44aa9187ad07b9e86e851e5074020000c800",
+  "hashed_blocks": [
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90
+  ]
+ },
+ {
+  "name": "real file hash + index entry + mp3 metadata",
+  "source": "original-client",
+  "kind": "file_hash_real",
+  "file": "transfer-sample-200000.bin",
+  "size": 200000,
+  "hash16": "f45d2fdbfb0938a87d5032f2619a6c94",
+  "index_hash20": "f45d2fdbfb0938a87d5032f2619a6c94400d0300",
+  "fa1_entry": "73686172655c77706e70746573742d73616d706c652e6d703300f45d2fdbfb0938a87d5032f2619a6c94400d0300400d030097001291000009000000",
+  "fa1_path": "share\\wpnptest-sample.mp3",
+  "meta": {
+   "bitrate": 151,
+   "sample_rate": 37138,
+   "duration": 9
+  }
+ },
+ {
+  "name": "captured transfer: 200000-byte file, range mode",
+  "source": "original-client",
+  "kind": "transfer_exchange",
+  "messages": [
+   {
+    "direction": "D->PD",
+    "msg_id": "0x1f41",
+    "payload_hex": "57696e4d5820306234643132633631383731006563686f3130355f33323933340073686172655c77706e70746573742d73616d706c652e6d70330000"
+   },
+   {
+    "direction": "PU->U",
+    "msg_id": "0x1fb8",
+    "payload_hex": "57696e4d582030653464313263363138373100666f7874726f743130365f35363631300073686172655c77706e70746573742d73616d706c652e6d703300080000"
+   },
+   {
+    "direction": "U->PU",
+    "msg_id": "0x1f68",
+    "payload_hex": "57696e4d582030653464313263363138373100666f7874726f743130365f35363631300073686172655c77706e70746573742d73616d706c652e6d703300"
+   },
+   {
+    "direction": "PD->D",
+    "msg_id": "0x1fc2",
+    "payload_hex": "666f7874726f743130365f35363631300057696e4d5820306234643132633631383731006563686f3130355f33323933340073686172655c77706e70746573742d73616d706c652e6d703300c6124d0f2b1a"
+   }
+  ],
+  "get_line": "foxtrot106_56610 \"share\\wpnptest-sample.mp3\" M",
+  "size_reply": "200000",
+  "ranges": [
+   [
+    0,
+    2040
+   ],
+   [
+    2008,
+    4080
+   ],
+   [
+    4048,
+    6120
+   ],
+   [
+    6088,
+    8160
+   ],
+   [
+    8128,
+    10200
+   ],
+   [
+    10168,
+    12240
+   ],
+   [
+    12208,
+    14280
+   ],
+   [
+    14248,
+    16320
+   ],
+   [
+    16288,
+    18360
+   ],
+   [
+    18328,
+    20400
+   ],
+   [
+    20368,
+    22440
+   ],
+   [
+    22408,
+    24480
+   ],
+   [
+    24448,
+    26520
+   ],
+   [
+    26488,
+    28560
+   ],
+   [
+    28528,
+    30600
+   ],
+   [
+    30568,
+    32640
+   ],
+   [
+    32608,
+    34680
+   ],
+   [
+    34648,
+    36720
+   ],
+   [
+    36688,
+    38760
+   ],
+   [
+    38728,
+    40800
+   ],
+   [
+    40768,
+    42840
+   ],
+   [
+    42808,
+    44880
+   ],
+   [
+    44848,
+    46920
+   ],
+   [
+    46888,
+    48960
+   ],
+   [
+    48928,
+    51000
+   ],
+   [
+    50968,
+    53040
+   ],
+   [
+    53008,
+    55080
+   ],
+   [
+    55048,
+    57120
+   ],
+   [
+    57088,
+    59160
+   ],
+   [
+    59128,
+    61200
+   ],
+   [
+    61168,
+    63240
+   ],
+   [
+    63208,
+    65280
+   ],
+   [
+    65248,
+    67320
+   ],
+   [
+    67288,
+    69360
+   ],
+   [
+    69328,
+    71400
+   ],
+   [
+    71368,
+    73440
+   ],
+   [
+    73408,
+    75480
+   ],
+   [
+    75448,
+    77520
+   ],
+   [
+    77488,
+    79560
+   ],
+   [
+    79528,
+    81600
+   ],
+   [
+    81568,
+    83640
+   ],
+   [
+    83608,
+    85680
+   ],
+   [
+    85648,
+    87720
+   ],
+   [
+    87688,
+    89760
+   ],
+   [
+    89728,
+    91800
+   ],
+   [
+    91768,
+    93840
+   ],
+   [
+    93808,
+    95880
+   ],
+   [
+    95848,
+    97920
+   ],
+   [
+    97888,
+    99960
+   ],
+   [
+    99928,
+    102000
+   ],
+   [
+    101968,
+    104040
+   ],
+   [
+    104008,
+    106080
+   ],
+   [
+    106048,
+    108120
+   ],
+   [
+    108088,
+    110160
+   ],
+   [
+    110128,
+    112200
+   ],
+   [
+    112168,
+    114240
+   ],
+   [
+    114208,
+    116280
+   ],
+   [
+    116248,
+    118320
+   ],
+   [
+    118288,
+    120360
+   ],
+   [
+    120328,
+    122400
+   ],
+   [
+    122368,
+    124440
+   ],
+   [
+    124408,
+    126480
+   ],
+   [
+    126448,
+    128520
+   ],
+   [
+    128488,
+    130560
+   ],
+   [
+    130528,
+    132600
+   ],
+   [
+    132568,
+    134640
+   ],
+   [
+    134608,
+    136680
+   ],
+   [
+    136648,
+    138720
+   ],
+   [
+    138688,
+    140760
+   ],
+   [
+    140728,
+    142800
+   ],
+   [
+    142768,
+    144840
+   ],
+   [
+    144808,
+    146880
+   ],
+   [
+    146848,
+    148920
+   ],
+   [
+    148888,
+    150960
+   ],
+   [
+    150928,
+    153000
+   ],
+   [
+    152968,
+    155040
+   ],
+   [
+    155008,
+    157080
+   ],
+   [
+    157048,
+    159120
+   ],
+   [
+    159088,
+    161160
+   ],
+   [
+    161128,
+    163200
+   ],
+   [
+    163168,
+    165240
+   ],
+   [
+    165208,
+    167280
+   ],
+   [
+    167248,
+    169320
+   ],
+   [
+    169288,
+    171360
+   ],
+   [
+    171328,
+    173400
+   ],
+   [
+    173368,
+    175440
+   ],
+   [
+    175408,
+    177480
+   ],
+   [
+    177448,
+    179520
+   ],
+   [
+    179488,
+    181560
+   ],
+   [
+    181528,
+    183600
+   ],
+   [
+    183568,
+    185640
+   ],
+   [
+    185608,
+    187680
+   ],
+   [
+    187648,
+    189720
+   ],
+   [
+    189688,
+    191760
+   ],
+   [
+    191728,
+    193800
+   ],
+   [
+    193768,
+    195840
+   ],
+   [
+    195808,
+    197880
+   ],
+   [
+    197848,
+    199920
+   ],
+   [
+    199888,
+    200000
+   ]
+  ],
+  "end_markers": [
+   [
+    4294967294,
+    4294967294
+   ],
+   [
+    4294967294,
+    4294967294
+   ]
+  ],
+  "note": "ranges: range i ends at min(2040*(i+1), size); every range except the first starts 32 bytes before the previous end. The uploader answers each with an 8-byte little-endian {start,end} header + bytes (total 203935 bytes uploader->downloader including the leading '1' and size text). Message payloads are the bodies after the 4-byte WPN header."
+ }
+]

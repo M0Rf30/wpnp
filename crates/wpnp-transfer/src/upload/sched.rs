@@ -1,0 +1,370 @@
+//! Upload slots and queue (05-transfer §2, §5): a synchronous state machine driven by the hub.
+//!
+//! A request becomes `Queued` (waiting for a slot, with a 1-based position) or `Ready` (a slot is
+//! reserved and `0x1F68` was sent; the downloader's primary answers with `0x1FD6` or the
+//! downloader connects, which makes the record `Active`). Ending a record frees the slot and
+//! promotes the head of the queue.
+
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use wpnp_proto::transfer::{
+    ClientMessage, RefusalStatus, UploadQueued, UploadReady, UploadRefused, UploadRequest,
+};
+use wpnp_proto::types::{PeerId, RawString, UserName};
+
+use super::UploadConfig;
+use crate::event::UploadEvent;
+use crate::share::ShareFile;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Queued,
+    Ready,
+    Active,
+}
+
+#[derive(Debug)]
+struct Record {
+    id: u64,
+    user: UserName,
+    node: PeerId,
+    path: RawString,
+    file: Arc<ShareFile>,
+    state: State,
+    since: Instant,
+    pos_sent: u32,
+}
+
+impl Record {
+    fn same(&self, user: &UserName, path: &RawString) -> bool {
+        self.user == *user && self.path == *path
+    }
+
+    /// The remote node's address: the one thing a requester cannot choose per request.
+    fn ip(&self) -> Option<Ipv4Addr> {
+        node_ip(&self.node)
+    }
+}
+
+fn node_ip(node: &PeerId) -> Option<Ipv4Addr> {
+    node.addr().map(|(ip, _)| ip)
+}
+
+/// Something the hub must do after a scheduler call.
+#[derive(Debug)]
+pub(crate) enum Out {
+    Msg(ClientMessage),
+    Event {
+        id: u64,
+        user: UserName,
+        path: RawString,
+        event: UploadEvent,
+    },
+}
+
+/// A claimed slot.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    pub id: u64,
+    pub file: Arc<ShareFile>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Scheduler {
+    cfg: UploadConfig,
+    records: Vec<Record>,
+    next_id: u64,
+}
+
+impl Scheduler {
+    pub(crate) fn new(cfg: UploadConfig) -> Self {
+        Self {
+            cfg,
+            records: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn used(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state != State::Queued)
+            .count()
+    }
+
+    fn user_used(&self, user: &UserName) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state != State::Queued && r.user == *user)
+            .count()
+    }
+
+    /// Running or reserved records of one remote node (any user name).
+    fn node_used(&self, ip: Option<Ipv4Addr>) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state != State::Queued && r.ip() == ip)
+            .count()
+    }
+
+    /// Reserved records of one remote node that its downloaders have not claimed.
+    fn node_unclaimed(&self, ip: Option<Ipv4Addr>) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state == State::Ready && r.ip() == ip)
+            .count()
+    }
+
+    fn node_queued(&self, ip: Option<Ipv4Addr>) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state == State::Queued && r.ip() == ip)
+            .count()
+    }
+
+    fn queue_len(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.state == State::Queued)
+            .count()
+    }
+
+    fn limit_for(&self, size: u64) -> usize {
+        if size < self.cfg.small_file_limit {
+            self.cfg.slots * 2
+        } else {
+            self.cfg.slots
+        }
+    }
+
+    /// A slot is free and neither the user name nor the remote node is over its share. The name
+    /// is chosen by the requester, so the node address limits too: without it a node could hold
+    /// every slot, unclaimed, by inventing names.
+    fn can_start(&self, user: &UserName, node: &PeerId, size: u64) -> bool {
+        let ip = node_ip(node);
+        self.used() < self.limit_for(size)
+            && self.user_used(user) < self.cfg.per_user_max
+            && self.node_used(ip) < self.cfg.per_node_max
+            && self.node_unclaimed(ip) < self.cfg.per_node_ready_max
+    }
+
+    /// (free, total) normal slots, for the queue status text.
+    pub(crate) fn slots(&self) -> (usize, usize) {
+        let used = self.used().min(self.cfg.slots);
+        (self.cfg.slots - used, self.cfg.slots)
+    }
+
+    pub(crate) fn queue_size(&self) -> usize {
+        self.queue_len()
+    }
+
+    fn event(rec: &Record, event: UploadEvent) -> Out {
+        Out::Event {
+            id: rec.id,
+            user: rec.user.clone(),
+            path: rec.path.clone(),
+            event,
+        }
+    }
+
+    fn ready_msg(rec: &Record) -> ClientMessage {
+        ClientMessage::Ready(UploadReady {
+            node: rec.node.clone(),
+            user: rec.user.clone(),
+            path: rec.path.clone(),
+        })
+    }
+
+    fn queued_msg(rec: &Record, position: u32) -> ClientMessage {
+        ClientMessage::Queued(UploadQueued {
+            node: rec.node.clone(),
+            user: rec.user.clone(),
+            path: rec.path.clone(),
+            position,
+        })
+    }
+
+    fn refuse(req: &UploadRequest, status: RefusalStatus, out: &mut Vec<Out>) {
+        out.push(Out::Msg(ClientMessage::Refused(UploadRefused {
+            node: req.node.clone(),
+            user: req.user.clone(),
+            path: req.path.clone(),
+            status,
+        })));
+        out.push(Out::Event {
+            id: 0,
+            user: req.user.clone(),
+            path: req.path.clone(),
+            event: UploadEvent::Refused(status),
+        });
+    }
+
+    /// Handle `0x1FB8`. `file` is the shared file the path resolved to (`None` = not shared).
+    pub(crate) fn request(
+        &mut self,
+        now: Instant,
+        req: &UploadRequest,
+        file: Option<Arc<ShareFile>>,
+        out: &mut Vec<Out>,
+    ) {
+        let Some(file) = file else {
+            Self::refuse(req, RefusalStatus::NOT_SHARED, out);
+            return;
+        };
+        if let Some(rec) = self.records.iter().find(|r| r.same(&req.user, &req.path)) {
+            match rec.state {
+                State::Ready => out.push(Out::Msg(Self::ready_msg(rec))),
+                State::Queued if req.queue => {
+                    out.push(Out::Msg(Self::queued_msg(rec, self.position(rec.id))));
+                }
+                State::Queued => {
+                    let n = self.queue_len().min(usize::from(u16::MAX)) as u16;
+                    Self::refuse(req, RefusalStatus::busy(n), out);
+                }
+                State::Active => {}
+            }
+            return;
+        }
+        let id = self.next_id;
+        let rec = Record {
+            id,
+            user: req.user.clone(),
+            node: req.node.clone(),
+            path: req.path.clone(),
+            file: Arc::clone(&file),
+            state: State::Queued,
+            since: now,
+            pos_sent: 0,
+        };
+        // Queued records are promoted as soon as they can start, so a free slot means nobody is
+        // being overtaken.
+        if self.can_start(&req.user, &req.node, file.size) {
+            self.next_id += 1;
+            self.records.push(Record {
+                state: State::Ready,
+                ..rec
+            });
+            let rec = &self.records[self.records.len() - 1];
+            out.push(Out::Msg(Self::ready_msg(rec)));
+            out.push(Self::event(rec, UploadEvent::Ready));
+        } else if req.queue
+            && self.queue_len() < self.cfg.max_queue
+            && self.node_queued(node_ip(&req.node)) < self.cfg.per_node_queue_max
+        {
+            self.next_id += 1;
+            self.records.push(rec);
+            self.renumber(out);
+        } else {
+            let n = self.queue_len().min(usize::from(u16::MAX)) as u16;
+            Self::refuse(req, RefusalStatus::busy(n), out);
+        }
+    }
+
+    fn position(&self, id: u64) -> u32 {
+        self.records
+            .iter()
+            .filter(|r| r.state == State::Queued)
+            .position(|r| r.id == id)
+            .map_or(0, |i| i as u32 + 1)
+    }
+
+    /// Send position updates for queued records whose position changed.
+    fn renumber(&mut self, out: &mut Vec<Out>) {
+        let mut pos = 0u32;
+        for rec in &mut self.records {
+            if rec.state != State::Queued {
+                continue;
+            }
+            pos += 1;
+            if rec.pos_sent != pos {
+                rec.pos_sent = pos;
+                out.push(Out::Msg(Self::queued_msg(rec, pos)));
+                out.push(Self::event(rec, UploadEvent::Queued { position: pos }));
+            }
+        }
+    }
+
+    /// Give free slots to the head of the queue, in order, skipping nobody that could start (a
+    /// user at its own limit is passed over).
+    fn promote(&mut self, now: Instant, out: &mut Vec<Out>) {
+        loop {
+            let pick = (0..self.records.len()).find(|&i| {
+                let r = &self.records[i];
+                r.state == State::Queued && self.can_start(&r.user, &r.node, r.file.size)
+            });
+            let Some(i) = pick else { break };
+            let rec = &mut self.records[i];
+            rec.state = State::Ready;
+            rec.since = now;
+            let rec = &self.records[i];
+            out.push(Out::Msg(Self::ready_msg(rec)));
+            out.push(Self::event(rec, UploadEvent::Ready));
+        }
+        self.renumber(out);
+    }
+
+    /// A downloader connected (or its primary sent `0x1FD6`): turn the matching `Ready` record
+    /// into `Active`. The path and name must match byte for byte.
+    pub(crate) fn claim(&mut self, user: &UserName, path: &RawString) -> Option<Claim> {
+        let rec = self
+            .records
+            .iter_mut()
+            .find(|r| r.state == State::Ready && r.same(user, path))?;
+        rec.state = State::Active;
+        Some(Claim {
+            id: rec.id,
+            file: Arc::clone(&rec.file),
+        })
+    }
+
+    /// End a record in any state and promote the queue.
+    pub(crate) fn release(&mut self, id: u64, now: Instant, out: &mut Vec<Out>) {
+        self.records.retain(|r| r.id != id);
+        self.promote(now, out);
+    }
+
+    /// `0x1FAE`: the downloader gave up. Only queued or ready records are dropped; a running
+    /// transfer ends by itself.
+    pub(crate) fn cancel(
+        &mut self,
+        user: &UserName,
+        path: &RawString,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) -> bool {
+        let Some(i) = self
+            .records
+            .iter()
+            .position(|r| r.state != State::Active && r.same(user, path))
+        else {
+            return false;
+        };
+        let rec = self.records.remove(i);
+        out.push(Self::event(&rec, UploadEvent::Cancelled));
+        self.promote(now, out);
+        true
+    }
+
+    /// Expire `Ready` records nobody claimed in time.
+    pub(crate) fn tick(&mut self, now: Instant, out: &mut Vec<Out>) {
+        let ttl: Duration = self.cfg.ready_timeout;
+        let mut expired = false;
+        let mut i = 0;
+        while i < self.records.len() {
+            let r = &self.records[i];
+            if r.state == State::Ready && now.duration_since(r.since) >= ttl {
+                let rec = self.records.remove(i);
+                out.push(Self::event(&rec, UploadEvent::Expired));
+                expired = true;
+            } else {
+                i += 1;
+            }
+        }
+        if expired {
+            self.promote(now, out);
+        }
+    }
+}

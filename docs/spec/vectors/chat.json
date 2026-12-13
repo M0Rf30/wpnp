@@ -1,0 +1,325 @@
+[
+ {
+  "name": "chat-handshake-live",
+  "source": "live-capture",
+  "note": "Real chat host session (public room host, channel name below). Client side silent. Keys: connector id 0x57 / acceptor id 0x58, 01-crypto.md 4.2. Host plaintext truncated after the topic frame (before MOTD and user list).",
+  "host_digit": "31",
+  "connector_ident": 87,
+  "connector_random": "00112233445566778899aabbccddeeff",
+  "client_block": "b8475d1a0763c3a85b0868f16bc54ae1",
+  "host_block": "80bed69a9d634eb826900db0cc4f4109",
+  "client_plain": "ed130100316400390057696e4d78576f726c642e436f6d5f424142413133353442414245000600000000002b1a0000000077706e706f62733132335f343333303200",
+  "client_cipher": "8d5b8c937a32f250d3cd5ee66c7277d0677ecded55d6c036483117dc74449128bb937b891c156f6c8cbf1937e8f34ad31279dece480c318f5cc783a397ea3e1838a2",
+  "host_plain": "66000100316800010031003401000005991100452d53657276206973206e6f74204658002c01240057656c636f6d6520746f207468652057696e4d58576f726c642e636f6d20526f6f6d2100",
+  "host_cipher": "daa54c7d65eb2a25c8e0de9b4f2377003bd9eae68f97d2a7db922c56f3b0af2b9aae291338cf4668e3168a484896d7e9c2afc341b6b0b8ff01d2f2de5bf39241cd5d0734db14568e2a930d62"
+ },
+ {
+  "name": "channel-name-Lobby-127.0.0.1",
+  "source": "derived",
+  "note": "full name = base + \"_\" + 8 hex digits of the IPv4 octets read as little-endian u32 + 4 hex digits of the port; derived by formula, first two examples confirmed against live names",
+  "base": "Lobby",
+  "ip": "127.0.0.1",
+  "port": 6698,
+  "channel_name": "Lobby_0100007F1A2A"
+ },
+ {
+  "name": "channel-name-Test_Room-85.10.193.14",
+  "source": "derived",
+  "note": "full name = base + \"_\" + 8 hex digits of the IPv4 octets read as little-endian u32 + 4 hex digits of the port; derived by formula, first two examples confirmed against live names",
+  "base": "Test Room",
+  "ip": "85.10.193.14",
+  "port": 4000,
+  "channel_name": "Test Room_0EC10A550FA0"
+ },
+ {
+  "name": "channel-name-x-1.2.3.4",
+  "source": "derived",
+  "note": "full name = base + \"_\" + 8 hex digits of the IPv4 octets read as little-endian u32 + 4 hex digits of the port; derived by formula, first two examples confirmed against live names",
+  "base": "x",
+  "ip": "1.2.3.4",
+  "port": 6699,
+  "channel_name": "x_040302011A2B"
+ },
+ {
+  "name": "channel-name-Lobby-192.0.2.200",
+  "source": "derived",
+  "note": "full name = base + \"_\" + 8 hex digits of the IPv4 octets read as little-endian u32 + 4 hex digits of the port; derived by formula, first two examples confirmed against live names",
+  "base": "Lobby",
+  "ip": "192.0.2.200",
+  "port": 65535,
+  "channel_name": "Lobby_C80200C0FFFF"
+ },
+ {
+  "name": "chat-username-wpnpobs123_43302",
+  "source": "derived",
+  "note": "default settings: ok; display name drops the last 6 bytes",
+  "user_name": "wpnpobs123_43302",
+  "settings": "shape 0, uniqueness 1, display 1 (defaults)",
+  "valid": true,
+  "display_name": "wpnpobs123",
+  "source_note": "rule read from original host code; the first two rows also confirmed live"
+ },
+ {
+  "name": "chat-username-wpnpobs_43302",
+  "source": "derived",
+  "note": "live: rejected, no 3-digit group",
+  "user_name": "wpnpobs_43302",
+  "settings": "shape 0, uniqueness 1, display 1 (defaults)",
+  "valid": false,
+  "display_name": null,
+  "source_note": "rule read from original host code; the first two rows also confirmed live"
+ },
+ {
+  "name": "chat-username-Ab1_12345",
+  "source": "derived",
+  "note": "strict shape needs length>=10",
+  "user_name": "Ab1_12345",
+  "settings": "shape 0, uniqueness 1, display 1 (defaults)",
+  "valid": false,
+  "display_name": null,
+  "source_note": "rule read from original host code; the first two rows also confirmed live"
+ },
+ {
+  "name": "chat-username-Alice000_10001",
+  "source": "derived",
+  "note": "ok",
+  "user_name": "Alice000_10001",
+  "settings": "shape 0, uniqueness 1, display 1 (defaults)",
+  "valid": true,
+  "display_name": "Alice000",
+  "source_note": "rule read from original host code; the first two rows also confirmed live"
+ },
+ {
+  "name": "chat-username-Alice001_5000",
+  "source": "derived",
+  "note": "id has 4 digits",
+  "user_name": "Alice001_5000",
+  "settings": "shape 0, uniqueness 1, display 1 (defaults)",
+  "valid": false,
+  "display_name": null,
+  "source_note": "rule read from original host code; the first two rows also confirmed live"
+ },
+ {
+  "name": "h2c-0x66-login-ok",
+  "source": "derived",
+  "note": "login accepted marker",
+  "type": 102,
+  "payload": "31",
+  "frame": "6600010031"
+ },
+ {
+  "name": "h2c-0x68",
+  "source": "derived",
+  "note": "second login marker",
+  "type": 104,
+  "payload": "31",
+  "frame": "6800010031"
+ },
+ {
+  "name": "h2c-0x12c-topic",
+  "source": "derived",
+  "note": "topic",
+  "type": 300,
+  "payload": "57656c636f6d6520746f2074686520726f6f6d00",
+  "frame": "2c01140057656c636f6d6520746f2074686520726f6f6d00"
+ },
+ {
+  "name": "h2c-0x12d-rename",
+  "source": "derived",
+  "note": "new base name",
+  "type": 301,
+  "payload": "4e65774e616d6500",
+  "frame": "2d0108004e65774e616d6500"
+ },
+ {
+  "name": "h2c-0x71-join-own",
+  "source": "derived",
+  "note": "join entry with flags",
+  "type": 113,
+  "payload": "77706e706f62733132335f343333303200000000002b1a06000000000000",
+  "frame": "71001e0077706e706f62733132335f343333303200000000002b1a06000000000000"
+ },
+ {
+  "name": "h2c-0x72-list-op",
+  "source": "derived",
+  "note": "list entry, op flag",
+  "type": 114,
+  "payload": "4f70557365723030375f3132333435000a0102032b1a07007800000001",
+  "frame": "72001d004f70557365723030375f3132333435000a0102032b1a07007800000001"
+ },
+ {
+  "name": "h2c-0x75-join-realip",
+  "source": "derived",
+  "note": "join with trailing real ip",
+  "type": 117,
+  "payload": "4a6f696e65723332315f3232323232000a0102042b1a080005000000000a090909",
+  "frame": "750021004a6f696e65723332315f3232323232000a0102042b1a080005000000000a090909"
+ },
+ {
+  "name": "h2c-0x6e-legacy-join",
+  "source": "derived",
+  "note": "legacy join without flags",
+  "type": 110,
+  "payload": "4a6f696e65723332315f3232323232000a0102042b1a080005000000",
+  "frame": "6e001c004a6f696e65723332315f3232323232000a0102042b1a080005000000"
+ },
+ {
+  "name": "h2c-0x73-part",
+  "source": "derived",
+  "note": "part",
+  "type": 115,
+  "payload": "4a6f696e65723332315f3232323232000a0102042b1a",
+  "frame": "730016004a6f696e65723332315f3232323232000a0102042b1a"
+ },
+ {
+  "name": "h2c-0x74-rename",
+  "source": "derived",
+  "note": "old key then new entry",
+  "type": 116,
+  "payload": "4a6f696e65723332315f3232323232000a0102042b1a4a6f696e65723332315f3232323232000a0102042b1a08000500000001",
+  "frame": "740033004a6f696e65723332315f3232323232000a0102042b1a4a6f696e65723332315f3232323232000a0102042b1a08000500000001"
+ },
+ {
+  "name": "h2c-0xc9-chat",
+  "source": "derived",
+  "note": "chat, no flag byte",
+  "type": 201,
+  "payload": "416c6963650068656c6c6f20776f726c6400",
+  "frame": "c9001200416c6963650068656c6c6f20776f726c6400"
+ },
+ {
+  "name": "h2c-0xc9-chat-op",
+  "source": "derived",
+  "note": "chat with op flag byte",
+  "type": 201,
+  "payload": "416c6963650068656c6c6f20776f726c640001",
+  "frame": "c9001300416c6963650068656c6c6f20776f726c640001"
+ },
+ {
+  "name": "h2c-0xcb-action",
+  "source": "derived",
+  "note": "action line",
+  "type": 203,
+  "payload": "416c69636500776176657300",
+  "frame": "cb000c00416c69636500776176657300"
+ },
+ {
+  "name": "h2c-0xd2-system",
+  "source": "derived",
+  "note": "system line, colour 8",
+  "type": 210,
+  "payload": "030857656c636f6d652100",
+  "frame": "d2000b00030857656c636f6d652100"
+ },
+ {
+  "name": "h2c-0x78-motd",
+  "source": "derived",
+  "note": "motd line (3.54 host)",
+  "type": 120,
+  "payload": "03064265206e69636500",
+  "frame": "78000a0003064265206e69636500"
+ },
+ {
+  "name": "h2c-0x190-redirect",
+  "source": "derived",
+  "note": "redirect target, host variant without NUL",
+  "type": 400,
+  "payload": "4f7468657220526f6f6d5f303130303030374631413241",
+  "frame": "900117004f7468657220526f6f6d5f303130303030374631413241"
+ },
+ {
+  "name": "h2c-0xfde8-keepalive",
+  "source": "derived",
+  "note": "keepalive",
+  "type": 65000,
+  "payload": "",
+  "frame": "e8fd0000"
+ },
+ {
+  "name": "c2h-0xc8-text",
+  "source": "derived",
+  "note": "plain chat text",
+  "type": 200,
+  "payload": "68656c6c6f20776f726c6400",
+  "frame": "c8000c0068656c6c6f20776f726c6400"
+ },
+ {
+  "name": "c2h-0xca-action",
+  "source": "derived",
+  "note": "action (/me waves)",
+  "type": 202,
+  "payload": "776176657300",
+  "frame": "ca000600776176657300"
+ },
+ {
+  "name": "c2h-0x65-info",
+  "source": "derived",
+  "note": "info update",
+  "type": 101,
+  "payload": "0700000000002b1a2a00000077706e706f62733132335f343333303200",
+  "frame": "65001d000700000000002b1a2a00000077706e706f62733132335f343333303200"
+ },
+ {
+  "name": "c2h-0x13ee-redirect-notice",
+  "source": "derived",
+  "note": "sent before 0x64 when arriving through redirect (content ignored by host)",
+  "type": 5102,
+  "payload": "4f6c6420526f6f6d5f30313030303037463141324100",
+  "frame": "ee1316004f6c6420526f6f6d5f30313030303037463141324100"
+ },
+ {
+  "name": "c2h-0xfde8-keepalive",
+  "source": "derived",
+  "note": "client keepalive",
+  "type": 65000,
+  "payload": "",
+  "frame": "e8fd0000"
+ },
+ {
+  "name": "session-continuation-client",
+  "source": "derived",
+  "note": "Derived: client frames after the two live handshake frames, encrypted with the continuing C->H stream state",
+  "prior_client_plain": "ed130100316400390057696e4d78576f726c642e436f6d5f424142413133353442414245000600000000002b1a0000000077706e706f62733132335f343333303200",
+  "next_plain": "c8000c0068656c6c6f20776f726c6400e8fd0000",
+  "next_cipher": "5cf4d9f5399866b74e2de82c5d659ca15239b1b7"
+ },
+ {
+  "name": "list-request-0x238d",
+  "source": "derived",
+  "note": "S->P channel list request",
+  "frame": "8d23040000000000"
+ },
+ {
+  "name": "list-entry-0x238e",
+  "source": "derived",
+  "note": "P->S channel list entry: users, max, name, topic",
+  "payload": "09000000f40100005465737420526f6f6d5f304543313041353530464130006120746f70696300",
+  "frame": "8e23270009000000f40100005465737420526f6f6d5f304543313041353530464130006120746f70696300",
+  "users": 9,
+  "max": 500,
+  "room_name": "Test Room_0EC10A550FA0",
+  "topic": "a topic"
+ },
+ {
+  "name": "announce-G-datagram",
+  "source": "derived",
+  "note": "plaintext of the channel announce UDP datagram before the UDP datagram cipher (01-crypto 8)",
+  "payload": "474433221109000000f40100002b1a5465737420526f6f6d006120746f70696300"
+ },
+ {
+  "name": "c2h-0x1450-text",
+  "source": "original-client",
+  "note": "chat line as sent by the original client: raw text, NO trailing NUL (message id 0x1450)",
+  "type": 5200,
+  "payload": "68656c6c6f206d7820686f7374",
+  "frame": "50140d0068656c6c6f206d7820686f7374"
+ },
+ {
+  "name": "c2h-0x1450-me",
+  "source": "original-client",
+  "note": "`/me` line as sent by the original client: unprocessed text under the same id 0x1450 (the host parses it)",
+  "type": 5200,
+  "payload": "2f6d65207761766573206174206d78",
+  "frame": "50140f002f6d65207761766573206174206d78"
+ }
+]

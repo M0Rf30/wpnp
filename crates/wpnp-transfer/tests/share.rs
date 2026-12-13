@@ -1,0 +1,251 @@
+//! Share scan, hash cache, eligibility and local keyword matching.
+
+use std::path::PathBuf;
+
+use wpnp_proto::search::MediaCode;
+use wpnp_proto::types::{FileHash, MediaInfo};
+use wpnp_transfer::share::{
+    Query, ShareConfig, ShareFile, ShareIndex, ShareRoot, Snapshot, eligible,
+};
+
+mod common;
+use common::{TempDir, pattern, raw};
+
+fn config(dir: &TempDir, cache: Option<PathBuf>) -> ShareConfig {
+    ShareConfig {
+        roots: vec![ShareRoot {
+            name: "Share".into(),
+            dir: dir.path().to_owned(),
+        }],
+        cache_file: cache,
+        include_hidden: false,
+    }
+}
+
+fn paths(snap: &Snapshot) -> Vec<String> {
+    let mut v: Vec<_> = snap
+        .files()
+        .iter()
+        .map(|f| wpnp_transfer::names::decode_cp1252(f.path.as_bytes()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn scan_builds_virtual_paths_and_skips_unshareable_files() {
+    let d = TempDir::new("scan");
+    std::fs::create_dir_all(d.join("music/live")).unwrap();
+    std::fs::write(d.join("music/live/a.txt"), pattern(100, 1)).unwrap();
+    std::fs::write(d.join("caf\u{e9}.txt"), pattern(50, 2)).unwrap();
+    std::fs::write(d.join("empty.txt"), b"").unwrap();
+    std::fs::write(d.join(".hidden"), pattern(10, 3)).unwrap();
+    std::fs::write(d.join("movie.avi.wpnp-part"), pattern(10, 3)).unwrap();
+    std::fs::write(d.join("quote\"d.txt"), pattern(10, 4)).unwrap();
+    std::fs::write(d.join("\u{65e5}\u{672c}.txt"), pattern(10, 5)).unwrap();
+
+    let idx = ShareIndex::new(config(&d, None)).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    let snap = idx.snapshot();
+    assert_eq!(
+        paths(&snap),
+        ["Share\\caf\u{e9}.txt", "Share\\music\\live\\a.txt"]
+    );
+    assert_eq!(diff.added.len(), 2);
+    assert!(diff.skipped >= 3);
+    // The café file is announced with a single Windows-1252 byte.
+    assert!(snap.get(b"Share\\caf\xe9.txt").is_some());
+    // Entries carry digest + size and the default media fields for non-MP3 files.
+    let e = snap
+        .get(b"Share\\music\\live\\a.txt")
+        .unwrap()
+        .index_entry();
+    assert_eq!(e.info.size, 100);
+    assert_eq!(e.info.hash.size, 100);
+    assert_eq!(e.info.media, MediaInfo::NONE);
+}
+
+#[tokio::test]
+async fn rescan_reports_added_changed_removed_and_reuses_hashes() {
+    let d = TempDir::new("rescan");
+    let cache_dir = TempDir::new("cache");
+    std::fs::write(d.join("a.bin"), pattern(1000, 1)).unwrap();
+    std::fs::write(d.join("b.bin"), pattern(2000, 2)).unwrap();
+    let cache = cache_dir.join("hash.cache");
+    let idx = ShareIndex::new(config(&d, Some(cache.clone()))).unwrap();
+    let first = idx.rescan().await.unwrap();
+    assert_eq!((first.added.len(), first.cache_hits), (2, 0));
+    assert!(cache.exists());
+
+    let again = idx.rescan().await.unwrap();
+    assert!(again.is_empty());
+    assert_eq!(again.cache_hits, 2);
+
+    std::fs::write(d.join("a.bin"), pattern(1500, 9)).unwrap();
+    std::fs::remove_file(d.join("b.bin")).unwrap();
+    std::fs::write(d.join("c.bin"), pattern(300, 3)).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    assert_eq!(diff.changed.len(), 1);
+    assert_eq!(diff.changed[0].path.as_bytes(), b"Share\\a.bin");
+    assert_eq!(diff.added.len(), 1);
+    assert_eq!(diff.removed, [raw("Share\\b.bin")]);
+
+    // A fresh index (new process) starts from the cache file.
+    let idx2 = ShareIndex::new(config(&d, Some(cache))).unwrap();
+    let diff = idx2.rescan().await.unwrap();
+    assert_eq!(diff.cache_hits, 2);
+    assert_eq!(diff.added.len(), 2);
+}
+
+#[tokio::test]
+async fn corrupt_cache_file_is_ignored() {
+    let d = TempDir::new("badcache");
+    let c = TempDir::new("badcache-file");
+    std::fs::write(d.join("a.bin"), pattern(1000, 1)).unwrap();
+    std::fs::write(c.join("cache"), b"WPNPIDX1\xff\xff\xff\xffgarbage").unwrap();
+    let idx = ShareIndex::new(config(&d, Some(c.join("cache")))).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    assert_eq!((diff.added.len(), diff.cache_hits), (1, 0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_leading_outside_the_share_are_not_shared() {
+    let outside = TempDir::new("outside");
+    std::fs::write(outside.join("secret.txt"), pattern(100, 1)).unwrap();
+    std::fs::create_dir_all(outside.join("dir")).unwrap();
+    std::fs::write(outside.join("dir/inner.txt"), pattern(100, 2)).unwrap();
+    let d = TempDir::new("links");
+    std::fs::write(d.join("real.txt"), pattern(100, 3)).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), d.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("dir"), d.join("linkdir")).unwrap();
+    std::os::unix::fs::symlink(d.join("real.txt"), d.join("inside.txt")).unwrap();
+
+    let idx = ShareIndex::new(config(&d, None)).unwrap();
+    idx.rescan().await.unwrap();
+    assert_eq!(
+        paths(&idx.snapshot()),
+        ["Share\\inside.txt", "Share\\real.txt"]
+    );
+}
+
+#[test]
+fn eligibility_rules() {
+    let h = [1u8; 16];
+    assert!(eligible(1000, 1000, &h));
+    assert!(!eligible(0, 0, &h));
+    assert!(!eligible(1000, 0, &h));
+    assert!(!eligible(1 << 31, 1 << 31, &h));
+    assert!(eligible((1 << 31) - 1, (1 << 31) - 1, &h));
+    assert!(!eligible(1000, 1000, &[0; 16]));
+    // Partial files: only from 256 KiB on.
+    assert!(!eligible(1_000_000, 262_143, &h));
+    assert!(eligible(1_000_000, 262_144, &h));
+}
+
+fn file(path: &str, bitrate: u16) -> ShareFile {
+    ShareFile {
+        path: raw(path),
+        real: PathBuf::from("/nonexistent"),
+        root: PathBuf::from("/nonexistent"),
+        size: 1000,
+        hash: FileHash {
+            digest: [7; 16],
+            size: 1000,
+        },
+        media: MediaInfo {
+            bitrate,
+            frequency: 44_100,
+            duration: 200,
+        },
+    }
+}
+
+fn hits(files: &[ShareFile], q: &str, media: MediaCode) -> Vec<String> {
+    let snap = Snapshot::from_files(files.iter().cloned());
+    match Query::new(q.as_bytes(), media) {
+        None => vec!["<not run>".into()],
+        Some(q) => snap
+            .search(&q, 40)
+            .iter()
+            .map(|f| String::from_utf8_lossy(f.path.as_bytes()).into_owned())
+            .collect(),
+    }
+}
+
+#[test]
+fn keyword_matching() {
+    let files = [
+        file("Share\\Pink Floyd - Wish You Were Here.mp3", 192),
+        file("Share\\Pink Floyd - Animals.mp3", 128),
+        file("Share\\floyd networks.txt", 24),
+        file("Share\\floydian slip.txt", 24),
+    ];
+    let any = MediaCode::Any;
+    // Any order, case-insensitive.
+    assert_eq!(
+        hits(&files, "WISH floyd", any),
+        ["Share\\Pink Floyd - Wish You Were Here.mp3"]
+    );
+    // Word start is required; one trailing letter is tolerated, more are not.
+    assert_eq!(hits(&files, "network", any), ["Share\\floyd networks.txt"]);
+    assert_eq!(hits(&files, "net", any), Vec::<String>::new());
+    assert_eq!(hits(&files, "ilo", any), Vec::<String>::new());
+    // Exclusion and phrase.
+    assert_eq!(
+        hits(&files, "floyd -wish -networks -floydian", any),
+        ["Share\\Pink Floyd - Animals.mp3"]
+    );
+    assert_eq!(
+        hits(&files, "\"pink floyd\" animals", any),
+        ["Share\\Pink Floyd - Animals.mp3"]
+    );
+    assert_eq!(hits(&files, "\"floyd pink\"", any), Vec::<String>::new());
+    // `~` is a plain substring.
+    assert_eq!(hits(&files, "~loyd", any).len(), 4);
+    // Media code: mp3 only, and a bitrate comparison through the media code of the primary.
+    assert_eq!(hits(&files, "floyd", MediaCode::Mp3).len(), 2);
+    assert_eq!(hits(&files, "floyd", MediaCode::NotMp3).len(), 1);
+}
+
+#[test]
+fn queries_made_only_of_stop_words_do_not_run() {
+    let files = [file("Share\\the beatles.mp3", 128)];
+    assert_eq!(hits(&files, "the mp3 music", MediaCode::Any), ["<not run>"]);
+    assert_eq!(hits(&files, "-beatles", MediaCode::Any), ["<not run>"]);
+    assert_eq!(hits(&files, "a", MediaCode::Any), ["<not run>"]);
+    // A stop word next to a real term still has to match.
+    assert_eq!(
+        hits(&files, "the beatles", MediaCode::Any),
+        ["Share\\the beatles.mp3"]
+    );
+    assert_eq!(
+        hits(&files, "of beatles", MediaCode::Any),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn request_paths_match_by_exact_bytes_only() {
+    let snap = Snapshot::from_files([file("share\\Song.mp3", 128), file("share\\a.txt", 24)]);
+    assert!(snap.get(b"share\\Song.mp3").is_some());
+    assert!(snap.get(b"share\\song.mp3").is_none(), "no case folding");
+    assert!(
+        snap.get(b"C:\\share\\Song.mp3").is_none(),
+        "no drive prefix rule"
+    );
+    assert!(snap.get(b"Library\\Song.mp3").is_none());
+    assert!(snap.get(b"share\\..\\share\\a.txt").is_none());
+    assert!(snap.get(b"share/a.txt").is_none());
+    assert!(snap.get(b"\\share\\a.txt").is_none());
+    assert!(snap.get(b"/etc/passwd").is_none());
+}
+
+#[test]
+fn local_search_lower_cases_query_and_path_alike() {
+    // A letter right after a byte >= 0x80 keeps its case on both sides, so a query typed exactly
+    // like the name matches.
+    let files = [file("Share\\\u{c9}AB.txt", 24)];
+    assert_eq!(hits(&files, "~\u{c9}AB", MediaCode::Any).len(), 1);
+    assert_eq!(hits(&files, "~\u{c9}ab", MediaCode::Any).len(), 0);
+}

@@ -1,0 +1,1241 @@
+[
+ {
+  "name": "login_winmx_354",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 2,
+  "payload_ascii": "nwmxuser secret 6699 \"WinMX v3.54 beta 4\" 8",
+  "frame_hex": "2b0002006e776d7875736572207365637265742036363939202257696e4d582076332e353420626574612034222038"
+ },
+ {
+  "name": "share_100_one",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 100,
+  "payload_ascii": "\"C:\\share\\wpnp test artist - napsample one.mp3\" db2f5df4a83809fbf232507d946c9a61-200000 200000 151 37138 9",
+  "frame_hex": "6a00640022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d7033222064623266356466346138333830396662663233323530376439343663396136312d32303030303020323030303030203135312033373133382039",
+  "note": "hash = WinMX u32 words as %08x, -size"
+ },
+ {
+  "name": "share_100_two",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 100,
+  "payload_ascii": "\"C:\\share\\wpnp test artist - napsample two.mp3\" db2f5df4a83809fbf232507d946c9a61-150000 150000 151 37138 6",
+  "frame_hex": "6a00640022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c652074776f2e6d7033222064623266356466346138333830396662663233323530376439343663396136312d31353030303020313530303030203135312033373133382036"
+ },
+ {
+  "name": "search_200",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 200,
+  "payload_ascii": "FILENAME CONTAINS \"napsample\"",
+  "frame_hex": "1d00c80046494c454e414d4520434f4e5441494e5320226e617073616d706c6522"
+ },
+ {
+  "name": "download_203",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 203,
+  "payload_ascii": "bob \"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\"",
+  "frame_hex": "3a00cb00626f622022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d703322"
+ },
+ {
+  "name": "upload_608",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 608,
+  "payload_ascii": "nwmxuser \"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\"",
+  "frame_hex": "3f0060026e776d78757365722022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d703322",
+  "note": "scripted peer 'bob'"
+ },
+ {
+  "name": "ack_3",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 3,
+  "payload_ascii": "anon@nsrv.nap",
+  "frame_hex": "0d000300616e6f6e406e7372762e6e6170"
+ },
+ {
+  "name": "motd_621_0",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 621,
+  "payload_ascii": "VERSION opennap-ng 0.50-beta2.poll.thread",
+  "frame_hex": "29006d0256455253494f4e206f70656e6e61702d6e6720302e35302d62657461322e706f6c6c2e746872656164"
+ },
+ {
+  "name": "motd_621_1",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 621,
+  "payload_ascii": "SERVER nsrv.nap",
+  "frame_hex": "0f006d02534552564552206e7372762e6e6170"
+ },
+ {
+  "name": "motd_621_2",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 621,
+  "payload_ascii": "Welcome bob!",
+  "frame_hex": "0c006d0257656c636f6d6520626f6221"
+ },
+ {
+  "name": "motd_621_3",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 621,
+  "payload_ascii": "",
+  "frame_hex": "00006d02"
+ },
+ {
+  "name": "motd_621_4",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 621,
+  "payload_ascii": "You are user 6 out of 1000.",
+  "frame_hex": "1b006d02596f752061726520757365722036206f7574206f6620313030302e"
+ },
+ {
+  "name": "stats_214",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 214,
+  "payload_ascii": "0 0 0",
+  "frame_hex": "0500d6003020302030",
+  "note": "unquoted in this build"
+ },
+ {
+  "name": "result_201",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 201,
+  "payload_ascii": "\"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\" 00000000000000000000000000000000 5000 128 44100 200 bob 206443206 5",
+  "frame_hex": "7a00c90022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d7033222030303030303030303030303030303030303030303030303030303030303030302035303030203132382034343130302032303020626f62203230363434333230362035",
+  "note": "ip 206443206 = 198.18.78.12 (u32 little-endian bytes a.b.c.d)"
+ },
+ {
+  "name": "end_202",
+  "source": "derived",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 202,
+  "payload_ascii": "",
+  "frame_hex": "0000ca00"
+ },
+ {
+  "name": "upload_request_607",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 607,
+  "payload_ascii": "nwmxuser \"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\"",
+  "frame_hex": "3f005f026e776d78757365722022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d703322"
+ },
+ {
+  "name": "get_ack_204",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 204,
+  "payload_ascii": "bob 206443206 7001 \"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\" 00000000000000000000000000000000 5",
+  "frame_hex": "6c00cc00626f622032303634343332303620373030312022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d7033222030303030303030303030303030303030303030303030303030303030303030302035"
+ },
+ {
+  "name": "counter_218",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 218,
+  "payload_ascii": "",
+  "frame_hex": "0000da00"
+ },
+ {
+  "name": "counter_219",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 219,
+  "payload_ascii": "",
+  "frame_hex": "0000db00"
+ },
+ {
+  "name": "list_617",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 617,
+  "payload_ascii": "",
+  "frame_hex": "00006902"
+ },
+ {
+  "name": "join_400",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 400,
+  "payload_ascii": "#wmxtest",
+  "frame_hex": "0800900123776d7874657374"
+ },
+ {
+  "name": "join_ok_405",
+  "source": "derived",
+  "dir": "S2C",
+  "type": 405,
+  "payload_ascii": "#wmxtest",
+  "frame_hex": "0800950123776d7874657374"
+ },
+ {
+  "name": "member_408",
+  "source": "derived",
+  "dir": "S2C",
+  "type": 408,
+  "payload_ascii": "#wmxtest nwmxuser 0 8",
+  "frame_hex": "1500980123776d7874657374206e776d787573657220302038"
+ },
+ {
+  "name": "member_join_406",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 406,
+  "payload_ascii": "#wmxtest nwmxuser 0 8",
+  "frame_hex": "1500960123776d7874657374206e776d787573657220302038"
+ },
+ {
+  "name": "public_402",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 402,
+  "payload_ascii": "#wmxtest hello channel",
+  "frame_hex": "1600920123776d78746573742068656c6c6f206368616e6e656c"
+ },
+ {
+  "name": "public_403",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 403,
+  "payload_ascii": "#wmxtest nwmxuser hello channel",
+  "frame_hex": "1f00930123776d7874657374206e776d78757365722068656c6c6f206368616e6e656c"
+ },
+ {
+  "name": "emote_824_c2s",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 824,
+  "payload_ascii": "#wmxtest \"waves\"",
+  "frame_hex": "1000380323776d78746573742022776176657322"
+ },
+ {
+  "name": "emote_824_s2c",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 824,
+  "payload_ascii": "#wmxtest nwmxuser \"waves\"",
+  "frame_hex": "1900380323776d7874657374206e776d78757365722022776176657322"
+ },
+ {
+  "name": "pm_205_c2s",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 205,
+  "payload_ascii": "bob hello there",
+  "frame_hex": "0f00cd00626f622068656c6c6f207468657265"
+ },
+ {
+  "name": "pm_205_s2c",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 205,
+  "payload_ascii": "nwmxuser hello there",
+  "frame_hex": "1400cd006e776d78757365722068656c6c6f207468657265"
+ },
+ {
+  "name": "whois_603",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 603,
+  "payload_ascii": "bob",
+  "frame_hex": "03005b02626f62"
+ },
+ {
+  "name": "whois_604",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 604,
+  "payload_ascii": "bob \"User\" 28 \" #wmxtest \" \"Active\" 2 0 0 5 \"bobprobe 0.1\"",
+  "frame_hex": "3a005c02626f622022557365722220323820222023776d7874657374202220224163746976652220322030203020352022626f6270726f626520302e3122"
+ },
+ {
+  "name": "unignore_323",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2S",
+  "type": 323,
+  "payload_ascii": "bob",
+  "frame_hex": "03004301626f62"
+ },
+ {
+  "name": "not_ignored_324",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 324,
+  "payload_ascii": "bob",
+  "frame_hex": "03004401626f62"
+ },
+ {
+  "name": "channel_entry_618",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2C",
+  "type": 618,
+  "payload_ascii": "#wmxtest 1 Welcome to the #wmxtest channel.",
+  "frame_hex": "2b006a0223776d787465737420312057656c636f6d6520746f207468652023776d7874657374206368616e6e656c2e"
+ },
+ {
+  "name": "get_request",
+  "source": "original-client",
+  "peer": "ng-local",
+  "dir": "C2C",
+  "note": "bytes on the data connection (05 s4 shape, OpenNap differences in 07 s9.4)",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETnwmxuser \"C:\\bobmusic\\wpnp test artist - bobsong napsample.mp3\" 0",
+  "connector_sends_hex": "4745546e776d78757365722022433a5c626f626d757369635c77706e70207465737420617274697374202d20626f62736f6e67206e617073616d706c652e6d7033222030"
+ },
+ {
+  "name": "link_stream_initiator_to_peer",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 0)",
+  "dir": "S2S",
+  "note": "bytes on the wire for one direction: plain 10010+10011 frames (first 65 bytes), then one zlib stream; inflate the rest and parse frames; inflated_frames lists them",
+  "stream_hex": "19001a276e61702d73312033374638463332363332463035453133203020001b274435333741453446443742324345343245333030333038333033363531413936780100f2000dff120027273a6e61702d7331203137393731393234353141000200726f6f7420726f6f74707720302022726f6f746322203520756e6b6e6f776e203137393731393234343420353038343333303934206e61702d733120333732303012005e023a6e61702d733120726f6f7420456c69746546000200616c69636520707720373030322022616c6963656320322e3022203620756e6b6e6f776e203137393731393234343920353038343333303934206e61702d73312033373230380c0090013a616c6963652023636f6c6c1f00dc273a6e61702d73312023636f6c6c20616c696365203a3137393731393234343900001628000000ffff000400fbff00001728000000ffff003100ceff0b0090013a726f6f742023636f6c6c1e00dc273a6e61702d73312023636f6c6c20726f6f74203a31373937313932343536000000ffff001700e8ff13006e023a726f6f7420616c6963652022717569657422000000ffff001900e6ff15005e023a726f6f7420616c696365204d6f64657261746f72000000ffff",
+  "plain_prefix_len": 65,
+  "inflated_frames": [
+   {
+    "type": 10023,
+    "payload_ascii": ":nap-s1 1797192451"
+   },
+   {
+    "type": 2,
+    "payload_ascii": "root rootpw 0 \"rootc\" 5 unknown 1797192444 508433094 nap-s1 37200"
+   },
+   {
+    "type": 606,
+    "payload_ascii": ":nap-s1 root Elite"
+   },
+   {
+    "type": 2,
+    "payload_ascii": "alice pw 7002 \"alicec 2.0\" 6 unknown 1797192449 508433094 nap-s1 37208"
+   },
+   {
+    "type": 400,
+    "payload_ascii": ":alice #coll"
+   },
+   {
+    "type": 10204,
+    "payload_ascii": ":nap-s1 #coll alice :1797192449"
+   },
+   {
+    "type": 10262,
+    "payload_ascii": ""
+   },
+   {
+    "type": 10263,
+    "payload_ascii": ""
+   },
+   {
+    "type": 400,
+    "payload_ascii": ":root #coll"
+   },
+   {
+    "type": 10204,
+    "payload_ascii": ":nap-s1 #coll root :1797192456"
+   },
+   {
+    "type": 622,
+    "payload_ascii": ":root alice \"quiet\""
+   },
+   {
+    "type": 606,
+    "payload_ascii": ":root alice Moderator"
+   }
+  ]
+ },
+ {
+  "name": "link_stream_acceptor_to_peer",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 0)",
+  "dir": "S2S",
+  "note": "bytes on the wire for one direction: plain 10010+10011 frames (first 65 bytes), then one zlib stream; inflate the rest and parse frames; inflated_frames lists them",
+  "stream_hex": "19001a276e61702d73322041303042464434324235324236413744203020001b27463041433643383338414631373237393633314132324131344637313731453378010064009bff120027273a6e61702d7332203137393731393234353146000200616c69636520707720373030312022616c6963656320312e3022203720756e6b6e6f776e203137393731393234343520353038343333303934206e61702d733220333833343800001628000000ffff00a4005bff12005e023a6e61702d733220726f6f7420456c6974653a0062023a6e61702d733220616c69636520226e69636b20636f6c6c6973696f6e20286e61702d7331206e61702d73322928636f6e6e65637465643e292248000200616c69636520707720373030312022616c6963656320312e30222022372220756e6b6e6f776e203137393731393234343520353038343333303934206e61702d733220333833343800001728000000ffff001a00e5ff16009a013a616c6963652023636f6c6c206e657720746f706963000000ffff001800e7ff140038033a616c6963652023636f6c6c2022776176657322000000ffff001000efff0c0091013a616c6963652023636f6c6c000000ffff004800b7ff44000200626f6220707720373030332022626f626320312e30222022352220756e6b6e6f776e203137393731393234363220353038343333303934206e61702d7332203537303032000000ffff000700f8ff03001027626f62000000ffff",
+  "plain_prefix_len": 65,
+  "inflated_frames": [
+   {
+    "type": 10023,
+    "payload_ascii": ":nap-s2 1797192451"
+   },
+   {
+    "type": 2,
+    "payload_ascii": "alice pw 7001 \"alicec 1.0\" 7 unknown 1797192445 508433094 nap-s2 38348"
+   },
+   {
+    "type": 10262,
+    "payload_ascii": ""
+   },
+   {
+    "type": 606,
+    "payload_ascii": ":nap-s2 root Elite"
+   },
+   {
+    "type": 610,
+    "payload_ascii": ":nap-s2 alice \"nick collision (nap-s1 nap-s2)(connected>)\""
+   },
+   {
+    "type": 2,
+    "payload_ascii": "alice pw 7001 \"alicec 1.0\" \"7\" unknown 1797192445 508433094 nap-s2 38348"
+   },
+   {
+    "type": 10263,
+    "payload_ascii": ""
+   },
+   {
+    "type": 410,
+    "payload_ascii": ":alice #coll new topic"
+   },
+   {
+    "type": 824,
+    "payload_ascii": ":alice #coll \"waves\""
+   },
+   {
+    "type": 401,
+    "payload_ascii": ":alice #coll"
+   },
+   {
+    "type": 2,
+    "payload_ascii": "bob pw 7003 \"bobc 1.0\" \"5\" unknown 1797192462 508433094 nap-s2 57002"
+   },
+   {
+    "type": 10000,
+    "payload_ascii": "bob"
+   }
+  ]
+ },
+ {
+  "name": "link_remote_search_10015",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 10015,
+  "frame_hex": "3c001f276361726f6c20434e4a57414b544d2046494c454e414d4520434f4e5441494e5320226c696e6b736f6e672022204d41585f524553554c545320313030",
+  "payload_ascii": "carol CNJWAKTM FILENAME CONTAINS \"linksong \" MAX_RESULTS 100"
+ },
+ {
+  "name": "link_search_result_10016",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 10016,
+  "frame_hex": "65002027434e4a57414b544d20616c6963652022433a5c6d757369635c616c696365202d206c696e6b736f6e672e6d70332220303030303030303030303030303030303030303030303030303030303030303020343030303030302031323820343431303020323030",
+  "payload_ascii": "CNJWAKTM alice \"C:\\music\\alice - linksong.mp3\" 00000000000000000000000000000000 4000000 128 44100 200"
+ },
+ {
+  "name": "link_search_end_10017",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 10017,
+  "frame_hex": "08002127434e4a57414b544d",
+  "payload_ascii": "CNJWAKTM"
+ },
+ {
+  "name": "link_pm_205",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 205,
+  "frame_hex": "1600cd003a6361726f6c20616c696365206869206163726f7373",
+  "payload_ascii": ":carol alice hi across"
+ },
+ {
+  "name": "link_public_402",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 402,
+  "frame_hex": "1b0092013a6361726f6c20236c696e6b746573742068656c6c6f206c696e6b",
+  "payload_ascii": ":carol #linktest hello link"
+ },
+ {
+  "name": "link_download_607",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 607,
+  "frame_hex": "2c005f023a6361726f6c20616c6963652022433a5c6d757369635c616c696365202d206c696e6b736f6e672e6d703322",
+  "payload_ascii": ":carol alice \"C:\\music\\alice - linksong.mp3\""
+ },
+ {
+  "name": "link_ping_751",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 751,
+  "frame_hex": "0c00ef023a6361726f6c20616c696365",
+  "payload_ascii": ":carol alice"
+ },
+ {
+  "name": "link_pong_752",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 752,
+  "frame_hex": "0c00f0023a616c696365206361726f6c",
+  "payload_ascii": ":alice carol"
+ },
+ {
+  "name": "link_browse_211",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 211,
+  "frame_hex": "1000d3003a6361726f6c20616c69636520353030",
+  "payload_ascii": ":carol alice 500"
+ },
+ {
+  "name": "link_kill_610",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 610,
+  "frame_hex": "110062023a726f6f74206361726f6c202262796522",
+  "payload_ascii": ":root carol \"bye\""
+ },
+ {
+  "name": "link_encapsulated_204_10018",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 10018,
+  "frame_hex": "690022273a6e61702d7332206361726f6c205700cc00616c6963652035303834333330393420373030312022433a5c6d757369635c616c696365202d206c696e6b736f6e672e6d7033222030303030303030303030303030303030303030303030303030303030303030302037",
+  "payload_hex": "3a6e61702d7332206361726f6c205700cc00616c6963652035303834333330393420373030312022433a5c6d757369635c616c696365202d206c696e6b736f6e672e6d7033222030303030303030303030303030303030303030303030303030303030303030302037",
+  "note": "raw payload: ':nap-s2 carol ' then a complete client frame (u16le len, u16le type 204, payload) for the destination user"
+ },
+ {
+  "name": "link_login_remote_quoted_speed",
+  "source": "live-capture",
+  "peer": "ng-local (two linked opennap-ng, compression level 1)",
+  "dir": "S2S",
+  "type": 2,
+  "frame_hex": "450002006361726f6c207077203020226361726f6c6320312e30222022352220756e6b6e6f776e203137393731393233343520353038343333303934206e61702d7331203335353738",
+  "payload_ascii": "carol pw 0 \"carolc 1.0\" \"5\" unknown 1797192345 508433094 nap-s1 35578"
+ },
+ {
+  "name": "get_resume_0",
+  "source": "original-client",
+  "peer": "WinMX 3.54b4 as uploader, after a valid 203/607/608 reservation",
+  "dir": "C2C",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETbob \"C:\\share\\wpnp test artist - napsample one.mp3\" 0",
+  "connector_sends_hex": "474554626f622022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d7033222030",
+  "reply_head_ascii": "200000",
+  "reply_total_bytes": 200006,
+  "note": "size = total 200000, then all 200000 bytes"
+ },
+ {
+  "name": "get_resume_100000",
+  "source": "original-client",
+  "peer": "WinMX 3.54b4 as uploader, after a valid 203/607/608 reservation",
+  "dir": "C2C",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETbob \"C:\\share\\wpnp test artist - napsample one.mp3\" 100000",
+  "connector_sends_hex": "474554626f622022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d70332220313030303030",
+  "reply_head_ascii": "200000",
+  "reply_total_bytes": 100006,
+  "note": "size = TOTAL 200000, then only bytes [100000,200000)"
+ },
+ {
+  "name": "get_resume_199999",
+  "source": "original-client",
+  "peer": "WinMX 3.54b4 as uploader, after a valid 203/607/608 reservation",
+  "dir": "C2C",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETbob \"C:\\share\\wpnp test artist - napsample one.mp3\" 199999",
+  "connector_sends_hex": "474554626f622022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d70332220313939393939",
+  "reply_head_ascii": "2000003",
+  "reply_total_bytes": 7,
+  "note": "total 200000 then 1 data byte, which happens to be the ASCII digit 3: no terminator after the size"
+ },
+ {
+  "name": "get_offset_eq_size",
+  "source": "original-client",
+  "peer": "WinMX 3.54b4 as uploader, after a valid 203/607/608 reservation",
+  "dir": "C2C",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETbob \"C:\\share\\wpnp test artist - napsample one.mp3\" 200000",
+  "connector_sends_hex": "474554626f622022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d70332220323030303030",
+  "reply_head_ascii": "INVALID REQUEST",
+  "reply_total_bytes": 15,
+  "note": "offset >= size"
+ },
+ {
+  "name": "get_without_reservation",
+  "source": "original-client",
+  "peer": "WinMX 3.54b4 as uploader, no prior 203",
+  "dir": "C2C",
+  "acceptor_sends_hex": "31",
+  "connector_sends_ascii": "GETbob \"C:\\share\\wpnp test artist - napsample one.mp3\" 0",
+  "reply_total_bytes": 0,
+  "note": "greeting then silent close"
+ },
+ {
+  "name": "link_digest_initiator",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2S",
+  "type": 10011,
+  "verifier_nonce": "A00BFD42B52B6A7D",
+  "prover_nonce": "37F8F32632F05E13",
+  "prover_password": "pwB",
+  "digest": "D537AE4FD7B2CE42E300308303651A96"
+ },
+ {
+  "name": "link_digest_acceptor",
+  "source": "live-capture",
+  "peer": "ng-local",
+  "dir": "S2S",
+  "type": 10011,
+  "verifier_nonce": "37F8F32632F05E13",
+  "prover_nonce": "A00BFD42B52B6A7D",
+  "prover_password": "pwA",
+  "digest": "F0AC6C838AF17279631A22A14F7171E3"
+ },
+ {
+  "name": "link3_10019_s1_view",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10019,
+  "frame_hex": "1a0023276e61702d7332203536323333206e61702d733320383838382032",
+  "payload_ascii": "nap-s2 56233 nap-s3 8888 2",
+  "note": "reporter, reporter's end port, far server, far end port, hops"
+ },
+ {
+  "name": "link3_10019_s3_view",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10019,
+  "frame_hex": "1a0023276e61702d73322038383838206e61702d73312035383838332032",
+  "payload_ascii": "nap-s2 8888 nap-s1 58883 2"
+ },
+ {
+  "name": "link3_826_burst",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 826,
+  "frame_hex": "1b003a033a6e61702d7331202373796e632035302031373937313933363139",
+  "payload_ascii": ":nap-s1 #sync 50 1797193619"
+ },
+ {
+  "name": "link3_10209_burst",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10209,
+  "frame_hex": "2100e1273a6e61702d7331202373796e63202b494e56495445203a32383731383635303739",
+  "payload_ascii": ":nap-s1 #sync +INVITE :2871865079",
+  "note": "trailing number is opaque"
+ },
+ {
+  "name": "link3_422_burst",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 422,
+  "frame_hex": "2100a6013a6e61702d7331202373796e6320626164677579212a20226368616e2062616e22",
+  "payload_ascii": ":nap-s1 #sync badguy!* \"chan ban\""
+ },
+ {
+  "name": "link3_612_burst",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 612,
+  "frame_hex": "2c0064023a6e61702d73312062616475736572212a2022746573742062616e2220333630302031373937313933363235",
+  "payload_ascii": ":nap-s1 baduser!* \"test ban\" 3600 1797193625"
+ },
+ {
+  "name": "link3_612_live",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 612,
+  "frame_hex": "260064023a726f6f7433207821312e322e332e34202262616e3322203630302031373937313933373031",
+  "payload_ascii": ":root3 x!1.2.3.4 \"ban3\" 600 1797193701"
+ },
+ {
+  "name": "link3_823_live",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 823,
+  "frame_hex": "210037033a726f6f743320236f70656e204d6f64657261746f722031373937313933363837",
+  "payload_ascii": ":root3 #open Moderator 1797193687"
+ },
+ {
+  "name": "link3_610_invalid_password",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 610,
+  "frame_hex": "1e0062023a6e61702d7332207a65642022496e76616c69642050617373776f726422",
+  "payload_ascii": ":nap-s2 zed \"Invalid Password\""
+ },
+ {
+  "name": "link3_10014_reginfo",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10014,
+  "frame_hex": "47001e273a6e61702d7332207a656420312c304c54375a2b664e2c4e63504c6136442f524a712f467764536932636f4c4120756e6b6e6f776e205573657220313739373139333831362030",
+  "payload_ascii": ":nap-s2 zed 1,0LT7Z+fN,NcPLa6D/RJq/FwdSi2coLA unknown User 1797193816 0",
+  "note": "registration info answering a password mismatch"
+ },
+ {
+  "name": "link3_login_typed_password",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 2,
+  "frame_hex": "3f0002007a6564207a7077203730343020227a65646322203520756e6b6e6f776e203137393731393338313620353038343333303934206e61702d7332203538353132",
+  "payload_ascii": "zed zpw 7040 \"zedc\" 5 unknown 1797193816 508433094 nap-s2 58512",
+  "note": "password as typed, speed unquoted in the sync burst"
+ },
+ {
+  "name": "link3_203_firewalled_relay",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 203,
+  "frame_hex": "2a00cb003a6361726f6c206572696e2022433a5c6d757369635c6572696e202d206572696e736f6e672e6d703322",
+  "payload_ascii": ":carol erin \"C:\\music\\erin - erinsong.mp3\""
+ },
+ {
+  "name": "link3_607_from_500",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 607,
+  "frame_hex": "2a005f023a6361726f6c206572696e2022433a5c6d757369635c6572696e202d206572696e736f6e672e6d703322",
+  "payload_ascii": ":carol erin \"C:\\music\\erin - erinsong.mp3\"",
+  "note": "500 relayed as 607 by the downloader's server"
+ },
+ {
+  "name": "link3_607_forwarded_with_speed",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 607,
+  "frame_hex": "2c005f023a6361726f6c20646176652022433a5c6d757369635c64617665202d2064617665736f6e672e6d7033222037",
+  "payload_ascii": ":carol dave \"C:\\music\\dave - davesong.mp3\" 7",
+  "note": "middle server adds the downloader's speed"
+ },
+ {
+  "name": "link3_640",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 640,
+  "frame_hex": "0b0080023a6361726f6c206572696e",
+  "payload_ascii": ":carol erin"
+ },
+ {
+  "name": "link3_641_relay",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 641,
+  "frame_hex": "0b0081023a6572696e206361726f6c",
+  "payload_ascii": ":erin carol"
+ },
+ {
+  "name": "link3_626",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 626,
+  "frame_hex": "0b0072023a6361726f6c2064617665",
+  "payload_ascii": ":carol dave"
+ },
+ {
+  "name": "link3_211_relay",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 211,
+  "frame_hex": "1000d3003a6361726f6c20646176652035303030",
+  "payload_ascii": ":carol dave 5000"
+ },
+ {
+  "name": "link3_10204_double_space",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10204,
+  "frame_hex": "1e00dc273a6e61702d733120236c766c20206d6f6478203a31373937313933383432",
+  "payload_ascii": ":nap-s1 #lvl  modx :1797193842",
+  "note": "empty field after the channel; split on runs of spaces"
+ },
+ {
+  "name": "link3_10117",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10117,
+  "frame_hex": "0c0085273a726f6f74206e61702d7331",
+  "payload_ascii": ":root nap-s1"
+ },
+ {
+  "name": "link3_10101_relay",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10101,
+  "frame_hex": "100075273a726f6f7432206e61702d7333202222",
+  "payload_ascii": ":root2 nap-s3 \"\""
+ },
+ {
+  "name": "link3_10015_typed",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10015,
+  "frame_hex": "42001f27726f6f74204e5353445647554e2046494c454e414d4520434f4e5441494e532022636c69702022204d41585f524553554c545320313030205459504520766964656f",
+  "payload_ascii": "root NSSDVGUN FILENAME CONTAINS \"clip \" MAX_RESULTS 100 TYPE video"
+ },
+ {
+  "name": "link3_10018_620",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2S",
+  "type": 10018,
+  "frame_hex": "3f0022273a6e61702d7333206361726f6c202d006c02646176652022433a5c6d757369635c64617665202d2064617665736f6e672e6d70332220333030303030302033",
+  "payload_hex": "3a6e61702d7333206361726f6c202d006c02646176652022433a5c6d757369635c64617665202d2064617665736f6e672e6d70332220333030303030302033",
+  "note": "encapsulated 620"
+ },
+ {
+  "name": "firewalled_204_port0",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 204,
+  "frame_hex": "5200cc006572696e2035303834333330393420302022433a5c6d757369635c6572696e202d206572696e736f6e672e6d7033222030303030303030303030303030303030303030303030303030303030303030302036",
+  "payload_ascii": "erin 508433094 0 \"C:\\music\\erin - erinsong.mp3\" 00000000000000000000000000000000 6"
+ },
+ {
+  "name": "firewalled_607_after_500",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 607,
+  "frame_hex": "26005f026361726f6c2022433a5c6d757369635c6572696e202d206572696e736f6e672e6d7033222037",
+  "payload_ascii": "carol \"C:\\music\\erin - erinsong.mp3\" 7"
+ },
+ {
+  "name": "firewalled_501_after_608",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 501,
+  "frame_hex": "5600f5016361726f6c2035303834333330393420373031302022433a5c6d757369635c6572696e202d206572696e736f6e672e6d7033222030303030303030303030303030303030303030303030303030303030303030302037",
+  "payload_ascii": "carol 508433094 7010 \"C:\\music\\erin - erinsong.mp3\" 00000000000000000000000000000000 7"
+ },
+ {
+  "name": "browse_direct_641_firewalled_target",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 641,
+  "frame_hex": "100081026572696e203530383433333039342030",
+  "payload_ascii": "erin 508433094 0"
+ },
+ {
+  "name": "browse_direct_640_unknown_nick_404",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 404,
+  "frame_hex": "1d00940155736572206973206e6f742063757272656e746c79206f6e6c696e652e",
+  "payload_ascii": "User is not currently online."
+ },
+ {
+  "name": "bad_nick_10",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 10,
+  "frame_hex": "13000a00496e76616c6964206e69636b3a202d64617368",
+  "payload_ascii": "Invalid nick: -dash"
+ },
+ {
+  "name": "unknown_command_404",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 404,
+  "frame_hex": "1a009401556e6b6e6f776e20636f6d6d616e6420636f6465203130333031",
+  "payload_ascii": "Unknown command code 10301",
+  "note": "reference server does not implement typed browse"
+ },
+ {
+  "name": "whois_604_remote_moderator_view",
+  "source": "live-capture",
+  "peer": "ng-local (three linked opennap-ng chain s1-s2-s3)",
+  "dir": "S2C",
+  "type": 604,
+  "frame_hex": "53005c0264617665202255736572222031362022202220224163746976652220312030203020382022646176656320312e302220302030203139382e31382e37382e3330203530353034203730323020756e6b6e6f776e",
+  "payload_ascii": "dave \"User\" 16 \" \" \"Active\" 1 0 0 8 \"davec 1.0\" 0 0 198.18.78.30 50504 7020 unknown"
+ },
+ {
+  "name": "interop_wmx_login_to_mx",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "C2S",
+  "type": 2,
+  "frame_hex": "26000200776d787520776d7870772036363939202257696e4d582076332e353420626574612034222038",
+  "payload_ascii": "wmxu wmxpw 6699 \"WinMX v3.54 beta 4\" 8",
+  "note": "new nick accepted and auto-registered; answered 3 + 621 lines + 214"
+ },
+ {
+  "name": "interop_wmx_100_to_mx",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "C2S",
+  "type": 100,
+  "frame_hex": "6a00640022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d7033222064623266356466346138333830396662663233323530376439343663396136312d32303030303020323030303030203135312033373133382039",
+  "payload_ascii": "\"C:\\share\\wpnp test artist - napsample one.mp3\" db2f5df4a83809fbf232507d946c9a61-200000 200000 151 37138 9",
+  "note": "md5 field is hash-size; the server must keep it verbatim for later 201/204"
+ },
+ {
+  "name": "interop_wmx_search_200",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "C2S",
+  "type": 200,
+  "frame_hex": "1900c80046494c454e414d4520434f4e5441494e532022616c70686122",
+  "payload_ascii": "FILENAME CONTAINS \"alpha\"",
+  "note": "no MAX_RESULTS, no TYPE: WinMX with the default MP3-audio filter sends only this"
+ },
+ {
+  "name": "interop_mx_201_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "S2C",
+  "type": 201,
+  "frame_hex": "6900c90022433a5c73686172655c616c70686120736f6e67206f6e652e6d7033222035323338386336383465323461656564316231623837393363306436326438342d333030303030203330303030302031323820343431303020313820777361203532353231303331302038",
+  "payload_ascii": "\"C:\\share\\alpha song one.mp3\" 52388c684e24aeed1b1b8793c0d62d84-300000 300000 128 44100 18 wsa 525210310 8",
+  "note": "accepted by WinMX and listed"
+ },
+ {
+  "name": "interop_wmx_203_to_mx",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "C2S",
+  "type": 203,
+  "frame_hex": "2100cb007773612022433a5c73686172655c616c70686120736f6e67206f6e652e6d703322",
+  "payload_ascii": "wsa \"C:\\share\\alpha song one.mp3\""
+ },
+ {
+  "name": "interop_mx_204_direct_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "S2C",
+  "type": 204,
+  "frame_hex": "5a00cc007773612035323532313033313020363639392022433a5c73686172655c616c70686120736f6e67206f6e652e6d7033222035323338386336383465323461656564316231623837393363306436326438342d3330303030302038",
+  "payload_ascii": "wsa 525210310 6699 \"C:\\share\\alpha song one.mp3\" 52388c684e24aeed1b1b8793c0d62d84-300000 8",
+  "note": "WinMX then connected to 6699 and sent GET"
+ },
+ {
+  "name": "interop_mx_204_push_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "S2C",
+  "type": 204,
+  "frame_hex": "5200cc007773662035353837363437343220302022433a5c73686172655c626574612074756e652e6d7033222038663661663662343662616636316138633439356662313264313165306136362d3235303030302038",
+  "payload_ascii": "wsf 558764742 0 \"C:\\share\\beta tune.mp3\" 8f6af6b46baf61a8c495fb12d11e0a66-250000 8",
+  "note": "port 0: WinMX listened, the firewalled mx uploader connected and sent SEND; transfer complete"
+ },
+ {
+  "name": "interop_mx_214_quoted_wrong",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "S2C",
+  "type": 214,
+  "frame_hex": "0700d60022312032203022",
+  "payload_ascii": "\"1 2 0\"",
+  "note": "mx server form: WinMX 3.54 shows 0 users, 0 files for it; MUST be unquoted"
+ },
+ {
+  "name": "interop_ng_214_unquoted",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local) and opennap-ng",
+  "dir": "S2C",
+  "type": 214,
+  "frame_hex": "0500d6003220352030",
+  "payload_ascii": "2 5 0",
+  "note": "reference form: WinMX shows '2 users, 5 files, 0 gigs'"
+ },
+ {
+  "name": "interop_mx_640_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server (local)",
+  "dir": "S2C",
+  "type": 640,
+  "frame_hex": "030080026d7867",
+  "payload_ascii": "mxg",
+  "note": "WinMX 3.54 did not answer with 641 within 20 s (two attempts): direct browse of a WinMX user does not work, use 211"
+ },
+ {
+  "name": "interop_mx_link_404_relayed_dropped",
+  "source": "live-capture",
+  "peer": "chain ng s1 - mx m1 - ng s3 - mx m2 (local)",
+  "dir": "S2S",
+  "type": 404,
+  "frame_hex": "570094013a6e61702d6d32206368317420426f746820796f7520616e64206368316620617265206669726577616c6c65643b20796f752063616e6e6f742062726f777365206f7220646f776e6c6f61642066726f6d207468656d2e",
+  "payload_ascii": ":nap-m2 ch1t Both you and ch1f are firewalled; you cannot browse or download from them.",
+  "note": "sent by mx for a remote firewalled-to-firewalled 203; opennap-ng does not deliver it to the user (download hangs ~60 s); the correct form is 10018 around a plain 404 (see link_encapsulated_204_10018)"
+ },
+ {
+  "name": "interop_mx_link_823_default_level",
+  "source": "live-capture",
+  "peer": "mx nap-server linked to opennap-ng (local)",
+  "dir": "S2S",
+  "type": 823,
+  "frame_hex": "130037033a6e61702d6d3120236c6f6262792055736572",
+  "payload_ascii": ":nap-m1 #lobby User",
+  "note": "mx burst announces a channel level even when it is the default and without the trailing unix time; ng accepts it"
+ },
+ {
+  "name": "interop_mx_link_10012",
+  "source": "live-capture",
+  "peer": "mx nap-server linked to opennap-ng (chain, local)",
+  "dir": "S2S",
+  "type": 10012,
+  "frame_hex": "0a001c2763683161203320363334",
+  "payload_ascii": "ch1a 3 634",
+  "note": "mx announces nick, file count, kilobytes of a sharer to its peer"
+ },
+ {
+  "name": "interop_ng_link_10019_forwarded",
+  "source": "live-capture",
+  "peer": "chain ng s1 - mx m1 - ng s3 - mx m2 (local)",
+  "dir": "S2S",
+  "type": 10019,
+  "frame_hex": "190023276e61702d6d312038383838206e61702d733120383838382033",
+  "payload_ascii": "nap-m1 8888 nap-s1 8888 3",
+  "note": "as forwarded by ng s3 to mx m2: hop count already incremented"
+ },
+ {
+  "name": "interop_ng_link_10019_inbound_port",
+  "source": "live-capture",
+  "peer": "chain ng s1 - mx m1 - ng s3 - mx m2 (local)",
+  "dir": "S2S",
+  "type": 10019,
+  "frame_hex": "1a0023276e61702d73332038383838206e61702d6d322034303332302032",
+  "payload_ascii": "nap-s3 8888 nap-m2 40320 2",
+  "note": "ng reports the far end of an inbound link with that peer's ephemeral source port, not its listening port"
+ },
+ {
+  "name": "interop_mx_link_10015_quoted_bitrate",
+  "source": "live-capture",
+  "peer": "mx nap-server linked to opennap-ng (local)",
+  "dir": "S2S",
+  "type": 10015,
+  "frame_hex": "66001f27636831742030303030303030322046494c454e414d4520434f4e5441494e532022616c7068612022204d41585f524553554c54532035204249545241544520224154204c45415354222022313238222053495a4520224154204c454153542220313032343030",
+  "payload_ascii": "ch1t 00000002 FILENAME CONTAINS \"alpha \" MAX_RESULTS 5 BITRATE \"AT LEAST\" \"128\" SIZE \"AT LEAST\" 102400",
+  "note": "mx quotes the bitrate number (not the size) and uses 8 decimal digits as search id; ng accepts it and relays the same search unquoted (BITRATE \"AT LEAST\" 128)"
+ },
+ {
+  "name": "interop2_mx_214_unquoted",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "S2C",
+  "type": 214,
+  "frame_hex": "0500d6003120322030",
+  "payload_ascii": "1 2 0",
+  "note": "after the fix WinMX shows '1 users, 2 files, 0 gigs'"
+ },
+ {
+  "name": "interop2_wmx_login_port0",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "C2S",
+  "type": 2,
+  "frame_hex": "23000200776d787520776d7870772030202257696e4d582076332e353420626574612034222038",
+  "payload_ascii": "wmxu wmxpw 0 \"WinMX v3.54 beta 4\" 8",
+  "note": "WinMX set to 'unable to accept incoming TCP connections'"
+ },
+ {
+  "name": "interop2_wmx_pm_205",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "C2S",
+  "type": 205,
+  "frame_hex": "1400cd007773612068656c6c6f2066726f6d2077696e6d78",
+  "payload_ascii": "wsa hello from winmx",
+  "note": "WinMX Send Message / chat window; delivered unchanged to the target as '205 wmxu hello from winmx'"
+ },
+ {
+  "name": "interop2_mx_604_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "S2C",
+  "type": 604,
+  "frame_hex": "37005c0277736120225573657222203235202220222022416374697665222033203020302038202257696e4d582076332e35342062657461203422",
+  "payload_ascii": "wsa \"User\" 25 \" \" \"Active\" 3 0 0 8 \"WinMX v3.54 beta 4\"",
+  "note": "WinMX Whois dialog displayed every field correctly"
+ },
+ {
+  "name": "interop2_mx_204_push_wmx_uploader",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "S2C",
+  "type": 204,
+  "frame_hex": "6b00cc00776d7875203130313137343935373420302022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d7033222064623266356466346138333830396662663233323530376439343663396136312d3230303030302038",
+  "payload_ascii": "wmxu 1011749574 0 \"C:\\share\\wpnp test artist - napsample one.mp3\" db2f5df4a83809fbf232507d946c9a61-200000 8",
+  "note": "firewalled WinMX uploader: port 0; mx then received a connection from WinMX that started with SEND"
+ },
+ {
+  "name": "interop2_mx_501_to_wmx",
+  "source": "live-capture",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "S2C",
+  "type": 501,
+  "frame_hex": "6d00f5016d7864203130343533303430303620363639392022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d7033222064623266356466346138333830396662663233323530376439343663396136312d3230303030302038",
+  "payload_ascii": "mxd 1045304006 6699 \"C:\\share\\wpnp test artist - napsample one.mp3\" db2f5df4a83809fbf232507d946c9a61-200000 8",
+  "note": "sent to the firewalled WinMX uploader after its 608; WinMX connected to that ip:port and pushed"
+ },
+ {
+  "name": "interop2_ng_204_both_firewalled",
+  "source": "live-capture",
+  "peer": "mx nap client against opennap-ng (local)",
+  "dir": "S2C",
+  "type": 204,
+  "frame_hex": "4a00cc006e31662035353837363437343220302022433a5c73686172655c62657461207069632e6a7067222030303030303030303030303030303030303030303030303030303030303030302038",
+  "payload_ascii": "n1f 558764742 0 \"C:\\share\\beta pic.jpg\" 00000000000000000000000000000000 8",
+  "note": "reference answers a 203 for a firewalled uploader with port 0 even when the downloader is firewalled too; the mx client then fails at once (no 500). mx nap-server answers with a 404 text instead and the mx client waits 60 s"
+ },
+ {
+  "name": "interop2_mx_link_404_wrapped",
+  "source": "live-capture",
+  "peer": "mx nap-server build ad6b0c85 linked to opennap-ng (local)",
+  "dir": "S2C",
+  "type": 10018,
+  "frame_hex": "590022273a6e61702d6d31207231742049009401426f746820796f7520616e642072316620617265206669726577616c6c65643b20796f752063616e6e6f742062726f777365206f7220646f776e6c6f61642066726f6d207468656d2e",
+  "payload_ascii": ":nap-m1 r1t I\u0000\u0094\u0001Both you and r1f are firewalled; you cannot browse or download from them.",
+  "note": "fix confirmed: delivered to the tester on opennap-ng less than 0.4 s after its 203"
+ },
+ {
+  "name": "interop2_mx_link_823_nondefault",
+  "source": "live-capture",
+  "peer": "mx nap-server build ad6b0c85 linked to opennap-ng (local)",
+  "dir": "S2C",
+  "type": 823,
+  "frame_hex": "200037033a6e61702d6d3120236c76204d6f64657261746f722031373937313938383735",
+  "payload_ascii": ":nap-m1 #lv Moderator 1797198875",
+  "note": "first frame of the burst after relink; default-level #lobby is not announced in the burst"
+ },
+ {
+  "name": "interop2_mx_link_10015_unquoted",
+  "source": "live-capture",
+  "peer": "mx nap-server build ad6b0c85 linked to opennap-ng (local)",
+  "dir": "S2C",
+  "type": 10015,
+  "frame_hex": "63001f277231742030303030303030322046494c454e414d4520434f4e5441494e532022616c7068612022204d41585f524553554c54532033204249545241544520224154204c4541535422203132382053495a4520224154204c454153542220313032343030",
+  "payload_ascii": "r1t 00000002 FILENAME CONTAINS \"alpha \" MAX_RESULTS 3 BITRATE \"AT LEAST\" 128 SIZE \"AT LEAST\" 102400",
+  "note": "captured on the mx -> ng link: numbers unquoted, search id 8 hex digits; request had --bitrate >=128 --size >=100k --max-results 3"
+ },
+ {
+  "name": "interop2_mx_link_10010_level0",
+  "source": "live-capture",
+  "peer": "mx nap-server --link-compression 0 against opennap-ng (local)",
+  "dir": "S2S",
+  "type": 10010,
+  "frame_hex": "19001a276e61702d6d3220383131453938304533363944364535452030",
+  "payload_ascii": "nap-m2 811E980E369D6E5E 0",
+  "note": "ng answered '10010 nap-s3 779E9E452950E30C 0'; both streams were zlib (stored blocks); search, get, PM, whois across worked"
+ },
+ {
+  "name": "interop2_mx_629_nick_ban",
+  "source": "live-capture",
+  "peer": "mx nap-server build ad6b0c85 linked to opennap-ng (local)",
+  "dir": "S2C",
+  "type": 629,
+  "frame_hex": "0900750262616e6e656431212a",
+  "payload_ascii": "banned1!*",
+  "note": "ban list entry for a nick ban"
+ },
+ {
+  "name": "interop2_ng_823_older_wins_reply",
+  "source": "live-capture",
+  "peer": "chain ng s1 - mx m1 - ng s3 (local)",
+  "dir": "S2S",
+  "type": 823,
+  "frame_hex": "1b0037033a6e61702d733120236c7620557365722031373937313938383637",
+  "payload_ascii": ":nap-s1 #lv User 1797198867",
+  "note": "ng keeps its own older level and answers a newer 823 with its own value; sent 36 times in a loop through the mx hub"
+ },
+ {
+  "name": "interop2_mx_823_forward_restamped",
+  "source": "live-capture",
+  "peer": "chain ng s1 - mx m1 - ng s3 (local)",
+  "dir": "S2S",
+  "type": 823,
+  "frame_hex": "200037033a6e61702d733320236c76204d6f64657261746f722031373937313938383735",
+  "payload_ascii": ":nap-s3 #lv Moderator 1797198875",
+  "note": "mx -> s1 after relink; s3 had sent the same level to mx as ':nap-s3 #lv Moderator 1797198868', so mx replaced the stamp with its own newer one"
+ },
+ {
+  "name": "interop2_wmx_get_resume_request",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "C2S",
+  "raw_ascii": "GETwmxu \"C:\\share\\slowtest tune.mp3\" 495904",
+  "raw_hex": "474554776d78752022433a5c73686172655c736c6f77746573742074756e652e6d70332220343935393034",
+  "note": "incomplete file had 500000 bytes; WinMX asks from 500000-4096 (re-reads 4096 bytes to verify overlap) after the sharer's '1'; announced size must be the total (3000000); with matching data the transfer completed byte-identical against a scripted peer and against mx; with different data WinMX reset the connection after ~96 KiB and truncated its partial file"
+ },
+ {
+  "name": "interop2_wmx_push_to_mx_send",
+  "source": "original-client",
+  "peer": "WinMX 3.54 against mx nap-server build ad6b0c85 (local)",
+  "dir": "C2S",
+  "raw_ascii": "SENDwmxu \"C:\\share\\wpnp test artist - napsample one.mp3\" 200000",
+  "raw_hex": "53454e44776d78752022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d70332220323030303030",
+  "note": "firewalled WinMX uploader pushing to a direct mx downloader: the mx side sent '1' on connect and '0' (offset) after this line, then the file bytes followed"
+ }
+]

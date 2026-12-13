@@ -1,0 +1,463 @@
+//! Secondary sessions (03-secondary, 04-primary §8, §9).
+
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+use bytes::Bytes;
+use rand::Rng;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tracing::debug;
+use wpnp_proto::chat::id::LIST_REQUEST;
+use wpnp_proto::frame::Frame;
+use wpnp_proto::secondary::{
+    AltPrimaries, ClientId, Keepalive, Login, PrimaryMessage as ToSecondary, SecondaryMessage,
+};
+use wpnp_proto::transfer::ClientMessage as TransferRequest;
+use wpnp_proto::types::{LineType, QueueStatus, RawString, UserName};
+
+use super::txn::Pending;
+use super::{Admission, Core, SessionId, lossy};
+use crate::events::{Metrics, NodeEvent};
+use crate::index::FileIndex;
+use crate::session::{FloodGuard, RecentSearches, SearchLimiter};
+use crate::table::Filter;
+
+/// What a secondary announced at login.
+pub(crate) struct LoggedIn {
+    pub(crate) name: UserName,
+    pub(crate) client_id: u16,
+    pub(crate) line_type: LineType,
+    pub(crate) tcp_port: u16,
+    pub(crate) since: Instant,
+}
+
+pub(crate) struct Session {
+    pub(crate) addr: SocketAddrV4,
+    pub(crate) out: mpsc::Sender<Frame>,
+    pub(crate) accepted: Instant,
+    pub(crate) last_rx: Instant,
+    pub(crate) last_tx: Instant,
+    pub(crate) next_alt: Instant,
+    pub(crate) login: Option<LoggedIn>,
+    pub(crate) index: FileIndex,
+    pub(crate) recent: RecentSearches,
+    pub(crate) limiter: SearchLimiter,
+    pub(crate) flood: FloodGuard,
+    /// A bogus queue status was seen: ignore everything from now on (§8.2).
+    pub(crate) ignore: bool,
+    /// Channel list entries are forwarded until this time (06-chat §10.2).
+    pub(crate) channel_until: Option<Instant>,
+    pub(crate) status: QueueStatus,
+    /// Browse output waiting for room in the session's send queue (in order).
+    pub(crate) backlog: VecDeque<Pending>,
+}
+
+/// A user this node serves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UserRef {
+    Session(SessionId),
+    Own,
+}
+
+/// What whois tells about a user.
+pub(crate) struct UserInfo {
+    pub(crate) line_type: LineType,
+    pub(crate) online_secs: u32,
+    pub(crate) files: u16,
+    pub(crate) status: QueueStatus,
+}
+
+impl Core {
+    pub(super) fn admit_session(
+        &mut self,
+        peer: SocketAddrV4,
+        out: mpsc::Sender<Frame>,
+        now: Instant,
+    ) -> Admission {
+        // One address must not hold the slots: cap its sessions, and those that are still
+        // waiting for the handshake and login.
+        let (mut total, mut pending) = (0usize, 0usize);
+        for s in self.sessions.values().filter(|s| s.addr.ip() == peer.ip()) {
+            total += 1;
+            pending += usize::from(s.login.is_none());
+        }
+        if total >= self.env.cfg.max_sessions_per_ip
+            || pending >= self.env.cfg.max_pending_sessions_per_ip
+        {
+            debug!(%peer, total, pending, "too many sessions from this address");
+            return Admission::Refuse;
+        }
+        if self.sessions.len() >= usize::from(self.env.limits.sec_max) {
+            Metrics::inc(&self.metrics().refused_full);
+            // Full: answer like a cache (§8.4).
+            return Admission::Cache(self.node_records(Filter::SpareSecondary, 20, &[], now));
+        }
+        let id = self.fresh_id();
+        self.sessions.insert(
+            id,
+            Session {
+                addr: peer,
+                out,
+                accepted: now,
+                last_rx: now,
+                last_tx: now,
+                next_alt: now + self.env.cfg.timers.alt_nodes,
+                login: None,
+                index: FileIndex::default(),
+                recent: RecentSearches::default(),
+                limiter: SearchLimiter::default(),
+                flood: FloodGuard::default(),
+                ignore: false,
+                channel_until: None,
+                status: QueueStatus::default(),
+                backlog: VecDeque::new(),
+            },
+        );
+        Admission::Accept(id)
+    }
+
+    pub(super) fn on_session_open(&mut self, id: SessionId, now: Instant) {
+        if let Some(s) = self.sessions.get_mut(&id) {
+            s.accepted = now;
+            s.last_rx = now;
+            Metrics::inc(&self.shared.metrics.sessions);
+        }
+    }
+
+    pub(super) fn drop_session(&mut self, id: SessionId) {
+        let Some(s) = self.sessions.remove(&id) else {
+            return;
+        };
+        let name = match &s.login {
+            Some(l) => {
+                let key = l.name.0.as_bytes();
+                if self.by_name.get(key) == Some(&id) {
+                    self.by_name.remove(key);
+                }
+                lossy(key)
+            }
+            None => String::new(),
+        };
+        self.release_index(*s.addr.ip(), s.index.bytes());
+        debug!(id, %name, "session gone");
+        self.emit(NodeEvent::SecondaryGone { name });
+        self.publish_status(Instant::now());
+    }
+
+    fn release_index(&mut self, ip: Ipv4Addr, bytes: usize) {
+        self.index_total = self.index_total.saturating_sub(bytes);
+        if let Some(used) = self.index_by_ip.get_mut(&ip) {
+            *used = used.saturating_sub(bytes);
+            if *used == 0 {
+                self.index_by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Run `f` on the index of session `id` with the number of bytes it may still grow by (the
+    /// smaller of the node's and the address's remaining budget); the budgets follow the change.
+    fn with_index<R>(
+        &mut self,
+        id: SessionId,
+        f: impl FnOnce(&mut FileIndex, usize) -> R,
+    ) -> Option<R> {
+        let ip = *self.sessions.get(&id)?.addr.ip();
+        let used_by_ip = self.index_by_ip.get(&ip).copied().unwrap_or(0);
+        let cfg = &self.env.cfg;
+        let room = cfg
+            .max_index_bytes
+            .saturating_sub(self.index_total)
+            .min(cfg.max_index_bytes_per_ip.saturating_sub(used_by_ip));
+        let s = self.sessions.get_mut(&id)?;
+        let before = s.index.bytes();
+        let r = f(&mut s.index, room);
+        let after = s.index.bytes();
+        if after >= before {
+            let grown = after - before;
+            self.index_total += grown;
+            *self.index_by_ip.entry(ip).or_insert(0) += grown;
+        } else {
+            self.release_index(ip, before - after);
+        }
+        Some(r)
+    }
+
+    pub(crate) fn session_name(&self, id: SessionId) -> String {
+        self.sessions
+            .get(&id)
+            .and_then(|s| s.login.as_ref())
+            .map(|l| lossy(l.name.0.as_bytes()))
+            .unwrap_or_default()
+    }
+
+    /// The logged-in user's name, line type and port of a session.
+    pub(crate) fn session_user(&self, id: SessionId) -> Option<&LoggedIn> {
+        self.sessions.get(&id)?.login.as_ref()
+    }
+
+    pub(super) fn tick_sessions(&mut self, now: Instant) {
+        let t = self.env.cfg.timers.clone();
+        let mut dead = Vec::new();
+        let mut keepalive = Vec::new();
+        let mut alt = Vec::new();
+        for (id, s) in &self.sessions {
+            if s.login.is_none() {
+                if now.saturating_duration_since(s.accepted) > t.login {
+                    dead.push(*id);
+                }
+                continue;
+            }
+            if now.saturating_duration_since(s.last_rx) > t.session_dead {
+                dead.push(*id);
+                continue;
+            }
+            if now.saturating_duration_since(s.last_tx) > t.keepalive {
+                keepalive.push(*id);
+            }
+            if now >= s.next_alt {
+                alt.push(*id);
+            }
+        }
+        for id in dead {
+            debug!(id, "session timed out");
+            self.drop_session(id);
+        }
+        for id in keepalive {
+            self.send_to_secondary(id, &ToSecondary::Keepalive(Keepalive));
+        }
+        for id in alt {
+            let nodes = self.alt_records(now);
+            if let Some(s) = self.sessions.get_mut(&id) {
+                s.next_alt = now + t.alt_nodes;
+            }
+            if !nodes.is_empty() {
+                self.send_to_secondary(id, &ToSecondary::AltPrimaries(AltPrimaries { nodes }));
+            }
+        }
+    }
+
+    // -- incoming frames ----------------------------------------------------------------------
+
+    pub(super) fn on_session_frame(&mut self, id: SessionId, frame: &Frame, now: Instant) {
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        s.last_rx = now;
+        if s.ignore {
+            return;
+        }
+        let logged_in = s.login.is_some();
+        let msg = match SecondaryMessage::from_frame(frame) {
+            Ok(m) => m,
+            Err(e) => {
+                debug!(id, frame = frame.id, error = %e, "malformed secondary frame");
+                if !logged_in {
+                    self.drop_session(id);
+                }
+                return;
+            }
+        };
+        if !logged_in {
+            if let SecondaryMessage::Login(l) = msg {
+                self.on_login(id, &l, now);
+            } else {
+                debug!(id, "first frame is not a login");
+                self.drop_session(id);
+            }
+            return;
+        }
+        self.on_secondary_message(id, msg, now);
+    }
+
+    fn on_login(&mut self, id: SessionId, login: &Login, now: Instant) {
+        let client_id = self.pick_client_id();
+        let name = UserName::assign(&login.name, client_id, |lo, hi| {
+            rand::rng().random_range(lo..=hi)
+        });
+        let Some(s) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let addr = SocketAddr::V4(SocketAddrV4::new(*s.addr.ip(), login.port));
+        s.login = Some(LoggedIn {
+            name: name.clone(),
+            client_id,
+            line_type: login.line_type,
+            tcp_port: login.port,
+            since: now,
+        });
+        let key = name.0.as_bytes().to_vec();
+        let shown = lossy(&key);
+        self.by_name.insert(key, id);
+        self.send_to_secondary(id, &ToSecondary::ClientId(ClientId { client_id }));
+        debug!(id, name = %shown, "secondary logged in");
+        self.emit(NodeEvent::SecondaryLogin { name: shown, addr });
+        self.publish_status(now);
+    }
+
+    /// A client ID unique among this node's users (03-secondary §4).
+    fn pick_client_id(&self) -> u16 {
+        let mut rng = rand::rng();
+        loop {
+            let c: u16 = rng.random_range(10_000..65_000);
+            let used = self
+                .sessions
+                .values()
+                .any(|s| s.login.as_ref().is_some_and(|l| l.client_id == c))
+                || self.own_user.name.client_id() == Some(c);
+            if !used {
+                return c;
+            }
+        }
+    }
+
+    fn on_secondary_message(&mut self, id: SessionId, msg: SecondaryMessage, now: Instant) {
+        let max_files = self.env.cfg.max_files_per_secondary;
+        match msg {
+            SecondaryMessage::Login(_)
+            | SecondaryMessage::Keepalive(_)
+            | SecondaryMessage::AnnounceName(_) => {}
+            SecondaryMessage::QueueStatus(q) => {
+                if let Some(s) = self.sessions.get_mut(&id) {
+                    if q.status.is_valid() {
+                        s.status = q.status;
+                    } else {
+                        s.ignore = true;
+                    }
+                }
+            }
+            SecondaryMessage::RenameQueued(r) => self.on_rename_queued(id, &r),
+            SecondaryMessage::IndexAddFile(f) => {
+                self.with_index(id, |ix, room| {
+                    ix.add(
+                        Bytes::copy_from_slice(f.path.as_bytes()),
+                        f.info,
+                        max_files,
+                        room,
+                    )
+                });
+            }
+            SecondaryMessage::IndexRemoveFile(f) => {
+                self.with_index(id, |ix, _| ix.remove(f.path.as_bytes()));
+            }
+            SecondaryMessage::IndexAddFolder(f) => {
+                let mut base = f.folder.as_bytes().to_vec();
+                if base.last() != Some(&b'\\') {
+                    base.push(b'\\');
+                }
+                self.with_index(id, |ix, room| {
+                    let start = ix.bytes();
+                    for file in f.files {
+                        let mut path = base.clone();
+                        path.extend_from_slice(file.name.as_bytes());
+                        let left = room.saturating_sub(ix.bytes().saturating_sub(start));
+                        ix.add(Bytes::from(path), file.info, max_files, left);
+                    }
+                });
+            }
+            SecondaryMessage::IndexRemoveFolder(f) => {
+                self.with_index(id, |ix, _| ix.remove_folder(f.path.as_bytes()));
+            }
+            SecondaryMessage::Whois(w) => {
+                if self.flood_ok(id, now) {
+                    self.on_whois_request(id, &w.peer, &w.user, now);
+                }
+            }
+            SecondaryMessage::SendPm(p) => {
+                if self.flood_ok(id, now) {
+                    self.on_send_pm(id, &p, now);
+                }
+            }
+            SecondaryMessage::PmAck(a) => self.on_pm_ack(id, &a, now),
+            SecondaryMessage::KeywordSearch(k) => {
+                if self.flood_ok(id, now) {
+                    self.on_keyword_search(id, &k, now);
+                }
+            }
+            SecondaryMessage::HashSearch(h) => {
+                if self.flood_ok(id, now) {
+                    self.on_hash_search(id, &h, now);
+                }
+            }
+            SecondaryMessage::StopSearch(s) => {
+                if let Some(sess) = self.sessions.get_mut(&id) {
+                    sess.recent.remove(s.search_id);
+                }
+            }
+            SecondaryMessage::BrowseRequest(b) => {
+                if self.flood_ok(id, now) {
+                    self.on_browse_request(id, &b.peer, &b.user, now);
+                }
+            }
+            SecondaryMessage::BrowseEnd(b) => self.on_browse_end(id, &b.peer, &b.user),
+            SecondaryMessage::Unknown(frame) => self.on_unknown_frame(id, &frame, now),
+        }
+    }
+
+    fn on_unknown_frame(&mut self, id: SessionId, frame: &Frame, now: Instant) {
+        if frame.id == LIST_REQUEST {
+            self.on_list_request(id, now);
+            return;
+        }
+        match TransferRequest::from_frame(frame) {
+            Ok(Some(m)) => {
+                if self.flood_ok(id, now) {
+                    self.on_transfer_request(id, m, now);
+                }
+            }
+            Ok(None) => debug!(id, frame = frame.id, "unhandled secondary frame"),
+            Err(e) => debug!(id, frame = frame.id, error = %e, "malformed transfer frame"),
+        }
+    }
+
+    fn flood_ok(&mut self, id: SessionId, now: Instant) -> bool {
+        let ok = self
+            .sessions
+            .get_mut(&id)
+            .is_some_and(|s| s.flood.admit(now));
+        if !ok {
+            debug!(id, "flood guard: message dropped");
+        }
+        ok
+    }
+
+    // -- users --------------------------------------------------------------------------------
+
+    /// The user with this full name, local session or the node's own user.
+    pub(crate) fn lookup_user(&self, name: &[u8]) -> Option<UserRef> {
+        if let Some(id) = self.session_by_name(name) {
+            return Some(UserRef::Session(id));
+        }
+        (self.own_user.name.0.as_bytes() == name).then_some(UserRef::Own)
+    }
+
+    pub(crate) fn user_info(&self, user: UserRef, now: Instant) -> Option<UserInfo> {
+        match user {
+            UserRef::Session(id) => {
+                let s = self.sessions.get(&id)?;
+                let l = s.login.as_ref()?;
+                Some(UserInfo {
+                    line_type: l.line_type,
+                    online_secs: u32::try_from(now.saturating_duration_since(l.since).as_secs())
+                        .unwrap_or(u32::MAX),
+                    files: u16::try_from(s.index.len()).unwrap_or(u16::MAX),
+                    status: s.status.clone(),
+                })
+            }
+            UserRef::Own => Some(UserInfo {
+                line_type: self.env.cfg.line_type,
+                online_secs: u32::try_from(
+                    now.saturating_duration_since(self.own_user.since).as_secs(),
+                )
+                .unwrap_or(u32::MAX),
+                files: 0,
+                status: Self::own_status(),
+            }),
+        }
+    }
+
+    /// A name as bytes, for building raw strings.
+    pub(crate) fn raw(text: &str) -> RawString {
+        RawString::new(text.as_bytes()).unwrap_or(RawString::EMPTY)
+    }
+}

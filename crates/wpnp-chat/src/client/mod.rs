@@ -1,0 +1,493 @@
+//! The chat client (06-chat §2–§8): join a channel, report what happens in it, send text and
+//! actions, follow redirects.
+//!
+//! [`Client::connect`] parses the channel name, connects to the host it names, runs the
+//! `0x57`/`0x58` handshake, sends `0x13ED` and `0x64` and returns once the host confirmed the
+//! join with the client's own `0x71`. The session then runs in its own task; the [`Client`]
+//! handle sends and the [`Events`] stream reports everything the host sends.
+
+mod config;
+mod events;
+
+use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout};
+use wpnp_crypto::HandshakePair;
+use wpnp_net::conn::{self, FrameReader, FrameWriter};
+use wpnp_proto::chat::{
+    ChannelName, ClientMessage, HostMessage, InfoUpdate, Login, Outgoing, UserEntry,
+};
+use wpnp_proto::frame::Frame;
+use wpnp_proto::types::{LineType, RawString, UserName};
+
+pub use config::ClientConfig;
+pub use events::{Disconnect, Event, Events};
+
+use crate::error::{Error, Result};
+
+#[derive(Debug)]
+enum Command {
+    Send(Frame),
+    Shutdown(oneshot::Sender<()>),
+}
+
+/// What the client has learned about the channel so far.
+#[derive(Debug)]
+struct State {
+    channel: ChannelName,
+    topic: Option<RawString>,
+    motd: Vec<RawString>,
+    users: Vec<UserEntry>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    cmd: mpsc::UnboundedSender<Command>,
+    state: Mutex<State>,
+    me: UserName,
+}
+
+/// Handle to a joined channel. Cloning shares the session; it ends when the last handle is
+/// dropped or [`shutdown`](Self::shutdown) is called.
+#[derive(Clone, Debug)]
+pub struct Client {
+    shared: Arc<Shared>,
+}
+
+/// What a received frame asks the session to do.
+enum Step {
+    Continue,
+    Redirect(ChannelName),
+}
+
+/// Frame interpretation shared by the join phase and the running session.
+struct Core {
+    tx: mpsc::UnboundedSender<Event>,
+    shared: Arc<Shared>,
+    peer: SocketAddrV4,
+    joined: bool,
+}
+
+impl Core {
+    fn emit(&self, e: Event) {
+        // The receiver may be gone while the handle is still in use; events are then dropped.
+        let _ = self.tx.send(e);
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn user_joined(&mut self, entry: UserEntry, real_ip: Option<std::net::Ipv4Addr>) {
+        let own = entry.name == self.shared.me;
+        {
+            let mut st = self.state();
+            st.users.retain(|u| u.key() != entry.key());
+            st.users.push(entry.clone());
+        }
+        self.emit(Event::UserJoined { entry, real_ip });
+        if own && !self.joined {
+            self.joined = true;
+            self.emit(Event::Joined);
+        }
+    }
+
+    fn user_listed(&mut self, entry: UserEntry) {
+        {
+            let mut st = self.state();
+            st.users.retain(|u| u.key() != entry.key());
+            st.users.push(entry.clone());
+        }
+        self.emit(Event::UserListed(entry));
+    }
+
+    fn on_frame(&mut self, frame: &Frame) -> Step {
+        let msg = match HostMessage::from_frame(frame) {
+            Ok(m) => m,
+            Err(e) => {
+                // A malformed body drops that message only (06-chat §5).
+                tracing::debug!(id = frame.id, error = %e, "dropping malformed chat message");
+                return Step::Continue;
+            }
+        };
+        match msg {
+            HostMessage::LoginAccepted | HostMessage::LoginMarker | HostMessage::Keepalive => {}
+            HostMessage::Topic(t) => {
+                self.state().topic = Some(t.clone());
+                self.emit(Event::Topic(t));
+            }
+            HostMessage::Motd(t) => {
+                self.state().motd.push(t.clone());
+                self.emit(Event::Motd(t));
+            }
+            HostMessage::Renamed(base) => {
+                let channel = ChannelName::new(base.clone(), *self.peer.ip(), self.peer.port());
+                self.state().channel = channel.clone();
+                self.emit(Event::Renamed { base, channel });
+            }
+            HostMessage::UserJoined(e) | HostMessage::LegacyJoined(e) => self.user_joined(e, None),
+            HostMessage::UserJoinedReal(r) => self.user_joined(r.entry, Some(r.real_ip)),
+            HostMessage::UserListed(e) | HostMessage::LegacyListed(e) => self.user_listed(e),
+            HostMessage::UserLeft(k) => {
+                self.state().users.retain(|u| u.key() != k);
+                self.emit(Event::UserLeft(k));
+            }
+            HostMessage::UserUpdated(u) | HostMessage::LegacyUpdated(u) => {
+                {
+                    let mut st = self.state();
+                    st.users.retain(|e| e.key() != u.old);
+                    st.users.push(u.new.clone());
+                }
+                self.emit(Event::UserUpdated {
+                    old: u.old,
+                    new: u.new,
+                });
+            }
+            HostMessage::Chat(l) => self.emit(Event::Chat {
+                sender: l.sender,
+                text: l.text,
+                flag: l.flag,
+            }),
+            HostMessage::Action(l) => self.emit(Event::Action {
+                name: l.name,
+                text: l.text,
+            }),
+            HostMessage::System(t) | HostMessage::NameLine(t) => self.emit(Event::System(t)),
+            HostMessage::Redirect(t) => match ChannelName::parse(t.as_bytes()) {
+                Ok(ch) => {
+                    self.emit(Event::Redirect(ch.clone()));
+                    return Step::Redirect(ch);
+                }
+                Err(e) => tracing::debug!(error = %e, "ignoring redirect to a malformed name"),
+            },
+            HostMessage::Unknown(f) => self.emit(Event::Unknown(f)),
+        }
+        Step::Continue
+    }
+}
+
+impl Client {
+    /// Join the channel named by the full name `channel` (06-chat §1): connect to the host it
+    /// names, log in and wait for the join. A host that redirects the joining client is followed
+    /// up to [`max_redirects`](ClientConfig::max_redirects) times.
+    pub async fn connect(channel: &[u8], cfg: &ClientConfig) -> Result<(Self, Events)> {
+        let mut target = ChannelName::parse(channel)?;
+        let mut from: Option<RawString> = None;
+        let mut redirects = 0;
+        loop {
+            match Self::connect_once(&target, from.as_ref(), cfg).await {
+                Err(Error::Redirected(next)) => {
+                    redirects += 1;
+                    if redirects > cfg.max_redirects {
+                        return Err(Error::TooManyRedirects(cfg.max_redirects));
+                    }
+                    from = Some(target.to_raw());
+                    target = next;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Join `to` after the session in `from` ended with [`Disconnect::Redirected`]: the login
+    /// is preceded by the redirect notice `0x13EE` (06-chat §3.2, §8).
+    pub async fn connect_redirected(
+        from: &ChannelName,
+        to: &ChannelName,
+        cfg: &ClientConfig,
+    ) -> Result<(Self, Events)> {
+        Self::connect_once(to, Some(&from.to_raw()), cfg).await
+    }
+
+    async fn connect_once(
+        channel: &ChannelName,
+        redirected_from: Option<&RawString>,
+        cfg: &ClientConfig,
+    ) -> Result<(Self, Events)> {
+        let addr = SocketAddr::V4(channel.addr);
+        let c = conn::connect_tcp(addr, HandshakePair::Alt, &cfg.handshake)
+            .await?
+            .into_session()?;
+        let (_, reader, writer) = c.into_split();
+        Self::establish(reader, writer, channel, redirected_from, cfg).await
+    }
+
+    /// Like [`connect`](Self::connect) over an already open stream to the host. A redirect while
+    /// joining is reported as [`Error::Redirected`] instead of being followed.
+    pub async fn connect_stream<S>(
+        stream: S,
+        channel: &ChannelName,
+        redirected_from: Option<&RawString>,
+        cfg: &ClientConfig,
+    ) -> Result<(Self, Events)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let c = conn::connect(stream, HandshakePair::Alt, &cfg.handshake)
+            .await?
+            .into_session()?;
+        let (_, reader, writer) = c.into_split();
+        Self::establish(reader, writer, channel, redirected_from, cfg).await
+    }
+
+    async fn establish<S>(
+        mut reader: FrameReader<S>,
+        mut writer: FrameWriter<S>,
+        channel: &ChannelName,
+        redirected_from: Option<&RawString>,
+        cfg: &ClientConfig,
+    ) -> Result<(Self, Events)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let login = Login {
+            channel: channel.to_raw(),
+            line_type: cfg.line_type,
+            ip: cfg.ip,
+            port: cfg.port,
+            files: cfg.files,
+            name: cfg.user_name.clone(),
+        };
+        let mut hello = vec![ClientMessage::NewClient];
+        if let Some(from) = redirected_from {
+            hello.push(ClientMessage::RedirectNotice(from.clone()));
+        }
+        hello.push(ClientMessage::Login(login));
+        for m in &hello {
+            timeout(cfg.write_timeout, writer.send(m.to_frame()?))
+                .await
+                .map_err(|_| Error::Timeout("write"))??;
+        }
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            cmd: cmd_tx,
+            state: Mutex::new(State {
+                channel: channel.clone(),
+                topic: None,
+                motd: Vec::new(),
+                users: Vec::new(),
+            }),
+            me: cfg.user_name.clone(),
+        });
+        let mut core = Core {
+            tx: ev_tx,
+            shared: Arc::clone(&shared),
+            peer: channel.addr,
+            joined: false,
+        };
+
+        let join = async {
+            while !core.joined {
+                let Some(frame) = reader.next().await.transpose()? else {
+                    return Err(Error::LoginRejected);
+                };
+                if let Step::Redirect(to) = core.on_frame(&frame) {
+                    return Err(Error::Redirected(to));
+                }
+            }
+            Ok(())
+        };
+        timeout(cfg.join_timeout, join)
+            .await
+            .map_err(|_| Error::Timeout("join"))??;
+
+        let actor = Actor {
+            reader,
+            writer,
+            commands: cmd_rx,
+            core,
+            keepalive: cfg.keepalive_interval,
+            idle: cfg.idle_timeout,
+            write_timeout: cfg.write_timeout,
+        };
+        tokio::spawn(actor.run());
+        Ok((Self { shared }, Events::new(ev_rx)))
+    }
+
+    /// The channel as the client knows it (updated by renames).
+    #[must_use]
+    pub fn channel(&self) -> ChannelName {
+        self.state().channel.clone()
+    }
+
+    /// This client's full user name.
+    #[must_use]
+    pub fn user_name(&self) -> &UserName {
+        &self.shared.me
+    }
+
+    /// The users currently known in the channel, in order of arrival.
+    #[must_use]
+    pub fn users(&self) -> Vec<UserEntry> {
+        self.state().users.clone()
+    }
+
+    /// The current topic, once the host has sent one.
+    #[must_use]
+    pub fn topic(&self) -> Option<RawString> {
+        self.state().topic.clone()
+    }
+
+    /// The MOTD lines received so far.
+    #[must_use]
+    pub fn motd(&self) -> Vec<RawString> {
+        self.state().motd.clone()
+    }
+
+    /// True once the session task has ended.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.shared.cmd.is_closed()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn send_msg(&self, msg: &ClientMessage) -> Result<()> {
+        self.shared
+            .cmd
+            .send(Command::Send(msg.to_frame()?))
+            .map_err(|_| Error::SessionClosed)
+    }
+
+    /// Send typed text the way the original client does (06-chat §6): control bytes become
+    /// spaces, a leading `\` becomes `/`, at most 450 bytes; `/me`, `/action` and `/emote` send
+    /// an action, anything else (host commands included) goes out as a chat line.
+    pub fn send_text(&self, text: impl AsRef<[u8]>) -> Result<()> {
+        match Outgoing::parse(text.as_ref()) {
+            Outgoing::Chat(t) => self.send_msg(&ClientMessage::Text(RawString::new(t)?)),
+            Outgoing::Action(t) => self.send_msg(&ClientMessage::Action(RawString::new(t)?)),
+        }
+    }
+
+    /// Send a chat line (`0xC8`) as is. Fails above 450 bytes or with a NUL.
+    pub fn send_chat(&self, text: impl AsRef<[u8]>) -> Result<()> {
+        self.send_msg(&ClientMessage::Text(RawString::new(text)?))
+    }
+
+    /// Send an action (`0xCA`) as is.
+    pub fn send_action(&self, text: impl AsRef<[u8]>) -> Result<()> {
+        self.send_msg(&ClientMessage::Action(RawString::new(text)?))
+    }
+
+    /// Tell the host about a changed name, line type or file count (`0x65`). The host
+    /// re-validates the name and broadcasts the change as `0x74`.
+    pub fn update_info(&self, update: InfoUpdate) -> Result<()> {
+        self.send_msg(&ClientMessage::InfoUpdate(update))
+    }
+
+    /// Update only the line type and file count, keeping the name.
+    pub fn update_files(&self, line_type: LineType, files: u32) -> Result<()> {
+        let me = self
+            .state()
+            .users
+            .iter()
+            .find(|u| u.name == self.shared.me)
+            .cloned();
+        let (ip, port) = me.map_or((std::net::Ipv4Addr::UNSPECIFIED, 0), |u| (u.ip, u.port));
+        self.update_info(InfoUpdate {
+            line_type,
+            ip,
+            port,
+            files,
+            name: self.shared.me.clone(),
+        })
+    }
+
+    /// Flush what is queued, close the connection and wait until the session task has ended.
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.shared.cmd.send(Command::Shutdown(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+struct Actor<S> {
+    reader: FrameReader<S>,
+    writer: FrameWriter<S>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    core: Core,
+    keepalive: Duration,
+    idle: Duration,
+    write_timeout: Duration,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
+    /// Send a frame; a write that stalls for `write_timeout` ends the connection.
+    async fn send(&mut self, frame: Frame) -> std::result::Result<(), Disconnect> {
+        match timeout(self.write_timeout, self.writer.send(frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(Disconnect::Error(e.into())),
+            Err(_) => Err(Disconnect::Timeout),
+        }
+    }
+
+    async fn run(mut self) {
+        let mut ack = None;
+        let why = self.drive(&mut ack).await;
+        let _ = timeout(self.write_timeout, self.writer.close()).await;
+        self.core.emit(Event::Disconnected(why));
+        drop(self.core);
+        if let Some(tx) = ack {
+            let _ = tx.send(());
+        }
+    }
+
+    async fn drive(&mut self, ack: &mut Option<oneshot::Sender<()>>) -> Disconnect {
+        let keepalive = match ClientMessage::Keepalive.to_frame() {
+            Ok(f) => f,
+            Err(e) => return Disconnect::Error(e.into()),
+        };
+        let mut last_sent = Instant::now();
+        let mut last_recv = last_sent;
+        loop {
+            tokio::select! {
+                cmd = self.commands.recv() => match cmd {
+                    None => return Disconnect::Shutdown,
+                    Some(Command::Shutdown(tx)) => {
+                        *ack = Some(tx);
+                        return Disconnect::Shutdown;
+                    }
+                    Some(Command::Send(f)) => {
+                        if let Err(d) = self.send(f).await {
+                            return d;
+                        }
+                        last_sent = Instant::now();
+                    }
+                },
+                frame = self.reader.next() => match frame {
+                    None => return Disconnect::PeerClosed,
+                    Some(Err(e)) => return Disconnect::Error(e.into()),
+                    Some(Ok(f)) => {
+                        last_recv = Instant::now();
+                        if let Step::Redirect(to) = self.core.on_frame(&f) {
+                            return Disconnect::Redirected(to);
+                        }
+                    }
+                },
+                () = sleep_until(last_sent + self.keepalive) => {
+                    if let Err(d) = self.send(keepalive.clone()).await {
+                        return d;
+                    }
+                    last_sent = Instant::now();
+                }
+                () = sleep_until(last_recv + self.idle) => return Disconnect::Timeout,
+            }
+        }
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "wpnp-crypto"
+description = "WPNP obfuscation primitives: key blocks, session stream cipher, cache chain cipher, UDP cipher and token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

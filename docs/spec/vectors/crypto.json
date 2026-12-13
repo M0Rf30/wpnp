@@ -1,0 +1,521 @@
+[
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0050",
+  "source": "original-client",
+  "ident": 80,
+  "random_bytes": "44ac2bf9c4d15afc8cf2cd3f37c29acf",
+  "block": "5000e7f0696855051238ee881d4a3095",
+  "extracted_ok": true,
+  "extracted_id": 80
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0051",
+  "source": "original-client",
+  "ident": 81,
+  "random_bytes": "38ffde93fe2af890f6a57537a8dd7cbd",
+  "block": "a91099fe873458af01af60910ace9277",
+  "extracted_ok": true,
+  "extracted_id": 81
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0052",
+  "source": "original-client",
+  "ident": 82,
+  "random_bytes": "d5815fd0c1ff881f3b410f0958789ebd",
+  "block": "49c440c099072e762d1a96a39683ef4f",
+  "extracted_ok": true,
+  "extracted_id": 82
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0053",
+  "source": "original-client",
+  "ident": 83,
+  "random_bytes": "9dc8781c4e0472c4dd37b54eac1b36f5",
+  "block": "0f267ac12b4cf4b1c0751c5dabc66cb7",
+  "extracted_ok": true,
+  "extracted_id": 83
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0054",
+  "source": "original-client",
+  "ident": 84,
+  "random_bytes": "c6414f521f08c2ce6b13c0fe7f057024",
+  "block": "d61b689b9265afa2cd0700028c33599c",
+  "extracted_ok": true,
+  "extracted_id": 84
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0057",
+  "source": "original-client",
+  "ident": 87,
+  "random_bytes": "50ea0d54b7da1dff8e72a39f2a291fc8",
+  "block": "f8e2b00d2638f1870915ebb46af4ac95",
+  "extracted_ok": true,
+  "extracted_id": 87
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_0058",
+  "source": "original-client",
+  "ident": 88,
+  "random_bytes": "b4042c6fa73d6f35562397accbbbac97",
+  "block": "ff41881c9e234e3e1e6748f7b2499436",
+  "extracted_ok": true,
+  "extracted_id": 88
+ },
+ {
+  "kind": "block_generation",
+  "name": "gen_id_1234",
+  "source": "original-client",
+  "ident": 4660,
+  "random_bytes": "96e719bc6771e3ab375c42a1fa08292a",
+  "block": "ca617e2a53c5e052f871e0b15738acd0",
+  "extracted_ok": true,
+  "extracted_id": 4660
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_50",
+  "source": "original-client",
+  "block": "5000e7f0696855051238ee881d4a3095",
+  "expect_id": 80,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_51",
+  "source": "original-client",
+  "block": "a91099fe873458af01af60910ace9277",
+  "expect_id": 81,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_52",
+  "source": "original-client",
+  "block": "49c440c099072e762d1a96a39683ef4f",
+  "expect_id": 82,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_53",
+  "source": "original-client",
+  "block": "0f267ac12b4cf4b1c0751c5dabc66cb7",
+  "expect_id": 83,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_54",
+  "source": "original-client",
+  "block": "d61b689b9265afa2cd0700028c33599c",
+  "expect_id": 84,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_57",
+  "source": "original-client",
+  "block": "f8e2b00d2638f1870915ebb46af4ac95",
+  "expect_id": 87,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_58",
+  "source": "original-client",
+  "block": "ff41881c9e234e3e1e6748f7b2499436",
+  "expect_id": 88,
+  "accepted": true,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_corrupt_0",
+  "source": "original-client",
+  "block": "f8e2b01d2638f1870915ebb46af4ac95",
+  "expect_id": 87,
+  "accepted": false,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_corrupt_1",
+  "source": "original-client",
+  "block": "f8e2b00d2638f1970915ebb46af4ac95",
+  "expect_id": 87,
+  "accepted": false,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "block_extraction",
+  "name": "extract_corrupt_2",
+  "source": "original-client",
+  "block": "f8e2b00d2638f1870915eba46af4ac95",
+  "expect_id": 87,
+  "accepted": false,
+  "accepted_for_id_plus_1": false
+ },
+ {
+  "kind": "stream_cipher",
+  "name": "zeros_s0",
+  "source": "original-client",
+  "state": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "plaintext": "ccc935f6cd1f61226ae15338ae1a34004d33ba0d246ac04c81b1baf23e3bf9ee",
+  "ciphertext": "99b79dfa06f23540394b01c4f66df991848f849ed99093b8abd46a3cf0eb1e8d",
+  "state_after": [
+   91,
+   121,
+   233,
+   47
+  ]
+ },
+ {
+  "kind": "stream_cipher",
+  "name": "mixed_a",
+  "source": "original-client",
+  "state": [
+   17,
+   34,
+   51,
+   68
+  ],
+  "plaintext": "f5f79f2b4934af87f5520b69b94b0d982e85bb55b672a872637acd7466fcb60e0e8ff18463b0e4b2ba29703474f064ac68f700f5b02b3dc666f45bdeaa2ccaed",
+  "ciphertext": "85df763bbeff0ca9f5d02775eaaf88e1b01f4e4a16e5d8e0cd3c1e9a3d504d1327440797f6e54a803ebfb0ddc76458854f20a1db366011542c6e05e2dda7b907",
+  "state_after": [
+   12,
+   226,
+   55,
+   64
+  ]
+ },
+ {
+  "kind": "stream_cipher",
+  "name": "mixed_b",
+  "source": "original-client",
+  "state": [
+   254,
+   1,
+   128,
+   127
+  ],
+  "plaintext": "cd2b5157410e4dee4af2b34f430a073447de636c0e806c957ba684d6431fb5ead7424d09e15d024c5848f23d1fa6f7361d7f618d1532e70e20e2a6668de7f47e8467e546d53ec8e2a1257bdb256c9b3e4fbb498146ef7030cbf9537252dcceadd764b6a32fbb09adeae109c4a997203975352b878b145c8a42d884cf4cfda72d8e1d5dd92589082d852a7122873ee805add58942167a385286195c679f9c6994e45b8ab1098012070961f37de436ddfdc99d6e75af6547cfb11b42072482dc531c2bc3907c9617eb5e5089e40186baa8a57d119e6fb65d00abc32af38e667f022e872d49cc15c90b999b772b4fc7a6fd4c914a16db4708752b0f1544b835c0e719097dfa8701e9232f21f2812687786976ebfcc327f5931765274ba9829b4406f61ff889326ffa9492edeeee",
+  "ciphertext": "0ae243161156079f0eedffb2b2d0f3fdac87bad02ef64c9c38e8e66bf2c73149f6b853354b4d6412d46bd211f0494d23c9e3b9c63f8e1d2eb10be76a6771e2dfbd66c2b45a6e016e0858799bfc3b5135c4ce72b4bf47bc00d567645ce66b318237917275a4b43d3e28ceca5db81f92ed41ef36d796342a589fce62cd3379a254bb8dd0df3b468e9a67b4d2f52e0115725d3514984d6245b097aa85b7914d7b160f64347536047f61a6b57333b7341df95d08e5e2d5464496a46409c237fd23377c2ad3b4843bba0ea5f7c737d63e78c8522dd60d55f1b624661b9f6c0795be41d7cbd3ce5aed012c9f6e1ef5c7469a8ee2ef42d48a67fbd2791eb1ae61d885c4d4d0d7b89171793942e22dc2f395e3d743d803a2b7c51c199d033385030661c486c08dabf2d537a533bb9fff",
+  "state_after": [
+   219,
+   179,
+   194,
+   223
+  ]
+ },
+ {
+  "kind": "stream_cipher",
+  "name": "mode_cycle",
+  "source": "original-client",
+  "state": [
+   90,
+   165,
+   2,
+   60
+  ],
+  "plaintext": "3c669f2bf20894ea27e689c66b6b262e4886b8438f39ba76fef8c90c5101fbe6cf9a48d5b0c0a13da900a6adcb3d6406",
+  "ciphertext": "dd4bfb776dee0e115cacb31771efd4a4df2dceb5de265c60a29f1ab06b1a5090d6bc9f2de9824724bf9251cc8be92406",
+  "state_after": [
+   158,
+   30,
+   52,
+   88
+  ]
+ },
+ {
+  "kind": "stream_cipher",
+  "name": "decrypt_random_ct",
+  "source": "original-client",
+  "state": [
+   1,
+   2,
+   3,
+   4
+  ],
+  "plaintext": "63dcfc10d7513fa8f2fddf0fe6b389085f175b396b4e48cd1efe9f964d5b20acc47aefa88c27a4e3f84d25388c71e0dba0e55f7037153467d7df428f3af61a66",
+  "ciphertext": "9481be21c9c727b8db8c188f341a924c7f88dfa161bfdb0ecc682919d2e64692f8194157f1d4af90988285cf7a9af7c93d5552266afe70e7aae6da47627c2e59",
+  "state_after": [
+   117,
+   35,
+   82,
+   252
+  ]
+ },
+ {
+  "kind": "key_derivation",
+  "name": "keys_conn_52_acc_53",
+  "source": "derived",
+  "connector_id": 82,
+  "acceptor_id": 83,
+  "acceptor_block": "cc3d0ab071dc27c772f14d7e52fb9bfe",
+  "connector_recv_state": [
+   27,
+   176,
+   241,
+   220
+  ],
+  "connector_send_state": [
+   95,
+   114,
+   251,
+   39
+  ]
+ },
+ {
+  "kind": "session_stream",
+  "name": "session_conn_52",
+  "source": "derived",
+  "connector_id": 82,
+  "acceptor_block": "cc3d0ab071dc27c772f14d7e52fb9bfe",
+  "connector_to_acceptor_plain": "07201e12617b0feda7e1647796ff022bea8ed02a82a17593",
+  "connector_to_acceptor_cipher": "43e0d6b03d2f3b2e8e51e1848283eb486ba9f937db90c261",
+  "acceptor_to_connector_plain": "0f2337cd3794c52208006d6b1af0c0cbd625658aac2c9faa",
+  "acceptor_to_connector_cipher": "92313b3fde5c23f4790aff8f8ae13430353c5b792571459d"
+ },
+ {
+  "kind": "key_derivation",
+  "name": "keys_conn_57_acc_58",
+  "source": "derived",
+  "connector_id": 87,
+  "acceptor_id": 88,
+  "acceptor_block": "2f93a369c9860ea36f486cd7c5e1b8ec",
+  "connector_recv_state": [
+   129,
+   105,
+   72,
+   134
+  ],
+  "connector_send_state": [
+   29,
+   111,
+   225,
+   14
+  ]
+ },
+ {
+  "kind": "session_stream",
+  "name": "session_conn_57",
+  "source": "derived",
+  "connector_id": 87,
+  "acceptor_block": "2f93a369c9860ea36f486cd7c5e1b8ec",
+  "connector_to_acceptor_plain": "c43bcad76c008a9b0a6b5fc933154a6de28404a897c52526",
+  "connector_to_acceptor_cipher": "06f4a4980946e9eac4c7327827710b0924e31cc86131c906",
+  "acceptor_to_connector_plain": "2e6a7c07bcbee841f745c55d4e9f747f615164c6f728d718",
+  "acceptor_to_connector_cipher": "28545055628b636ef1b31df2681d2ae543b864ffa3f7fce1"
+ },
+ {
+  "kind": "key_derivation",
+  "name": "keys_conn_50_acc_51",
+  "source": "derived",
+  "connector_id": 80,
+  "acceptor_id": 81,
+  "acceptor_block": "55ea0567ca30795bb1bec1ec0aa4daff",
+  "connector_recv_state": [
+   157,
+   48,
+   190,
+   236
+  ],
+  "connector_send_state": [
+   99,
+   10,
+   193,
+   91
+  ]
+ },
+ {
+  "kind": "session_stream",
+  "name": "session_conn_50",
+  "source": "derived",
+  "connector_id": 80,
+  "acceptor_block": "55ea0567ca30795bb1bec1ec0aa4daff",
+  "connector_to_acceptor_plain": "8f6c68082389d2e47f1e175a90bc432fb946e6a9471109f3",
+  "connector_to_acceptor_cipher": "709a31975a6f69e3e4e58aa97ddef987093e5f6a1775fd27",
+  "acceptor_to_connector_plain": "b79f110a26f6229fa3452526e7bc1642aeb42bf227d50fff",
+  "acceptor_to_connector_cipher": "45c07099e7b4839f207505b17c0a272cede3a07fecbb3945"
+ },
+ {
+  "kind": "session_stream",
+  "name": "live_session_conn_52",
+  "source": "live-capture",
+  "connector_id": 82,
+  "connector_block": "9a41edd10eeab1de6d18042ae056858c",
+  "acceptor_block": "6bda42fa6cabee24e561df184c44d6e5",
+  "connector_to_acceptor_plain": "e9030e005370656350726f6265000700000084031500393030312031206f66203120617661696c61626c65e8fd0000",
+  "connector_to_acceptor_cipher": "50df7576b1c2da6c74dfeff409cb67fe0f3b376ecda4dabf3aca2ef96620c52703e5e6685345af890c5ab1fcb96a82",
+  "acceptor_to_connector_plain": "60040200c791",
+  "acceptor_to_connector_cipher": "f6f2932b7900"
+ },
+ {
+  "kind": "udp_cipher",
+  "name": "udp_1",
+  "source": "original-client",
+  "prefix": "c3c20624",
+  "payload": "07",
+  "datagram": "c71419e1b8",
+  "notes": "datagram decoded by the original client routine; first output byte of the prefix is not preserved by decoding"
+ },
+ {
+  "kind": "udp_cipher",
+  "name": "udp_6",
+  "source": "original-client",
+  "prefix": "c6eae1ec",
+  "payload": "292e3b83d5a9",
+  "datagram": "dac78adc13094fa1693a",
+  "notes": "datagram decoded by the original client routine; first output byte of the prefix is not preserved by decoding"
+ },
+ {
+  "kind": "udp_cipher",
+  "name": "udp_17",
+  "source": "original-client",
+  "prefix": "afe2ff7b",
+  "payload": "2a0f9e2cf60b7539fef88205bc9a496756",
+  "datagram": "e0705a6900ef66f6cfc8d8892cf521a480251be752",
+  "notes": "datagram decoded by the original client routine; first output byte of the prefix is not preserved by decoding"
+ },
+ {
+  "kind": "udp_cipher",
+  "name": "udp_100",
+  "source": "original-client",
+  "prefix": "20db1158",
+  "payload": "a7cf8065dc666dc470a26b4544feb314208d5639e6f18c6dd3c3fca1e7a426108e158fb59e0945cfe8610c887948183be437bc276566f3835b05f1125b738bb151c9722cd2c642e6e86403c0afeda768323f6d7cc72c9ea48608b22a13e1afd78cf90e6f",
+  "datagram": "1016141168d3198134d9df8858dedf080b79151c196818419cc7e48c232278b3d49e35a6eb12ff36c9af9ffbbc25511b444eabf437aba0a982b05934da0b2394d8011672d8d66a248edbafc97f89c8d5eb98296f9c726d65e4340f525a49b48dc77cf0f2aec44726",
+  "notes": "datagram decoded by the original client routine; first output byte of the prefix is not preserved by decoding"
+ },
+ {
+  "kind": "udp_cipher",
+  "name": "udp_400",
+  "source": "original-client",
+  "prefix": "45fcf925",
+  "payload": "ab47f04ce1fc2c71e09454839fc36a9b488bfe66d23a02c10e16cd3efb2f5521ead3ce897ef2fc41addef3a23762d60f85420b12634f740691a4b57dff35ff3e8065df0bc0d351686f6e4577b15ca1a1636f6331447a432d84c631ded74066ce093166b7b83baf6024f6360c13f64b615e3a68585090301f44ec2731a7c8efdab5dc6bbf0614665cd0e8b8bdcf63543007a52bcf61ae848f3b51cf44a8bddd5ccf695e24ae9af03305b619768b99ac6ecf5d27c7fe6d3dca0b3a377983e3cd1964c0053284808daed433e32717c551c5f156fd1ddbfdd791cc9fbb92f78a91970d077d1550d1c71ba1cb19a32572dbf4807c1732ef497d3a19d5e93c681ab64f3fbae247d5e986d6ba4694417af63a9eb78c8b618e7a617f64141f048a84d90d1334718e252c5278bff7f5b56badaffd44263de56de3d984c74dbc4ea6945edabd31eca5282addf8ed9904269e6d299bfda7904970b7a7bb3ca5e18ee09ceaa271cc7f2bb9bb0cbacac663bcc74f5a5a2de8900b711d51970bd8209c2bab298c35a02b0d4931d87d70faadebc9b3acaa",
+  "datagram": "44417d198eb9af0c140e047f7597c0f83d379959d65e2b3204b7417bafc2df7d41219fb97c5b5a666b160311575e5508c1aa1fcc870481f61703dcd6dadf253d19b3c4424f28628061e4eeeef700af609b83ac43f02fbee9721abcd335efff3e0d98d40612982a25ba9239461f44c0a77b27b9e948cfda8da7d44d90f3a12ff5755021e1cf76213eceadfecd42ba511660e4d0188ef632fea3a8282d07e47081d0249c1a410f40de59c7a5f3f3362fec1129845d3ff0906c1bf898280a1b34e1da82d00737a690c5683acd20b37bb7a8a6995e6accec9c61d271d07dd366adfb2a19c6607cfa2d86ff97d1277eca022467d3c953df18808c0388924dc9e55da5ed88c7b6f6759f26df7dbf135ad8ef8b94c7fa4d2695d968019911d2c9ae460ad2943318f161d03c9a7dc6931c3a1662846ba52a6895aa3f73aec13d3e37b3b265ed79481f72e29e196972e817bc439514b3f1b71441352c37bee2fae5311a6c08e5100793923249f958534295b934de14a7d7a0673a365c26b48380beb9b7ed0004bb87f3de60fc55c14e91cad39b84835d302f",
+  "notes": "datagram decoded by the original client routine; first output byte of the prefix is not preserved by decoding"
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_0",
+  "source": "original-client",
+  "b1": 130,
+  "random_bytes": "3f8666f7",
+  "token": "43d7c4d91a99",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_0_corrupt",
+  "source": "original-client",
+  "token": "03d7c4d91a99",
+  "valid": false
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_1",
+  "source": "original-client",
+  "b1": 26,
+  "random_bytes": "d8b13678",
+  "token": "db0ea02bfa82",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_1_corrupt",
+  "source": "original-client",
+  "token": "db4ea02bfa82",
+  "valid": false
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_2",
+  "source": "original-client",
+  "b1": 126,
+  "random_bytes": "4abcf78e",
+  "token": "6867f25069f8",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_2_corrupt",
+  "source": "original-client",
+  "token": "6867b25069f8",
+  "valid": false
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_3",
+  "source": "original-client",
+  "b1": 110,
+  "random_bytes": "5807d54f",
+  "token": "ba6c0058d72b",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_3_corrupt",
+  "source": "original-client",
+  "token": "ba6c0018d72b",
+  "valid": false
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_4",
+  "source": "original-client",
+  "b1": 81,
+  "random_bytes": "accf6bc8",
+  "token": "2ced41ea09ed",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_4_corrupt",
+  "source": "original-client",
+  "token": "2ced41ea49ed",
+  "valid": false
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_5",
+  "source": "original-client",
+  "b1": 67,
+  "random_bytes": "888ae3e6",
+  "token": "941f7177c8bf",
+  "valid": true
+ },
+ {
+  "kind": "udp_token",
+  "name": "token_5_corrupt",
+  "source": "original-client",
+  "token": "941f7177c8ff",
+  "valid": false
+ },
+ {
+  "kind": "block_mangle",
+  "name": "mangle_counting",
+  "source": "derived",
+  "input": "000102030405060708090a0b0c0d0e0f",
+  "output": "fff10d7473faf6087f7ef5fb037a790f",
+  "notes": "transform applied by the community patch to a received block before retrying identification; involutive"
+ }
+]

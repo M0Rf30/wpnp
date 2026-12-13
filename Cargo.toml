@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/M0Rf30/wpnp"
+
+[workspace.dependencies]
+wpnp-crypto = { path = "crates/wpnp-crypto" }
+serde_json = "1"
+thiserror = "2"
+hex = "0.4"
+tokio-util = { version = "0.7", default-features = false }
+bytes = "1"
+wpnp-proto = { path = "crates/wpnp-proto" }
+tokio = "1"
+tracing = "0.1"
+rand = "0.9"
+futures-util = { version = "0.3", default-features = false }
+wpnp-net = { path = "crates/wpnp-net" }
+wpnp-chat = { path = "crates/wpnp-chat" }
+wpnp-transfer = { path = "crates/wpnp-transfer" }
+md-5 = "0.10"
+sha2 = "0.10"
+flate2 = "1"
+argon2 = "0.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

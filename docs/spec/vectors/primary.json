@@ -1,0 +1,424 @@
+[
+ {
+  "name": "pframe-heartbeat-n",
+  "source": "derived",
+  "kind": "p_frame",
+  "frame": "0506070871182b1ae803005a00020501004e",
+  "payload": "4e",
+  "dup_checksum": "0000004e"
+ },
+ {
+  "name": "pframe-hash-search-u",
+  "source": "derived",
+  "kind": "p_frame",
+  "frame": "0506070871182b1aea03003c0002051300550502101112131415161718191a1b1c1d1e1f",
+  "payload": "550502101112131415161718191a1b1c1d1e1f",
+  "dup_checksum": "00020555"
+ },
+ {
+  "name": "pframe-keyword-search-s",
+  "source": "derived",
+  "kind": "p_frame",
+  "frame": "c000020171182b1a000400110300040e005300036d6574616c6c6963610000",
+  "payload": "5300036d6574616c6c6963610000",
+  "dup_checksum": "60011d5a"
+ },
+ {
+  "name": "node-record-12",
+  "source": "derived",
+  "kind": "node_record",
+  "record": "47aca33571182b1a00040c00"
+ },
+ {
+  "name": "udp-link-a",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "41788948badf4001032b1a",
+  "length": 11,
+  "datagram_prefix_00000000": "25551f52b1a719e6ed35400a22b19c"
+ },
+ {
+  "name": "udp-link-b",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "42788948badf4008bfc46603d2",
+  "length": 13,
+  "datagram_prefix_00000000": "69faf22dd41370bd39a4c832f158e6c49e"
+ },
+ {
+  "name": "udp-link-c",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "43788948badf4008bfc46603d2",
+  "length": 13,
+  "datagram_prefix_00000000": "e41d5123856bdc177ddb57b11c247dffc6"
+ },
+ {
+  "name": "udp-link-d-one-record",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "44788948badf4008bfc46603d2cb0071094019010047aca33571182b1a00040c00",
+  "length": 33,
+  "datagram_prefix_00000000": "2680356dc64e80ac7c1b356e79b0c48d08a97b5ab8ecb974d00ea3450f02a9b671801bb11d"
+ },
+ {
+  "name": "udp-link-e-one-link-one-record",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "45788948badf4008bfc46603d22b1acb00710940190100010a00000147aca33571182b1a00040c00",
+  "length": 40,
+  "datagram_prefix_00000000": "bcca83b211a27b7911b50e34d43237bbc9a21e3653eaea564a6f0adf6b644839ef3255eab34cbfb5627a7c99"
+ },
+ {
+  "name": "udp-m-c-kind3-example",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "4d43788948badf4008bfc46603d203616c6963655f31323334350068656c6c6f0057696e4d582030613030303030313138373100",
+  "length": 52
+ },
+ {
+  "name": "udp-k-a",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "4b41788948badf40626f625f3433323100",
+  "length": 17
+ },
+ {
+  "name": "udp-k-b",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "4b42788948badf4007c04200003b03393030322032206f66203220617661696c61626c6500",
+  "length": 37
+ },
+ {
+  "name": "udp-n-result-mp3",
+  "source": "derived",
+  "kind": "udp_plain",
+  "payload": "4ee8030a5a4d757369635c736f6e672e6d703300000102030405060708090a0b0c0d0e0f00093d0000093d000b4d800044ac0000fa00000007544d2a25616c6963655f313233343500393030322031206f66203220617661696c61626c6500",
+  "length": 95
+ },
+ {
+  "name": "search-n-to-177a",
+  "source": "derived",
+  "kind": "n_to_177a",
+  "n_datagram": "4ee8030a5a4d757369635c736f6e672e6d703300000102030405060708090a0b0c0d0e0f00093d0000093d000b4d800044ac0000fa00000007544d2a25616c6963655f313233343500393030322031206f66203220617661696c61626c6500",
+  "source_ip": "ad19754a",
+  "source_udp_port": 45424,
+  "secondary_search_id": 7,
+  "payload_177a": "07000000ad19754a70b14ee8030a5a4d757369635c736f6e672e6d703300000102030405060708090a0b0c0d0e0f00093d0000093d000b4d800044ac0000fa00000007544d2a25616c6963655f313233343500393030322031206f66203220617661696c61626c6500"
+ },
+ {
+  "name": "plink-handshake-frames",
+  "source": "original-client",
+  "kind": "plink_session",
+  "note": "original primaries on an isolated bed (198.18.77.50 -> 198.18.77.11); connector block, acceptor block as sent, then ciphertext of each direction and its plaintext frames",
+  "digit": "31",
+  "connector_block": "4fe8d3033edac64007f8fa173c6b4793",
+  "acceptor_block": "7f679ddedaad80037a12741b237acd7a",
+  "c2a_cipher": "b5a12e81da1bdcd1123afd3eb61c1c741c7578f09147372b6bfaaabdb281b0e8c7926ea809774b0ed96c7a8d4f536cd420f5f2f68c4c2566e6774f16e4b9e14059724051f0e8fb119e94941f351384b8d9723f9d5e5aad0ea71ac4bcb7793c56",
+  "c2a_plain_frames": [
+   "c6124d3271182b1ae80300f500020501004e",
+   "c6124d3271182b1ae90300e700020501004e",
+   "c6124d3271182b1aea03003c00020501004e",
+   "c6124d3271182b1aeb03003100020501004e"
+  ],
+  "a2c_cipher": "",
+  "a2c_plain_frames": [],
+  "total_c2a_bytes": 792,
+  "total_a2c_bytes": 0
+ },
+ {
+  "name": "plink-handshake-idle",
+  "source": "original-client",
+  "kind": "plink_session",
+  "note": "original primaries on an isolated bed (198.18.77.11 -> 198.18.77.14); connector block, acceptor block as sent, then ciphertext of each direction and its plaintext frames",
+  "digit": "31",
+  "connector_block": "c4eaa7338352f2da04e85a00095d08c7",
+  "acceptor_block": "30c71507847c55e2421213e87201bd2c",
+  "c2a_cipher": "",
+  "c2a_plain_frames": [],
+  "a2c_cipher": "",
+  "a2c_plain_frames": [],
+  "total_c2a_bytes": 0,
+  "total_a2c_bytes": 0
+ },
+ {
+  "name": "udp-orig-A",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "A",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.13:6257",
+  "datagram": "ab3f71c7630d05e1f845da6d66c522",
+  "payload": "41f6198a0f4c9605092b1a"
+ },
+ {
+  "name": "udp-orig-B",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "B",
+  "src": "198.18.77.13:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "b5ca4a2680677e70ca148f07da06e25da2",
+  "payload": "42f6198a0f4c964a946e19fcc1"
+ },
+ {
+  "name": "udp-orig-C",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "C",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.13:6257",
+  "datagram": "c47907699b9c76d2bc1fa20e4b1b87af9e",
+  "payload": "43f6198a0f4c964a946e19fcc1"
+ },
+ {
+  "name": "udp-orig-E",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "E",
+  "src": "198.18.77.13:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "bb70d2ec25d8f75b9490cce0d57f4da254933b63a046e4ddfcfcf6ca5660b71067d87fa77f66322f048c93292479befbd8fc66879327b96e666303806b3a0d7c7c707cd3",
+  "payload": "45f6198a0f4c964a946e19fcc12b1ac6124d0b4019010001c6124d32c6124d0b71182b1a04040000c6124d0e71182b1a02020000c6124d0c71182b1a02020000"
+ },
+ {
+  "name": "udp-orig-5",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "5",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.2:7940",
+  "datagram": "0fd7be3a1ed6c35d33855fdd74500640",
+  "payload": "35200b02b3641606092b1a00"
+ },
+ {
+  "name": "udp-orig-2",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "2",
+  "src": "198.18.77.2:7940",
+  "dst": "198.18.77.11:6257",
+  "datagram": "fec950340d5278d73adea4657a78ae87bc",
+  "payload": "32200b02b36416186a12854049"
+ },
+ {
+  "name": "udp-orig-3",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "3",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.2:7940",
+  "datagram": "2fcd5cca1403e18d6d4462ea53b395bb7c",
+  "payload": "33200b02b36416186a12854049"
+ },
+ {
+  "name": "udp-orig-4",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "4",
+  "src": "198.18.77.2:7940",
+  "dst": "198.18.77.11:6257",
+  "datagram": "ac0a6686df4b44d2678d26de35e85ee42a4297f809ebd98b80066fe705a9649bc759b4bdd9902d22e45f3404659e2a7d2092bf97fb28816a534fe83cb1",
+  "payload": "34200b02b36416186a12854049c6124d0b40190100c6124d0e71182b1a02020000c6124d0d71182b1a02020000c6124d0c71182b1a02020000"
+ },
+ {
+  "name": "udp-orig-G",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "G",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.50:6257",
+  "datagram": "4259dc004ad90cc90de0676461df4205b9e238d63365828da7f1e96c9fe5bc377c",
+  "payload": "471c0400e901000000280000002b1a77706e7074657374726f6f6d0000"
+ },
+ {
+  "name": "udp-orig-m-0",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.14:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "ab9b9d8911ef887f1ca4b303",
+  "payload": "4d4149a3d0013a67"
+ },
+ {
+  "name": "udp-orig-m-1",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.14:6257",
+  "datagram": "e4c34e1c2d683add886a81155ef9742d634d",
+  "payload": "4d4249a3d0013a67546bfb115a25"
+ },
+ {
+  "name": "udp-orig-m-2",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.14:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "41cbc0a4001401a50decf769c8b1a66714fdac89dba4304c51332f81b939d34a49223f9d6479b5d424e6454e1ec69f5b34a2592d87b09faa1338285eba8b108ed63ed1c75ac69eb4bd17c79fa52d",
+  "payload": "4d4349a3d0013a67546bfb115a25010008666f7874726f743130365f3536363130006563686f3130355f33323933340073686172655c77706e70746573742d73616d706c652e6d703300"
+ },
+ {
+  "name": "udp-orig-m-3",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.14:6257",
+  "datagram": "38079dff15f839f6b9ed113f0cacbc3aacb5",
+  "payload": "4d4449a3d0013a67546bfb115a25"
+ },
+ {
+  "name": "udp-orig-m-4",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.14:6257",
+  "datagram": "8fa9ee48ff8c4b1c325e5ebb",
+  "payload": "4d41baed5a8d3a16"
+ },
+ {
+  "name": "udp-orig-m-5",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.14:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "e5a2e4f392c0b50957a38d1f365a7ee7b6a9",
+  "payload": "4d42baed5a8d3a16834e4591de07"
+ },
+ {
+  "name": "udp-orig-m-6",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.11:6257",
+  "dst": "198.18.77.14:6257",
+  "datagram": "6d9b559996a14c121cabd6c30510234bc862bc5584e809cf10844c639d49b074db162ccf3056b8366ca587040650c196e54bbcc32e1a10e4756e3d9ff64aff202ea31b7947143d7278cddc17dc023251fe94",
+  "payload": "4d43baed5a8d3a16834e4591de0704c6124d0f2b1a6563686f3130355f333239333400666f7874726f743130365f35363631300073686172655c77706e70746573742d73616d706c652e6d703300"
+ },
+ {
+  "name": "udp-orig-m-7",
+  "source": "original-client",
+  "kind": "udp_capture",
+  "type": "M",
+  "src": "198.18.77.14:6257",
+  "dst": "198.18.77.11:6257",
+  "datagram": "090e2b15573a90045ffa32d115e66b08262d",
+  "payload": "4d44baed5a8d3a16834e4591de07"
+ },
+ {
+  "name": "pframe-orig-n",
+  "source": "original-client",
+  "kind": "p_frame",
+  "frame": "c6124d3271182b1ae80300f500020501004e",
+  "payload": "4e"
+ },
+ {
+  "name": "pframe-orig-z",
+  "source": "original-client",
+  "kind": "p_frame",
+  "frame": "c6124d0b71182b1ae80300bf00020901005a",
+  "payload": "5a"
+ },
+ {
+  "name": "pframe-orig-s",
+  "source": "original-client",
+  "kind": "p_frame",
+  "frame": "c6124d0e71182b1ae90300330205080c0053000277706e707465737400",
+  "payload": "53000277706e707465737400"
+ },
+ {
+  "name": "udp-orig-k-a",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "whois request (K A): token + full name",
+  "payload": "4b41a45c20e8cb1d6d7873686172653130375f343937363100",
+  "length": 25
+ },
+ {
+  "name": "udp-orig-k-b",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "whois reply (K B): token echo, line 8, online seconds u32le, files u16le, queue string",
+  "payload": "4b42a45c20e8cb1d087f0100000100393030342034206f66203420617661696c61626c6500",
+  "length": 37
+ },
+ {
+  "name": "udp-orig-j-c",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "PM (J C): sender full name, target full name, text",
+  "payload": "4a43b24e810a071c8e7882b6edd1626564353130315f3534363731006d7873686172653130375f34393736310068656c6c6f2066726f6d206f726967696e616c20776d783500",
+  "length": 70
+ },
+ {
+  "name": "udp-orig-j-d",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "PM status reply: the original sends ONE J D datagram carrying the status string at offset 14 (no separate 14-byte D)",
+  "payload": "4a44b24e810a071c8e7882b6edd153454e5400",
+  "length": 19
+ },
+ {
+  "name": "udp-orig-j-d-privacy",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "J D carrying the recipient privacy rejection text",
+  "payload": "4a446ee81eaa411537a699d0d11b4d657373616765206e6f7420616c6c6f7765642064756520746f20707269766163792073657474696e67732e00",
+  "length": 59
+ },
+ {
+  "name": "udp-orig-l-a",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "browse request (L A)",
+  "payload": "4c41838c1ca657f26d7873686172653130375f343937363100",
+  "length": 25
+ },
+ {
+  "name": "udp-orig-l-b",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "L B: both tokens, u16le chunk count = 1",
+  "payload": "4c42838c1ca657f2d19cd9be1f2f0100",
+  "length": 16
+ },
+ {
+  "name": "udp-orig-l-c",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "L C: tokens, n=1, chunk index 0 (u16le)",
+  "payload": "4c43838c1ca657f2d19cd9be1f2f010000",
+  "length": 17
+ },
+ {
+  "name": "udp-orig-l-d",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "L D: tokens, chunk index u16le, then the entry (path cstr, 16-byte hash, further fields)",
+  "payload": "4c44bbaad9af9ce76d0ad796336f000073686172655c77706e70746573742d73616d706c652e6d703300f45d2fdbfb0938a87d5032f2619a6c94400d0300400d03000b4d97001291000009000000",
+  "length": 78
+ },
+ {
+  "name": "udp-orig-plain-m-5",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "M C subtype 5 (queue position 1): sender, target, file, u32le position",
+  "payload": "4d433ac49e6aa15587960716cbf105626564363130315f323938373000626564353130315f31313335320073686172655c77706e70746573742d74776f2e6d70330001000000",
+  "length": 70
+ },
+ {
+  "name": "udp-orig-plain-m-2",
+  "source": "original-client",
+  "kind": "udp_plain",
+  "note": "M C subtype 2 (push): ipv4 of the downloader, port u16le, sender, target, file (tokens here are placeholders; layout is from the capture, 1797186910 in the mx-primary bed run)",
+  "payload": "4d43aaaaaaaaaaaabbbbbbbbbbbb02c6124d0f2b1a626564353130315f313133353200626564363130315f36313737390073686172655c77706e70746573742d6677622e6d703300",
+  "length": 72
+ }
+]

@@ -1,0 +1,40 @@
+[package]
+name = "mx"
+description = "Command-line front end for the WPNP libraries: search, browse, download, share, chat, primary node, peer cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mx"
+path = "src/main.rs"
+
+[dependencies]
+wpnp-proto.workspace = true
+wpnp-net.workspace = true
+wpnp-chat.workspace = true
+wpnp-transfer = { path = "../wpnp-transfer" }
+wpnp-node = { path = "../wpnp-node" }
+opennap = { path = "../opennap" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { workspace = true, features = ["std"] }
+hex.workspace = true
+indicatif = "0.18"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+rand.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+toml = "0.9"
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+tempfile = "3"
+
+[lints]
+workspace = true
