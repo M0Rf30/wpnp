@@ -74,7 +74,9 @@ impl NodePool {
         for r in records.into_iter().filter(NodeRecord::is_usable) {
             if let Some(&i) = self.index.get(&r.ip) {
                 let old = &mut self.nodes[i];
-                if (r.c2, r.c1, Reverse(r.age_s)) > (old.c2, old.c1, Reverse(old.age_s)) {
+                if (r.spare_secondary, r.spare_primary, Reverse(r.age_s))
+                    > (old.spare_secondary, old.spare_primary, Reverse(old.age_s))
+                {
                     *old = r;
                 }
             } else {
@@ -101,7 +103,13 @@ impl NodePool {
     #[must_use]
     pub fn into_ranked(self) -> Vec<NodeRecord> {
         let mut v: Vec<NodeRecord> = self.nodes.into_iter().map(NodeRecord::clamped).collect();
-        v.sort_by_key(|r| (Reverse(r.c2), Reverse(r.c1), r.age_s));
+        v.sort_by_key(|r| {
+            (
+                Reverse(r.spare_secondary),
+                Reverse(r.spare_primary),
+                r.age_s,
+            )
+        });
         v
     }
 }

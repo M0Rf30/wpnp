@@ -8,7 +8,7 @@
 
 mod srv;
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -18,8 +18,10 @@ use tokio::net::TcpStream;
 use tokio_util::codec::{Decoder, Encoder};
 
 use opennap::proto::UserLogin;
-use opennap::proto::{Frame, Level, LinkMsg, LinkSpeed, Login, NapCodec, Text, link_digest, ty};
-use opennap::server::{PeerConfig, Server, ServerEvent};
+use opennap::proto::{
+    Level, LinkMsg, LinkSpeed, Login, NapCodec, NapFrame, NapText, link_digest, ty,
+};
+use opennap::server::{PeerConfig, Server, ServerEvent, hash_password};
 use srv::{Raw, start_with, vector};
 
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -35,6 +37,17 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 async fn named(name: &str) -> Server {
     let name = name.to_owned();
     start_with(move |c| c.name = name).await
+}
+
+/// A server that accepts any peer clock: the captured streams carry the time of the capture.
+async fn unchecked_clock(name: &str) -> Server {
+    let name = name.to_owned();
+    start_with(move |c| {
+        c.name = name;
+        c.max_time_delta = Duration::ZERO;
+        c.warn_time_delta = Duration::ZERO;
+    })
+    .await
 }
 
 /// Let `a` and `b` know each other (symmetric password) without connecting them yet.
@@ -78,7 +91,7 @@ struct ZPeer {
 }
 
 impl ZPeer {
-    async fn connect(addr: SocketAddr) -> Self {
+    async fn connect(addr: SocketAddrV4) -> Self {
         Self {
             sock: TcpStream::connect(addr).await.expect("connect"),
             plain: BytesMut::new(),
@@ -89,11 +102,14 @@ impl ZPeer {
     }
 
     async fn send(&mut self, ty: u16, payload: &str) {
-        self.send_frame(Frame::new(ty, Bytes::copy_from_slice(payload.as_bytes())))
-            .await;
+        self.send_frame(NapFrame::new(
+            ty,
+            Bytes::copy_from_slice(payload.as_bytes()),
+        ))
+        .await;
     }
 
-    async fn send_frame(&mut self, f: Frame) {
+    async fn send_frame(&mut self, f: NapFrame) {
         let mut buf = BytesMut::new();
         NapCodec::default().encode(f, &mut buf).expect("encode");
         self.write(&buf).await;
@@ -152,7 +168,7 @@ impl ZPeer {
         Some((f.ty, String::from_utf8_lossy(&f.payload).into_owned()))
     }
 
-    async fn wait_frame(&mut self, ty: u16) -> Frame {
+    async fn wait_frame(&mut self, ty: u16) -> NapFrame {
         loop {
             let f = self.try_frame().await.expect("link closed");
             if f.ty == ty {
@@ -161,7 +177,7 @@ impl ZPeer {
         }
     }
 
-    async fn try_frame(&mut self) -> Option<Frame> {
+    async fn try_frame(&mut self) -> Option<NapFrame> {
         loop {
             if let Some(f) = NapCodec::default().decode(&mut self.plain).expect("frame") {
                 return Some(f);
@@ -204,15 +220,9 @@ async fn raw_peer(srv: &Server) -> ZPeer {
 
 /// `password_in` is what the server demands of us, `password_out` what it proves to us.
 async fn raw_peer_named(srv: &Server, name: &str, password_in: &str, password_out: &str) -> ZPeer {
-    srv.add_peer(PeerConfig {
-        name: name.into(),
-        addr: "127.0.0.1:9".into(),
-        password_in: password_in.into(),
-        password_out: password_out.into(),
-        alias: None,
-        verify_ip: true,
-        auto_link: false,
-    });
+    let mut peer = PeerConfig::new(name, "127.0.0.1:9", password_in);
+    peer.password_out = password_out.into();
+    srv.add_peer(peer);
     let mut p = ZPeer::connect(srv.local_addr()).await;
     let nonce = "0123456789ABCDEF";
     p.send(ty::LINK_HELLO, &format!("{name} {nonce} 0")).await;
@@ -287,17 +297,17 @@ async fn handshake_accepts_the_right_digest_and_syncs_state() {
     // the peer announces a user; local users can then reach it
     let rem = LinkMsg::UserLogin(UserLogin {
         login: Login {
-            nick: Text::from("remote"),
-            password: Text::from("*"),
+            nick: NapText::from("remote"),
+            password: NapText::from("*").into(),
             port: 7000,
-            client: Text::from("peerclient 1.0"),
+            client: NapText::from("peerclient 1.0"),
             speed: LinkSpeed::from_u32(5).expect("speed"),
-            extra: Text::from(""),
+            extra: NapText::from(""),
         },
-        email: Text::from("r@example.org"),
+        email: NapText::from("r@example.org"),
         connect_time: 1_700_000_000,
         ip: Ipv4Addr::new(10, 1, 2, 3),
-        server: Text::from("raw.nap"),
+        server: NapText::from("raw.nap"),
         server_port: 8888,
     })
     .encode();
@@ -717,6 +727,8 @@ async fn admin_actions_reach_users_on_other_servers() {
 async fn nick_collision_older_connection_wins() {
     let a = named("alpha.nap").await;
     let b = named("beta.nap").await;
+    // peers known before the logins: only then are the passwords kept for the link login
+    introduce(&a, &b);
     let mut old = Raw::login(a.local_addr(), "dup").await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let mut newer = Raw::login(b.local_addr(), "dup").await;
@@ -1041,7 +1053,7 @@ fn captured_digests_are_reproduced() {
 #[tokio::test]
 async fn the_captured_initiator_stream_is_accepted_and_applied() {
     let frames = inflate_vector("link_stream_initiator_to_peer");
-    let srv = named("nap-s2").await;
+    let srv = unchecked_clock("nap-s2").await;
     let mut local = Raw::login(srv.local_addr(), "viewer").await;
     let mut p = raw_peer_named(&srv, "nap-s1", "pwB", "pwA").await;
     for (t, body) in &frames {
@@ -1104,7 +1116,7 @@ async fn the_captured_initiator_stream_is_accepted_and_applied() {
 #[tokio::test]
 async fn the_captured_acceptor_stream_collision_and_quit() {
     let frames = inflate_vector("link_stream_acceptor_to_peer");
-    let srv = named("nap-s1").await;
+    let srv = unchecked_clock("nap-s1").await;
     let mut p = raw_peer_named(&srv, "nap-s2", "pwA", "pwB").await;
     for (t, body) in &frames {
         p.send(*t, body).await;
@@ -1198,8 +1210,8 @@ async fn captured_relays_are_understood() {
         "{body}"
     );
     // and a 10018 coming in is written to the local client unchanged
-    let packet = Frame::new(ty::NOTICE, Bytes::from_static(b"hello through the tunnel"));
-    let m = LinkMsg::encap(Text::from("nap-s1"), Text::from("alice"), &packet)
+    let packet = NapFrame::new(ty::NOTICE, Bytes::from_static(b"hello through the tunnel"));
+    let m = LinkMsg::encap(NapText::from("nap-s1"), NapText::from("alice"), &packet)
         .expect("encap")
         .encode();
     p.send_frame(m).await;
@@ -1557,7 +1569,7 @@ async fn the_channel_burst_skips_default_levels_and_carries_the_time() {
 }
 
 /// Everything the peer sends in the next 300 ms.
-async fn drain(p: &mut ZPeer) -> Vec<Frame> {
+async fn drain(p: &mut ZPeer) -> Vec<NapFrame> {
     let mut v = Vec::new();
     while let Ok(Some(f)) = tokio::time::timeout(Duration::from_millis(300), p.try_frame()).await {
         v.push(f);
@@ -1575,7 +1587,7 @@ async fn a_level_update_is_forwarded_verbatim_and_never_echoed() {
     op.barrier().await;
     let mut s1 = raw_peer_named(&hub, "nap-s1", "pwB", "pwA").await;
     let mut s3 = raw_peer_named(&hub, "nap-s3", "pwB", "pwA").await;
-    let quiet = |f: &Frame| f.ty == ty::CHANNEL_LEVEL;
+    let quiet = |f: &NapFrame| f.ty == ty::CHANNEL_LEVEL;
     let _ = drain(&mut s1).await;
     let _ = drain(&mut s3).await;
 
@@ -1604,4 +1616,275 @@ async fn a_level_update_is_forwarded_verbatim_and_never_echoed() {
         "echoed to its origin"
     );
     assert!(!drain(&mut s3).await.iter().any(quiet), "forwarded twice");
+}
+
+// ---- clock check, account records, whois notices ----
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+/// A scripted peer `raw.nap` with the synchronisation done on both sides.
+async fn synced_peer(srv: &Server) -> ZPeer {
+    let mut p = raw_peer(srv).await;
+    p.send(ty::LINK_SYNC_END, "").await;
+    p.wait(ty::LINK_SYNC_ACK).await;
+    until("linked", || srv.links() == ["raw.nap"]).await;
+    p
+}
+
+#[tokio::test]
+async fn a_peer_clock_off_by_a_minute_warns_and_off_by_an_hour_drops_the_link() {
+    let srv = named("nsrv.nap").await;
+    let mut boss = Raw::login(srv.local_addr(), "boss").await;
+    srv.set_level("boss", Level::Moderator).expect("level");
+    boss.send(ty::USER_MODE, "+SERVER").await;
+    boss.barrier().await;
+    let mut p = synced_peer(&srv).await;
+
+    // within the tolerance: nothing
+    p.send(ty::LINK_TIME, &format!(":raw.nap {}", unix_now() + 5))
+        .await;
+    // past `warn_time_delta` (30 s) but not past `max_time_delta` (90 s): a notice, the link stays
+    p.send(ty::LINK_TIME, &format!(":raw.nap {}", unix_now() - 60))
+        .await;
+    boss.wait_notice("the clock of raw.nap is").await;
+    assert_eq!(srv.links(), ["raw.nap"]);
+
+    // past `max_time_delta`: refused
+    p.send(ty::LINK_TIME, &format!(":raw.nap {}", unix_now() + 3600))
+        .await;
+    until("link dropped", || srv.links().is_empty()).await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_records_from_a_peer_follow_the_older_record_and_only_native_hashes() {
+    let srv = named("nsrv.nap").await;
+    srv.register_account("olduser", "pw", "o@example.org", Level::User)
+        .expect("account");
+    let mut p = synced_peer(&srv).await;
+    let hash = hash_password(b"other");
+    let level_of = |nick: &str| {
+        srv.accounts()
+            .into_iter()
+            .find(|a| a.nick == nick)
+            .map(|a| (a.level, a.email))
+    };
+
+    // a record of a nick we do not know is adopted
+    p.send(
+        ty::LINK_REGISTRATION,
+        &format!(":raw.nap newbie {hash} n@example.org Moderator 100 0"),
+    )
+    .await;
+    until("adopted", || level_of("newbie").is_some()).await;
+    assert_eq!(
+        level_of("newbie"),
+        Some((Level::Moderator, "n@example.org".into()))
+    );
+
+    // a hash in a foreign format is not taken over
+    p.send(
+        ty::LINK_REGISTRATION,
+        ":raw.nap ghost sha256$abc g@example.org User 1 0",
+    )
+    .await;
+
+    // our record is older than the peer's: it stays and is announced back
+    p.send(
+        ty::LINK_REGISTRATION,
+        &format!(
+            ":raw.nap olduser {hash} o2@example.org Admin {} 0",
+            unix_now() + 1000
+        ),
+    )
+    .await;
+    let back = p.wait(ty::LINK_REGISTRATION).await;
+    assert!(back.starts_with(":nsrv.nap olduser "), "{back}");
+    assert_eq!(
+        level_of("olduser"),
+        Some((Level::User, "o@example.org".into()))
+    );
+    assert!(level_of("ghost").is_none());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_whois_notice_reaches_a_moderator_who_asked_for_them_and_travels_toward_remote_ones() {
+    let srv = named("nsrv.nap").await;
+    let mut boss = Raw::login(srv.local_addr(), "boss").await;
+    let mut nosy = Raw::login(srv.local_addr(), "nosy").await;
+    srv.set_level("boss", Level::Moderator).expect("level");
+    boss.send(ty::USER_MODE, "+WHOIS").await;
+    boss.barrier().await;
+    let mut p = synced_peer(&srv).await;
+
+    // 10024 :<sender> <nick> for a local moderator with the mode
+    p.send(ty::LINK_WHOIS_NOTICE, ":remote boss").await;
+    boss.wait_notice("remote has requested your info").await;
+
+    // a remote moderator that is looked up is told through its link
+    let rem = LinkMsg::UserLogin(UserLogin {
+        login: Login {
+            nick: NapText::from("rmod"),
+            password: NapText::from("*").into(),
+            port: 7000,
+            client: NapText::from("peerclient 1.0"),
+            speed: LinkSpeed::from_u32(5).expect("speed"),
+            extra: NapText::from(""),
+        },
+        email: NapText::from("unknown"),
+        connect_time: 1_700_000_000,
+        ip: Ipv4Addr::new(10, 1, 2, 3),
+        server: NapText::from("raw.nap"),
+        server_port: 8888,
+    })
+    .encode();
+    p.send(rem.ty, &String::from_utf8_lossy(&rem.payload)).await;
+    p.send(ty::SET_LEVEL, ":raw.nap rmod Moderator").await;
+    until("remote moderator", || {
+        srv.online().contains(&"rmod".to_owned())
+    })
+    .await;
+    nosy.send(ty::WHOIS, "rmod").await;
+    assert_eq!(p.wait(ty::LINK_WHOIS_NOTICE).await, ":nosy rmod");
+    srv.shutdown().await;
+}
+
+/// A scripted peer with the synchronisation done on both sides.
+async fn synced_named(srv: &Server, name: &str) -> ZPeer {
+    let mut p = raw_peer_named(srv, name, "in-pass", "out-pass").await;
+    p.send(ty::LINK_SYNC_END, "").await;
+    p.wait(ty::LINK_SYNC_ACK).await;
+    until("linked", || srv.links().iter().any(|l| l == name)).await;
+    p
+}
+
+fn account_of(srv: &Server, nick: &str) -> opennap::server::NapAccount {
+    srv.accounts()
+        .into_iter()
+        .find(|a| a.nick == nick)
+        .expect("the account exists")
+}
+
+#[tokio::test]
+async fn a_password_or_email_change_of_a_local_user_is_flooded_to_every_peer() {
+    let srv = named("nsrv.nap").await;
+    srv.register_account("al", "pw1", "", Level::User)
+        .expect("account");
+    let mut p1 = synced_named(&srv, "raw1.nap").await;
+    let mut p2 = synced_named(&srv, "raw2.nap").await;
+    let mut al = Raw::login_with(srv.local_addr(), "al", "pw1", 6699, 5).await;
+
+    al.send(ty::CHANGE_PASSWORD, "second-pw").await;
+    al.send(ty::CHANGE_EMAIL, "al@example.org").await;
+    for p in [&mut p1, &mut p2] {
+        assert_eq!(p.wait(ty::CHANGE_PASSWORD).await, ":al second-pw");
+        assert_eq!(p.wait(ty::CHANGE_EMAIL).await, ":al al@example.org");
+    }
+    assert_eq!(account_of(&srv, "al").email, "al@example.org");
+    drop(al);
+    until("al left", || !srv.online().iter().any(|n| n == "al")).await;
+    // the new password is the one that works
+    Raw::login_fail(srv.local_addr(), "al pw1 6699 \"c\" 5").await;
+    let _al = Raw::login_with(srv.local_addr(), "al", "second-pw", 6699, 5).await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_password_or_email_change_from_a_peer_updates_the_held_account_and_goes_on() {
+    let srv = named("nsrv.nap").await;
+    srv.register_account("far", "farpw", "", Level::User)
+        .expect("account");
+    let mut p1 = synced_named(&srv, "raw1.nap").await;
+    let mut p2 = synced_named(&srv, "raw2.nap").await;
+    p1.send(
+        ty::LOGIN,
+        "far farpw 7040 \"farc\" 5 unknown 1797193816 508433094 raw1.nap 58512",
+    )
+    .await;
+    until("far arrived", || srv.online().iter().any(|n| n == "far")).await;
+    let before = account_of(&srv, "far").pass_hash;
+
+    p1.send(ty::CHANGE_PASSWORD, ":far changed-pw").await;
+    p1.send(ty::CHANGE_EMAIL, ":far far@example.org").await;
+    until("applied", || {
+        let a = account_of(&srv, "far");
+        a.pass_hash != before && a.email == "far@example.org"
+    })
+    .await;
+    assert!(opennap::server::verify_password(
+        b"changed-pw",
+        &account_of(&srv, "far").pass_hash
+    ));
+    // passed on to the other peer, not echoed to the one it came from
+    assert_eq!(p2.wait(ty::CHANGE_PASSWORD).await, ":far changed-pw");
+    assert_eq!(p2.wait(ty::CHANGE_EMAIL).await, ":far far@example.org");
+    let echoed = drain(&mut p1).await;
+    assert!(
+        echoed
+            .iter()
+            .all(|f| f.ty != ty::CHANGE_PASSWORD && f.ty != ty::CHANGE_EMAIL)
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_adopted_account_record_is_flooded_on_and_an_identical_one_is_not() {
+    let srv = named("nsrv.nap").await;
+    srv.register_account("olduser", "pw", "o@example.org", Level::User)
+        .expect("account");
+    let created = account_of(&srv, "olduser").created;
+    let mut p1 = synced_named(&srv, "raw1.nap").await;
+    let mut p2 = synced_named(&srv, "raw2.nap").await;
+    let hash = hash_password(b"other");
+
+    // a tie goes to the received record
+    p1.send(
+        ty::LINK_REGISTRATION,
+        &format!(":raw1.nap olduser {hash} t@example.org Moderator {created} 0"),
+    )
+    .await;
+    until("tie adopted", || {
+        account_of(&srv, "olduser").level == Level::Moderator
+    })
+    .await;
+    let flooded = p2.wait(ty::LINK_REGISTRATION).await;
+    assert!(flooded.starts_with(":raw1.nap olduser "), "{flooded}");
+
+    // a strictly older record is adopted too
+    p1.send(
+        ty::LINK_REGISTRATION,
+        &format!(
+            ":raw1.nap olduser {hash} u@example.org Admin {} 0",
+            created - 10
+        ),
+    )
+    .await;
+    until("older adopted", || {
+        account_of(&srv, "olduser").level == Level::Admin
+    })
+    .await;
+    p2.wait(ty::LINK_REGISTRATION).await;
+
+    // the same record again changes nothing and is not passed on (no loop in a mesh)
+    p1.send(
+        ty::LINK_REGISTRATION,
+        &format!(
+            ":raw1.nap olduser {hash} u@example.org Admin {} 0",
+            created - 10
+        ),
+    )
+    .await;
+    assert!(
+        drain(&mut p2)
+            .await
+            .iter()
+            .all(|f| f.ty != ty::LINK_REGISTRATION)
+    );
+    srv.shutdown().await;
 }

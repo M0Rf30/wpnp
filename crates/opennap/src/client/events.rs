@@ -12,13 +12,14 @@ use futures_util::Stream;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Error;
-use crate::proto::{ChannelMember, ServerMsg, ShareFile, Stats, Text, Whois};
+use crate::proto::{ChannelMember, NapShareFile, NapText, NapWhois, ServerMsg, Stats};
 use crate::proto::{Level, LinkSpeed};
 
 /// Why a session ended.
 #[derive(Debug)]
-pub enum Disconnect {
-    /// [`Client::shutdown`](super::Client::shutdown) was called or every handle was dropped.
+#[non_exhaustive]
+pub enum NapDisconnect {
+    /// [`NapClient::shutdown`](super::NapClient::shutdown) was called or every handle was dropped.
     Shutdown,
     /// The server closed the connection.
     PeerClosed,
@@ -28,23 +29,25 @@ pub enum Disconnect {
 
 /// The files of a user, from either kind of browse (07 §5).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Browse {
     /// The browsed user.
-    pub nick: Text,
+    pub nick: NapText,
     /// The share listing.
-    pub files: Vec<ShareFile>,
+    pub files: Vec<NapShareFile>,
     /// The user's address when the server told (`213`, server relayed browse only).
     pub ip: Option<Ipv4Addr>,
     /// False when the server reported the user as not online (`210` before `213`).
     pub online: bool,
 }
 
-/// How a browse ended, after its [`BrowseStream`] ran dry.
+/// How a browse ended, after its [`NapBrowseStream`] ran dry.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BrowseSummary {
     /// The browsed user.
-    pub nick: Text,
-    /// Files delivered through the stream (at most [`ClientConfig::max_browse_entries`](super::ClientConfig)).
+    pub nick: NapText,
+    /// Files delivered through the stream (at most [`NapClientConfig::max_browse_entries`](super::NapClientConfig)).
     pub files: usize,
     /// The user's address when the server told (`213`, server relayed browse only).
     pub ip: Option<Ipv4Addr>,
@@ -52,24 +55,24 @@ pub struct BrowseSummary {
     pub online: bool,
 }
 
-/// The files of a browse as they arrive: a `Stream` of [`ShareFile`]s that ends with the list.
+/// The files of a browse as they arrive: a `Stream` of [`NapShareFile`]s that ends with the list.
 ///
 /// A big share (the server relays up to 100 000 entries) can be shown while it is still coming in
 /// instead of after the last `212`. The stream ends at the end marker, when the browse times out
-/// ([`ClientConfig::browse_timeout`](super::ClientConfig)), or when the session ends; only the
+/// ([`NapClientConfig::browse_timeout`](super::NapClientConfig)), or when the session ends; only the
 /// first case leaves a [`summary`](Self::summary). Entries beyond
-/// [`max_browse_entries`](super::ClientConfig) are dropped. Dropping the stream abandons the
+/// [`max_browse_entries`](super::NapClientConfig) are dropped. Dropping the stream abandons the
 /// browse.
 #[derive(Debug)]
-pub struct BrowseStream {
-    rx: mpsc::UnboundedReceiver<ShareFile>,
+pub struct NapBrowseStream {
+    rx: mpsc::UnboundedReceiver<NapShareFile>,
     end: Option<oneshot::Receiver<BrowseSummary>>,
     summary: Option<BrowseSummary>,
 }
 
-impl BrowseStream {
+impl NapBrowseStream {
     pub(crate) fn new(
-        rx: mpsc::UnboundedReceiver<ShareFile>,
+        rx: mpsc::UnboundedReceiver<NapShareFile>,
         end: oneshot::Receiver<BrowseSummary>,
     ) -> Self {
         Self {
@@ -89,7 +92,7 @@ impl BrowseStream {
     }
 
     /// The next file; `None` once the list ended.
-    pub async fn recv(&mut self) -> Option<ShareFile> {
+    pub async fn recv(&mut self) -> Option<NapShareFile> {
         let f = self.rx.recv().await;
         if f.is_none() {
             self.settle();
@@ -104,7 +107,7 @@ impl BrowseStream {
         self.summary.as_ref()
     }
 
-    /// Read to the end and return the whole listing, like [`Client::browse`](super::Client::browse)
+    /// Read to the end and return the whole listing, like [`NapClient::browse`](super::NapClient::browse)
     /// does; `None` when the stream ended without an end marker.
     pub async fn collect_all(mut self) -> Option<Browse> {
         let mut files = Vec::new();
@@ -121,10 +124,10 @@ impl BrowseStream {
     }
 }
 
-impl Stream for BrowseStream {
-    type Item = ShareFile;
+impl Stream for NapBrowseStream {
+    type Item = NapShareFile;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ShareFile>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<NapShareFile>> {
         let p = self.rx.poll_recv(cx);
         if matches!(p, Poll::Ready(None)) {
             self.settle();
@@ -135,13 +138,14 @@ impl Stream for BrowseStream {
 
 /// The answer to a whois (07 §6).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WhoisReply {
+#[non_exhaustive]
+pub enum NapWhoisReply {
     /// `604`: the user is online.
-    Online(Box<Whois>),
+    Online(Box<NapWhois>),
     /// `605`: a registered user that is offline.
     Offline {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Level.
         level: Level,
         /// Unix time of the last login.
@@ -151,20 +155,22 @@ pub enum WhoisReply {
 
 /// The result of joining a channel: the member list sent after `405` (07 §7).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChannelJoin {
     /// Channel, as the server spells it.
-    pub channel: Text,
+    pub channel: NapText,
     /// Members including yourself.
     pub members: Vec<ChannelMember>,
 }
 
 /// Something that happened in a channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChannelEvent {
     /// `405`: you are in.
-    Joined(Text),
+    Joined(NapText),
     /// `401`: you left.
-    Parted(Text),
+    Parted(NapText),
     /// `406`: somebody joined.
     UserJoined(ChannelMember),
     /// `407`: somebody left.
@@ -172,46 +178,46 @@ pub enum ChannelEvent {
     /// `408`: one entry of the member list sent after joining.
     Member(ChannelMember),
     /// `409`: end of that list.
-    MembersEnd(Text),
+    MembersEnd(NapText),
     /// `410`: the topic.
     Topic {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Topic.
-        topic: Text,
+        topic: NapText,
     },
     /// `403`: public message (also your own).
     Message {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Sender.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// `824`: emote.
     Emote {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Sender.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
 }
 
 /// Progress and outcome of data transfers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TransferEvent {
+pub enum NapTransferEvent {
     /// A download began receiving data.
     DownloadStarted {
         /// Download ID.
         id: u64,
         /// Uploader.
-        nick: Text,
+        nick: NapText,
         /// Path on the uploader.
-        path: Text,
+        path: NapText,
         /// Total file size.
         size: u64,
         /// Bytes already on disk from an earlier try.
@@ -222,9 +228,9 @@ pub enum TransferEvent {
         /// Download ID.
         id: u64,
         /// Uploader.
-        nick: Text,
+        nick: NapText,
         /// Path on the uploader.
-        path: Text,
+        path: NapText,
         /// The finished file.
         dest: PathBuf,
     },
@@ -233,9 +239,9 @@ pub enum TransferEvent {
         /// Download ID.
         id: u64,
         /// Uploader.
-        nick: Text,
+        nick: NapText,
         /// Path on the uploader.
-        path: Text,
+        path: NapText,
         /// Why.
         reason: String,
     },
@@ -244,9 +250,9 @@ pub enum TransferEvent {
         /// Upload ID.
         id: u64,
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// File size.
         size: u64,
         /// Where the transfer starts.
@@ -257,9 +263,9 @@ pub enum TransferEvent {
         /// Upload ID.
         id: u64,
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// Bytes sent.
         bytes: u64,
     },
@@ -268,18 +274,18 @@ pub enum TransferEvent {
         /// Upload ID.
         id: u64,
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// Why.
         reason: String,
     },
     /// A `607` was declined (`609` or `619` sent).
     UploadRefused {
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// Why.
         reason: &'static str,
     },
@@ -290,19 +296,19 @@ pub enum TransferEvent {
         /// Upload ID, the one the later `UploadStarted` carries.
         id: u64,
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
     },
     /// How far a running upload got, at most once per
-    /// [`ClientConfig::progress_interval`](super::ClientConfig).
+    /// [`NapClientConfig::progress_interval`](super::NapClientConfig).
     UploadProgress {
         /// Upload ID.
         id: u64,
         /// Downloader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// Bytes of the file the downloader has now, resume offset included.
         sent: u64,
         /// File size.
@@ -311,9 +317,9 @@ pub enum TransferEvent {
     /// `620`: the uploader's queue limit stopped a download.
     QueueLimit {
         /// Uploader.
-        nick: Text,
+        nick: NapText,
         /// Path.
-        path: Text,
+        path: NapText,
         /// Its limit.
         limit: u32,
     },
@@ -322,48 +328,48 @@ pub enum TransferEvent {
 /// Something that happened on the session that no pending request was waiting for.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum Event {
+pub enum NapEvent {
     /// The first statistics arrived: the session is usable (WinMX shows "Ready" here).
     Ready(Stats),
     /// One line of the message of the day (`621`).
-    Motd(Text),
+    Motd(NapText),
     /// `214`: server totals.
     Stats(Stats),
     /// `404`: text from the server (errors and information).
-    Notice(Text),
+    Notice(NapText),
     /// `0` after login: an error text.
-    ServerError(Text),
+    ServerError(NapText),
     /// `205`: a private message.
     PrivateMessage {
         /// Sender.
-        from: Text,
+        from: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// `209`: a hotlisted user came online (or was online when added).
     UserOnline {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Speed.
         speed: LinkSpeed,
     },
     /// `210`: a hotlisted user left.
-    UserOffline(Text),
+    UserOffline(NapText),
     /// `642`: a direct browse that no request is waiting for.
     BrowseRefused {
         /// The target.
-        nick: Text,
+        nick: NapText,
         /// The reason.
-        text: Text,
+        text: NapText,
     },
     /// Channel traffic.
     Channel(ChannelEvent),
     /// Data transfers.
-    Transfer(TransferEvent),
+    Transfer(NapTransferEvent),
     /// `821`: the server asks to use another one.
     Redirect {
         /// Host.
-        host: Text,
+        host: NapText,
         /// Port.
         port: u16,
     },
@@ -371,38 +377,38 @@ pub enum Event {
     /// acknowledgements, moderator messages, resume results, unknown numbers).
     Message(ServerMsg),
     /// Events were dropped because the consumer lagged: `n` events (counted since the last
-    /// report) are missing just before this point. See [`Events`].
+    /// report) are missing just before this point. See [`NapEvents`].
     Lagged(u64),
     /// The session ended; the last event.
-    Disconnected(std::sync::Arc<Disconnect>),
+    Disconnected(std::sync::Arc<NapDisconnect>),
 }
 
-/// Receiving end of a session's [`Event`]s. A `Stream`; ends after [`Event::Disconnected`].
+/// Receiving end of a session's [`NapEvent`]s. A `Stream`; ends after [`NapEvent::Disconnected`].
 ///
-/// The queue behind it is bounded ([`ClientConfig::event_buffer`](super::ClientConfig)): while
-/// the consumer lags, further events are dropped (counted by [`Events::dropped`]) instead of
-/// growing memory. The first event that fits again is preceded by [`Event::Lagged`] with the
+/// The queue behind it is bounded ([`NapClientConfig::event_buffer`](super::NapClientConfig)): while
+/// the consumer lags, further events are dropped (counted by [`NapEvents::dropped`]) instead of
+/// growing memory. The first event that fits again is preceded by [`NapEvent::Lagged`] with the
 /// number that went missing, so a consumer that mirrors state can resynchronise (re-list
-/// [`uploads`](super::Client::uploads), re-read progress) instead of silently drifting.
-/// [`Event::Disconnected`] is still delivered once the consumer catches up.
+/// [`uploads`](super::NapClient::uploads), re-read progress) instead of silently drifting.
+/// [`NapEvent::Disconnected`] is still delivered once the consumer catches up.
 #[derive(Debug)]
-pub struct Events {
-    rx: mpsc::Receiver<Event>,
+pub struct NapEvents {
+    rx: mpsc::Receiver<NapEvent>,
     dropped: Arc<AtomicU64>,
 }
 
-/// Sending end of [`Events`].
+/// Sending end of [`NapEvents`].
 #[derive(Clone, Debug)]
 pub(crate) struct EventTx {
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<NapEvent>,
     dropped: Arc<AtomicU64>,
-    /// Dropped events not yet reported with [`Event::Lagged`].
+    /// Dropped events not yet reported with [`NapEvent::Lagged`].
     unreported: Arc<AtomicU64>,
 }
 
 impl EventTx {
     /// A queue of `capacity` events.
-    pub(crate) fn channel(capacity: usize) -> (Self, Events) {
+    pub(crate) fn channel(capacity: usize) -> (Self, NapEvents) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         (
@@ -411,15 +417,15 @@ impl EventTx {
                 dropped: Arc::clone(&dropped),
                 unreported: Arc::new(AtomicU64::new(0)),
             },
-            Events { rx, dropped },
+            NapEvents { rx, dropped },
         )
     }
 
     /// Queue `e`; dropped (and counted) when the consumer lags. When room is back, the report of
     /// what went missing goes first.
-    pub(crate) fn emit(&self, e: Event) {
+    pub(crate) fn emit(&self, e: NapEvent) {
         let missed = self.unreported.swap(0, Ordering::Relaxed);
-        if missed > 0 && self.tx.try_send(Event::Lagged(missed)).is_err() {
+        if missed > 0 && self.tx.try_send(NapEvent::Lagged(missed)).is_err() {
             self.unreported.fetch_add(missed, Ordering::Relaxed);
         }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(e) {
@@ -429,11 +435,11 @@ impl EventTx {
     }
 
     /// Queue the final event, waiting a little for room.
-    pub(crate) async fn emit_last(&self, e: Event) {
+    pub(crate) async fn emit_last(&self, e: NapEvent) {
         let missed = self.unreported.swap(0, Ordering::Relaxed);
         if missed > 0 {
             let _ =
-                tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(Event::Lagged(missed))).await;
+                tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(NapEvent::Lagged(missed))).await;
         }
         let _ = tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(e)).await;
     }
@@ -442,14 +448,14 @@ impl EventTx {
 /// How long the closing event waits for a consumer that lags.
 const LAST_EVENT_WAIT: Duration = Duration::from_secs(5);
 
-impl Events {
+impl NapEvents {
     /// The next event; `None` after the session ended and everything was read.
-    pub async fn recv(&mut self) -> Option<Event> {
+    pub async fn recv(&mut self) -> Option<NapEvent> {
         self.rx.recv().await
     }
 
     /// An event that is already waiting, if any.
-    pub fn try_recv(&mut self) -> Option<Event> {
+    pub fn try_recv(&mut self) -> Option<NapEvent> {
         self.rx.try_recv().ok()
     }
 
@@ -460,10 +466,10 @@ impl Events {
     }
 }
 
-impl Stream for Events {
-    type Item = Event;
+impl Stream for NapEvents {
+    type Item = NapEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<NapEvent>> {
         self.rx.poll_recv(cx)
     }
 }

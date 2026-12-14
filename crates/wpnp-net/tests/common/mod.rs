@@ -5,7 +5,9 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, Connection, HandshakeOptions};
-use wpnp_proto::secondary::{ClientId, Login, PrimaryMessage, SecondaryMessage};
+use wpnp_proto::cache::NodeRecord;
+use wpnp_proto::secondary::{ClientId, Login};
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 
 pub fn vectors(file: &str) -> Vec<Value> {
     let path = format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"));
@@ -45,18 +47,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakePrimary<S> {
     }
 
     /// Next message of the secondary; panics when the connection ended.
-    pub async fn recv(&mut self) -> SecondaryMessage {
+    pub async fn recv(&mut self) -> ToPrimary {
         self.try_recv()
             .await
             .expect("secondary closed the connection")
     }
 
-    pub async fn try_recv(&mut self) -> Option<SecondaryMessage> {
+    pub async fn try_recv(&mut self) -> Option<ToPrimary> {
         let frame = self.conn.recv().await.expect("recv")?;
-        Some(SecondaryMessage::from_frame(&frame).expect("decode"))
+        Some(ToPrimary::from_frame(&frame).expect("decode"))
     }
 
-    pub async fn send(&mut self, msg: PrimaryMessage) {
+    pub async fn send(&mut self, msg: FromPrimary) {
         self.conn
             .send(msg.to_frame().expect("encode"))
             .await
@@ -65,10 +67,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakePrimary<S> {
 
     /// Expect `0x03E9`, answer with `client_id`.
     pub async fn login(&mut self, client_id: u16) -> Login {
-        let SecondaryMessage::Login(login) = self.recv().await else {
+        let ToPrimary::Login(login) = self.recv().await else {
             panic!("first message is not a login");
         };
-        self.send(PrimaryMessage::ClientId(ClientId { client_id }))
+        self.send(FromPrimary::ClientId(ClientId { client_id }))
             .await;
         login
     }
@@ -77,10 +79,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakePrimary<S> {
     /// default).
     pub async fn welcome(&mut self, client_id: u16) -> Login {
         let login = self.login(client_id).await;
-        assert!(matches!(
-            self.recv().await,
-            SecondaryMessage::QueueStatus(_)
-        ));
+        assert!(matches!(self.recv().await, ToPrimary::QueueStatus(_)));
         login
+    }
+}
+
+/// A node record (the proto type is `#[non_exhaustive]`).
+pub fn record(
+    ip: std::net::Ipv4Addr,
+    udp_port: u16,
+    tcp_port: u16,
+    spare_primary: u8,
+    spare_secondary: u8,
+    age_s: u16,
+) -> NodeRecord {
+    let mut r = NodeRecord::new(ip, udp_port, tcp_port);
+    r.spare_primary = spare_primary;
+    r.spare_secondary = spare_secondary;
+    r.age_s = age_s;
+    r
+}
+
+/// The IPv4 form of a local socket address.
+pub fn v4(addr: std::net::SocketAddr) -> std::net::SocketAddrV4 {
+    match addr {
+        std::net::SocketAddr::V4(a) => a,
+        std::net::SocketAddr::V6(a) => panic!("expected an IPv4 address, got {a}"),
     }
 }

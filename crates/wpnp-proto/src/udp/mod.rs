@@ -19,7 +19,7 @@ pub mod seed;
 pub mod tx;
 pub mod whois;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -27,7 +27,7 @@ pub use link::{LegacyProbe, LinkChallenge, LinkConfirm, LinkConnect, LinkNoSlot,
 pub use result::ResultDatagram;
 pub use seed::{SeedAnswer, SeedQuery, SeedUpload};
 pub use tx::TxPacket;
-pub use whois::{RenameNotice, Whois};
+pub use whois::{RenameNotice, UdpWhois};
 
 use crate::Payload;
 use crate::chat::Announce;
@@ -78,6 +78,7 @@ pub(crate) fn expect_letter(msg: &'static str, got: u8, want: u8) -> Result<()> 
 
 /// A UDP datagram payload by type letter.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum UdpMessage {
     /// `'A'`.
     LinkProbe(LinkProbe),
@@ -112,7 +113,7 @@ pub enum UdpMessage {
     /// `M` transfer notice exchange.
     Transfer(TransferPacket),
     /// `K` whois.
-    Whois(Whois),
+    Whois(UdpWhois),
     /// `H` rename notice.
     Rename(RenameNotice),
     /// `'y'`: the sender's TCP port.
@@ -121,7 +122,7 @@ pub enum UdpMessage {
         tcp_port: u16,
     },
     /// `'z'`: four node addresses (IPv4 and UDP port).
-    NodeAddrs([(Ipv4Addr, u16); 4]),
+    NodeAddrs([SocketAddrV4; 4]),
     /// `'n'`: UDP heartbeat carrying a token (the u32 after the letter; layout **UNVERIFIED**,
     /// read like the sequence of a P-frame `'N'`).
     Heartbeat {
@@ -133,15 +134,6 @@ pub enum UdpMessage {
     /// Types the spec leaves unspecified (`'^'`, `'s'`–`'v'`) and unknown
     /// letters; the whole payload.
     Opaque(Bytes),
-}
-
-/// `p` with its type letter replaced: the legacy steps share the layout of `B`/`C`/`D`.
-fn relettered(p: &[u8], letter: u8) -> Vec<u8> {
-    let mut v = p.to_vec();
-    if let Some(first) = v.first_mut() {
-        *first = letter;
-    }
-    v
 }
 
 fn encode_relettered(
@@ -196,7 +188,7 @@ impl UdpMessage {
 impl Payload for UdpMessage {
     /// Fails for an empty payload, for a known type shorter than its minimum and for malformed
     /// bodies; receivers drop such datagrams (§7.5).
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let Some(&letter) = p.first() else {
             return Err(Error::Truncated {
                 msg: "UdpMessage",
@@ -204,43 +196,46 @@ impl Payload for UdpMessage {
             });
         };
         Ok(match letter {
-            b'A' => Self::LinkProbe(LinkProbe::decode(p)?),
-            b'B' => Self::LinkChallenge(LinkChallenge::decode(p)?),
-            b'C' => Self::LinkConfirm(LinkConfirm::decode(p)?),
-            b'D' => Self::LinkNoSlot(LinkNoSlot::decode(p)?),
-            b'E' => Self::LinkConnect(LinkConnect::decode(p)?),
-            b'5' => Self::LegacyProbe(LegacyProbe::decode(p)?),
-            b'2' => Self::LegacyChallenge(LinkChallenge::decode(&relettered(p, b'B'))?),
-            b'3' => Self::LegacyConfirm(LinkConfirm::decode(&relettered(p, b'C'))?),
-            b'4' => Self::LegacyNodes(LinkNoSlot::decode(&relettered(p, b'D'))?),
-            b'Q' => Self::SeedQuery(SeedQuery::decode(p)?),
-            b'R' | b'S' => Self::SeedAnswer(SeedAnswer::decode(p)?),
-            b'T' => Self::SeedUpload(SeedUpload::decode(p)?),
-            b'N' => Self::Result(ResultDatagram::decode(p)?),
-            b'G' => Self::Announce(Announce::decode(p)?),
-            b'J' | b'L' => Self::Tx(TxPacket::decode(p)?),
-            b'M' => Self::Transfer(TransferPacket::decode(p)?),
-            b'K' => Self::Whois(Whois::decode(p)?),
-            b'H' => Self::Rename(RenameNotice::decode(p)?),
+            b'A' => Self::LinkProbe(LinkProbe::decode_bytes(p)?),
+            b'B' => Self::LinkChallenge(LinkChallenge::decode_bytes(p)?),
+            b'C' => Self::LinkConfirm(LinkConfirm::decode_bytes(p)?),
+            b'D' => Self::LinkNoSlot(LinkNoSlot::decode_bytes(p)?),
+            b'E' => Self::LinkConnect(LinkConnect::decode_bytes(p)?),
+            b'5' => Self::LegacyProbe(LegacyProbe::decode_bytes(p)?),
+            b'2' => Self::LegacyChallenge(LinkChallenge::decode_letter(p, b'2')?),
+            b'3' => Self::LegacyConfirm(LinkConfirm::decode_letter(p, b'3')?),
+            b'4' => Self::LegacyNodes(LinkNoSlot::decode_letter(p, b'4')?),
+            b'Q' => Self::SeedQuery(SeedQuery::decode_bytes(p)?),
+            b'R' | b'S' => Self::SeedAnswer(SeedAnswer::decode_bytes(p)?),
+            b'T' => Self::SeedUpload(SeedUpload::decode_bytes(p)?),
+            b'N' => Self::Result(ResultDatagram::decode_bytes(p)?),
+            b'G' => Self::Announce(Announce::decode_bytes(p)?),
+            b'J' | b'L' => Self::Tx(TxPacket::decode_bytes(p)?),
+            b'M' => Self::Transfer(TransferPacket::decode_bytes(p)?),
+            b'K' => Self::Whois(UdpWhois::decode_bytes(p)?),
+            b'H' => Self::Rename(RenameNotice::decode_bytes(p)?),
             b'y' => {
                 expect_exact("PortNotice", p, 3)?;
-                let mut r = Reader::new("PortNotice", &p[1..]);
+                let body = p.slice(1..);
+                let mut r = Reader::new("PortNotice", &body);
                 Self::PortNotice {
                     tcp_port: r.u16("tcp port")?,
                 }
             }
             b'z' => {
                 expect_exact("NodeAddrs", p, 25)?;
-                let mut r = Reader::new("NodeAddrs", &p[1..]);
-                let mut out = [(Ipv4Addr::UNSPECIFIED, 0u16); 4];
+                let body = p.slice(1..);
+                let mut r = Reader::new("NodeAddrs", &body);
+                let mut out = [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0); 4];
                 for slot in &mut out {
-                    *slot = (r.ipv4("ip")?, r.u16("udp port")?);
+                    *slot = SocketAddrV4::new(r.ipv4("ip")?, r.u16("udp port")?);
                 }
                 Self::NodeAddrs(out)
             }
             b'n' => {
                 expect_exact("Heartbeat", p, 5)?;
-                let mut r = Reader::new("Heartbeat", &p[1..]);
+                let body = p.slice(1..);
+                let mut r = Reader::new("Heartbeat", &body);
                 Self::Heartbeat {
                     token: r.u32("token")?,
                 }
@@ -249,7 +244,7 @@ impl Payload for UdpMessage {
                 expect_exact("Ping", p, 1)?;
                 Self::Ping
             }
-            _ => Self::Opaque(Bytes::copy_from_slice(p)),
+            _ => Self::Opaque(p.clone()),
         })
     }
 
@@ -280,9 +275,9 @@ impl Payload for UdpMessage {
             }
             Self::NodeAddrs(addrs) => {
                 dst.put_u8(b'z');
-                for (ip, port) in addrs {
-                    put_ipv4(dst, *ip);
-                    dst.put_u16_le(*port);
+                for addr in addrs {
+                    put_ipv4(dst, *addr.ip());
+                    dst.put_u16_le(addr.port());
                 }
                 Ok(())
             }
@@ -319,7 +314,7 @@ mod tests {
         rt(&UdpMessage::Heartbeat { token: 0xdead_beef });
         rt(&UdpMessage::Ping);
         rt(&UdpMessage::NodeAddrs(
-            [(Ipv4Addr::new(1, 2, 3, 4), 6257); 4],
+            [SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6257); 4],
         ));
         rt(&UdpMessage::Opaque(Bytes::from_static(
             b"^\x01\x00\x00\x00\x03abc",

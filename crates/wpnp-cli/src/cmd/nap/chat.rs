@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use opennap::Error as NapError;
-use opennap::client::{ChannelEvent, ChannelJoin, Client, Event, WhoisReply};
-use opennap::proto::{ChannelMember, Text};
+use opennap::client::{ChannelEvent, ChannelJoin, NapClient, NapEvent, NapWhoisReply};
+use opennap::proto::{ChannelMember, NapText};
 use serde_json::json;
 use tokio::time::{Instant, timeout_at};
 
@@ -59,7 +59,7 @@ async fn list(l: &Login, a: &NapChatListArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_joined(nick: &Text, j: &ChannelJoin) {
+fn print_joined(nick: &NapText, j: &ChannelJoin) {
     let names: Vec<String> = j.members.iter().map(|m| clean(&m.nick)).collect();
     println!(
         "{} joined {} as {} ({} here: {})",
@@ -96,7 +96,7 @@ enum Flow {
     Quit,
 }
 
-async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
+async fn handle_line(client: &NapClient, channel: &NapText, line: &str) -> Flow {
     let line = line.trim();
     if line.is_empty() {
         return Flow::Continue;
@@ -127,15 +127,15 @@ async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
             }
             Ok(())
         }
-        "/me" if !rest.is_empty() => client.emote(channel.clone(), Text::from(wire_text(rest))),
+        "/me" if !rest.is_empty() => client.emote(channel.clone(), NapText::from(wire_text(rest))),
         "/topic" if !rest.is_empty() => {
-            client.set_topic(channel.clone(), Text::from(wire_text(rest)))
+            client.set_topic(channel.clone(), NapText::from(wire_text(rest)))
         }
         "/msg" => {
             if let Some((nick, text)) = rest.split_once(char::is_whitespace) {
                 client.send_pm(
-                    Text::from(wire_text(nick)),
-                    Text::from(wire_text(text.trim())),
+                    NapText::from(wire_text(nick)),
+                    NapText::from(wire_text(text.trim())),
                 )
             } else {
                 eprintln!("usage: /msg NICK TEXT");
@@ -143,8 +143,8 @@ async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
             }
         }
         "/whois" if !rest.is_empty() => {
-            match client.whois(Text::from(wire_text(rest))).await {
-                Ok(WhoisReply::Online(w)) => println!(
+            match client.whois(NapText::from(wire_text(rest))).await {
+                Ok(NapWhoisReply::Online(w)) => println!(
                     "{} {} is online: {}, {} file(s), in {}",
                     ts(),
                     clean(&w.nick),
@@ -152,9 +152,10 @@ async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
                     w.shared,
                     w.channels.iter().map(clean).collect::<Vec<_>>().join(" ")
                 ),
-                Ok(WhoisReply::Offline { nick, .. }) => {
+                Ok(NapWhoisReply::Offline { nick, .. }) => {
                     println!("{} {} is offline", ts(), clean(&nick));
                 }
+                Ok(_) => println!("{} /whois: unknown reply", ts()),
                 Err(e) => eprintln!("{} /whois: {e}", ts()),
             }
             Ok(())
@@ -163,7 +164,7 @@ async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
             eprintln!("unknown command {c} (try /help)");
             Ok(())
         }
-        _ => client.say(channel.clone(), Text::from(wire_text(line))),
+        _ => client.say(channel.clone(), NapText::from(wire_text(line))),
     };
     if let Err(e) = sent {
         eprintln!("{} not sent: {e}", ts());
@@ -172,7 +173,7 @@ async fn handle_line(client: &Client, channel: &Text, line: &str) -> Flow {
 }
 
 /// Log in and join `channel`; a refusal of the join is final.
-async fn login_and_join(l: &Login, channel: &Text) -> Result<(Conn, ChannelJoin)> {
+async fn login_and_join(l: &Login, channel: &NapText) -> Result<(Conn, ChannelJoin)> {
     let conn = open(l).await?;
     let joined = conn
         .client
@@ -198,14 +199,14 @@ fn hopeless(e: &anyhow::Error, refusals: &mut u32) -> bool {
 async fn drain(conn: &mut Conn, wait: Duration) {
     let deadline = Instant::now() + wait;
     while let Ok(Some(ev)) = timeout_at(deadline, conn.events.recv()).await {
-        if let Event::Channel(c) = &ev {
+        if let NapEvent::Channel(c) = &ev {
             print_channel_event(c);
         }
     }
 }
 
 async fn join(settings: &Settings, login: &Login, args: &NapChatJoinArgs) -> Result<()> {
-    let wanted = Text::from(wire_text(&args.channel));
+    let wanted = NapText::from(wire_text(&args.channel));
     let (mut conn, joined) = login_and_join(login, &wanted).await?;
     let mut channel = joined.channel.clone();
     print_joined(&conn.client.info().nick, &joined);
@@ -218,7 +219,7 @@ async fn join(settings: &Settings, login: &Login, args: &NapChatJoinArgs) -> Res
             () = &mut ctrl_c => break Ok(()),
             ev = conn.events.recv() => {
                 let reason = match ev {
-                    Some(Event::Channel(chan)) => {
+                    Some(NapEvent::Channel(chan)) => {
                         let nick = conn.client.info().nick;
                         match &chan {
                             ChannelEvent::UserLeft(m) if m.nick.as_bytes().eq_ignore_ascii_case(nick.as_bytes()) => {
@@ -231,15 +232,15 @@ async fn join(settings: &Settings, login: &Login, args: &NapChatJoinArgs) -> Res
                         }
                         continue;
                     }
-                    Some(Event::PrivateMessage { from, text }) => {
+                    Some(NapEvent::PrivateMessage { from, text }) => {
                         println!("{} [{}] {}", ts(), clean(&from), clean(&text));
                         continue;
                     }
-                    Some(Event::Notice(t)) => {
+                    Some(NapEvent::Notice(t)) => {
                         println!("{} -- server: {}", ts(), clean(&t));
                         continue;
                     }
-                    Some(Event::Disconnected(d)) => lost_reason(&d),
+                    Some(NapEvent::Disconnected(d)) => lost_reason(&d),
                     None => "the session ended".to_owned(),
                     Some(_) => continue,
                 };

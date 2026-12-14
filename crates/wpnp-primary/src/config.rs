@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use wpnp_net::cache::CacheClient;
 use wpnp_proto::cache::NodeRecord;
-use wpnp_proto::types::LineType;
+use wpnp_proto::types::{LineType, RawString};
 
 /// The five limits one bandwidth setting selects (04-primary §2.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct SlotLimits {
     /// Secondary slots advertised (spare = this − sessions, clamped at 0).
     pub sec_adv: u16,
@@ -65,6 +66,7 @@ impl SlotLimits {
 /// can change without a restart. Lowering a limit does not end sessions or links that exist; it
 /// applies to the next admission, advertisement and search.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Tuning {
     /// Slot limits (bandwidth setting).
     pub limits: SlotLimits,
@@ -128,6 +130,7 @@ impl Tuning {
 
 /// Every timer of the node. [`Timers::default`] holds the values of the spec; tests shorten them.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Timers {
     /// Granularity of all time checks (04-primary §5.3 runs link maintenance once per second).
     pub tick: Duration,
@@ -159,6 +162,16 @@ pub struct Timers {
     pub tx_resend: Duration,
     /// Lifetime of a responder transaction record.
     pub tx_record: Duration,
+    /// Silence after which a P-link is dropped although it is not idle by the write side: nothing
+    /// *received* for this long means the peer is gone (default 700 s, a little more than two
+    /// `Z` periods, the only traffic a quiet peer sends).
+    pub link_rx_silence: Duration,
+    /// Time a freshly accepted connection has to show its protocol (classification and handshake
+    /// of a secondary or P-link) before it is dropped.
+    pub handshake: Duration,
+    /// Minimum spacing of seed-list queries (`Q`) to the configured [`seeds`](NodeConfig::seeds)
+    /// (04-primary §7.5: 15 min).
+    pub seed_query: Duration,
     /// Whois timeout.
     pub whois: Duration,
     /// Browse: first answer.
@@ -195,6 +208,9 @@ impl Default for Timers {
             purge: s(60),
             node_ttl: s(180),
             link_idle: s(60),
+            link_rx_silence: s(700),
+            handshake: s(8),
+            seed_query: s(900),
             link_connect: s(15),
             probe_reply: s(8),
             probe_total: s(30),
@@ -221,6 +237,7 @@ impl Default for Timers {
 
 /// Configuration of a [`PrimaryNode`](crate::PrimaryNode).
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct NodeConfig {
     /// TCP listen address (default `0.0.0.0:6699`).
     pub tcp_bind: SocketAddrV4,
@@ -234,8 +251,8 @@ pub struct NodeConfig {
     /// rule (§3.4) never adopts them, which keeps links from forming on a LAN; the default is
     /// `false`. Meant for tests on loopback.
     pub allow_private_own_ip: bool,
-    /// Base name of the node's own user (04-primary §12).
-    pub name: String,
+    /// Base name of the node's own user (04-primary §12), used by [`NodeHandle::local_user`](crate::NodeHandle::local_user).
+    pub name: RawString,
     /// The own user's line type.
     pub line_type: LineType,
     /// Bandwidth setting in bytes/s; selects [`SlotLimits`]. `None` = unset.
@@ -267,18 +284,47 @@ pub struct NodeConfig {
     /// Index entries examined per second for searches; once used up, searches of other nodes
     /// are dropped until the next second.
     pub search_scan_budget_per_second: u64,
+    /// Connections accepted but not yet classified and admitted, over all addresses (default
+    /// 256). A connection beyond it is closed at once, so idle sockets cannot starve logins.
+    pub max_pending_connections: usize,
+    /// The same, per IP address (default 8).
+    pub max_pending_connections_per_ip: usize,
+    /// Events buffered per [`NodeHandle::subscribe`](crate::NodeHandle::subscribe) receiver
+    /// (default 1024); a receiver that falls further behind loses the oldest and gets
+    /// `RecvError::Lagged`.
+    pub event_capacity: usize,
+    /// Seed caches to upload node lists to (04-primary §7.5, UDP `Q`/`T`). Empty by default:
+    /// nothing is sent.
+    pub seeds: Vec<SocketAddrV4>,
+    /// Chance of 1 in this many per tick (once [`Timers::seed_query`] has passed) that a `Q` is
+    /// sent to one of the seeds. Starts at 36000 (04-primary §7.5); a seed answering `R` with an
+    /// interval of at least 1801 replaces it, a smaller interval is ignored.
+    pub seed_divisor: u32,
+}
+
+impl Default for NodeConfig {
+    /// [`NodeConfig::new`] with the own-user base name `wpnp`.
+    fn default() -> Self {
+        Self::new(RawString::try_from("wpnp").expect("no NUL in a literal"))
+    }
+}
+
+impl Default for SlotLimits {
+    fn default() -> Self {
+        Self::UNSET
+    }
 }
 
 impl NodeConfig {
     /// Defaults with the given own-user base name.
     #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: RawString) -> Self {
         Self {
             tcp_bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6699),
             udp_bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6257),
             advertised_ip: None,
             allow_private_own_ip: false,
-            name: name.into(),
+            name,
             line_type: LineType::Cable,
             bandwidth: None,
             limits: None,
@@ -294,6 +340,11 @@ impl NodeConfig {
             max_index_bytes_per_ip: 64 << 20,
             remote_searches_per_second: 50,
             search_scan_budget_per_second: 2_000_000,
+            max_pending_connections: 256,
+            max_pending_connections_per_ip: 8,
+            event_capacity: 1024,
+            seeds: Vec::new(),
+            seed_divisor: 36_000,
         }
     }
 
@@ -352,7 +403,7 @@ mod tests {
 
     #[test]
     fn explicit_limits_win() {
-        let mut cfg = NodeConfig::new("n");
+        let mut cfg = NodeConfig::new(RawString::try_from("n").unwrap());
         assert_eq!(cfg.slot_limits(), SlotLimits::UNSET);
         cfg.bandwidth = Some(8192);
         assert_eq!(cfg.slot_limits().sec_max, 14);

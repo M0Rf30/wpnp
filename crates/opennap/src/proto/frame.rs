@@ -14,14 +14,14 @@ pub const DEFAULT_MAX_RECV_PAYLOAD: usize = 2048;
 
 /// One message on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
+pub struct NapFrame {
     /// Message number (decimal in the spec).
     pub ty: u16,
     /// Payload text, without terminator.
     pub payload: Bytes,
 }
 
-impl Frame {
+impl NapFrame {
     /// A frame with a payload.
     #[must_use]
     pub fn new(ty: u16, payload: impl Into<Bytes>) -> Self {
@@ -48,7 +48,7 @@ impl Frame {
     }
 }
 
-/// `tokio_util` codec for [`Frame`]s.
+/// `tokio_util` codec for [`NapFrame`]s.
 ///
 /// Receiving: a frame whose length exceeds `max_payload` is an error (servers drop such frames
 /// and may close the connection; there is no way to resynchronise, so the caller closes).
@@ -74,10 +74,10 @@ impl Default for NapCodec {
 }
 
 impl Decoder for NapCodec {
-    type Item = Frame;
+    type Item = NapFrame;
     type Error = Error;
 
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Frame>, Error> {
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<NapFrame>, Error> {
         if src.len() < HEADER_LEN {
             return Ok(None);
         }
@@ -92,14 +92,14 @@ impl Decoder for NapCodec {
         let ty = u16::from_le_bytes([src[2], src[3]]);
         src.advance(HEADER_LEN);
         let payload = src.split_to(len).freeze();
-        Ok(Some(Frame { ty, payload }))
+        Ok(Some(NapFrame { ty, payload }))
     }
 }
 
-impl Encoder<Frame> for NapCodec {
+impl Encoder<NapFrame> for NapCodec {
     type Error = Error;
 
-    fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<(), Error> {
+    fn encode(&mut self, item: NapFrame, dst: &mut BytesMut) -> Result<(), Error> {
         let len = u16::try_from(item.payload.len())
             .map_err(|_| Error::FrameTooLong(item.payload.len()))?;
         dst.reserve(HEADER_LEN + item.payload.len());

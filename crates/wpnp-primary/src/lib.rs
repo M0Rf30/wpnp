@@ -23,7 +23,7 @@ mod table;
 pub use config::{NodeConfig, SlotLimits, Timers, Tuning};
 pub use error::{Error, Result};
 pub use events::{
-    LinkInfo, Metrics, MetricsSnapshot, NodeEvent, NodeStatus, SecondaryInfo, SeedKind,
+    LinkInfo, NodeEvent, NodeMetrics, NodeMetricsSnapshot, NodeStatus, SecondaryInfo, SeedKind,
 };
 pub use hooks::{ChannelAnnouncer, ConnectionHandler};
 pub use node::{NodeHandle, PrimaryNode, PrimaryNodeBuilder};

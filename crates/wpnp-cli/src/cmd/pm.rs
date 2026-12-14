@@ -1,7 +1,9 @@
 //! `wpnp pm`.
 
 use anyhow::{Context, Result, bail};
-use wpnp_net::secondary::{Disconnect, Event, Events, Secondary, SecondaryConfig};
+use wpnp_net::secondary::{
+    Secondary, SecondaryConfig, SecondaryDisconnect, SecondaryEvent, SecondaryEvents,
+};
 
 use crate::cli::PmArgs;
 use crate::net;
@@ -34,7 +36,7 @@ async fn listen(
     s: &Settings,
     cfg: &SecondaryConfig,
     mut sec: Secondary,
-    mut events: Events,
+    mut events: SecondaryEvents,
 ) -> Result<()> {
     println!("{} listening as {}", ts(), clean(&sec.info().user_name));
     let ctrl_c = shutdown_signal();
@@ -47,21 +49,21 @@ async fn listen(
                     return Ok(());
                 }
                 ev = events.recv() => match ev {
-                    Some(Event::PrivateMessage(pm)) => {
-                        let (ip, udp) = pm.from.peer.addr().unzip();
-                        let origin = match (ip, udp) {
-                            (Some(ip), Some(udp)) => format!("@{ip}:{udp}"),
-                            _ => String::new(),
-                        };
+                    Some(SecondaryEvent::PrivateMessage(pm)) => {
+                        let origin = pm
+                            .from
+                            .peer
+                            .addr()
+                            .map_or_else(String::new, |a| format!("@{a}"));
                         println!("{} <{}{origin}> {}", ts(), clean(&pm.from.user), clean(&pm.text));
                     }
-                    Some(Event::Disconnected(Disconnect::Shutdown)) | None => {
+                    Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Shutdown)) | None => {
                         break "the session ended".to_owned();
                     }
-                    Some(Event::Disconnected(Disconnect::PeerClosed)) => {
+                    Some(SecondaryEvent::Disconnected(SecondaryDisconnect::PeerClosed)) => {
                         break "the primary closed the connection".to_owned();
                     }
-                    Some(Event::Disconnected(Disconnect::Error(e))) => break e.to_string(),
+                    Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Error(e))) => break e.to_string(),
                     Some(_) => {}
                 },
             }

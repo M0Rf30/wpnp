@@ -9,12 +9,12 @@ use super::ShareFile;
 
 /// A parsed search: keywords and media selection.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Query {
+pub struct ShareQuery {
     keywords: Keywords,
     media: MediaCode,
 }
 
-impl Query {
+impl ShareQuery {
     /// Parse `keywords` (the first string of `0x1771`). `None` when the query would not run: no
     /// positive term of two or more bytes outside the stop list.
     #[must_use]

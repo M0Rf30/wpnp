@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::net::lookup_host;
 use wpnp_net::cache::{CACHE_PORTS, CacheClient, rank_nodes};
-use wpnp_net::secondary::{Events, Secondary, SecondaryConfig, UserRef};
+use wpnp_net::secondary::{Secondary, SecondaryConfig, SecondaryEvents, UserRef};
 use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::types::{PeerId, UserName};
 
@@ -39,14 +39,7 @@ pub async fn resolve_v4(spec: &str, default_port: u16) -> Result<SocketAddrV4> {
 /// The node record for `--primary`.
 pub async fn primary_record(s: &Settings, spec: &str) -> Result<NodeRecord> {
     let addr = resolve_v4(spec, Settings::DEFAULT_PORT).await?;
-    Ok(NodeRecord {
-        ip: *addr.ip(),
-        udp_port: s.primary_udp,
-        tcp_port: addr.port(),
-        c1: 0,
-        c2: 0,
-        age_s: 0,
-    })
+    Ok(NodeRecord::new(*addr.ip(), s.primary_udp, addr.port()))
 }
 
 /// Ask the caches (`--cache` ones, or the community ones) for nodes, best first.
@@ -86,12 +79,12 @@ pub async fn find_nodes(caches: &[String]) -> Result<Vec<NodeRecord>> {
 
 /// Log in as a secondary: to `--primary` when given, else to the first node of the caches that
 /// accepts.
-pub async fn connect(s: &Settings, cfg: &SecondaryConfig) -> Result<(Secondary, Events)> {
+pub async fn connect(s: &Settings, cfg: &SecondaryConfig) -> Result<(Secondary, SecondaryEvents)> {
     let nodes = match &s.primary {
         Some(spec) => vec![primary_record(s, spec).await?],
         None => find_nodes(&s.caches).await?,
     };
-    let (sec, events) = Secondary::connect_nodes(nodes, cfg)
+    let (sec, events) = Secondary::connect_nodes(nodes, cfg.clone())
         .await
         .context("cannot log in to a primary")?;
     let info = sec.info();
@@ -118,7 +111,7 @@ pub fn parse_user(spec: &str, session: &Secondary) -> Result<UserRef> {
             let ip: Ipv4Addr = ip
                 .parse()
                 .map_err(|_| anyhow!("`{ip}` is not an IPv4 address"))?;
-            (name, PeerId::new(ip, udp))
+            (name, PeerId::new(SocketAddrV4::new(ip, udp)))
         }
         None => (
             spec,

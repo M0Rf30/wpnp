@@ -12,13 +12,17 @@ use bytes::{BufMut, Bytes, BytesMut};
 #[derive(Clone, Copy, Debug)]
 pub struct Args<'a> {
     buf: &'a [u8],
+    total: usize,
 }
 
 impl<'a> Args<'a> {
     /// Start reading `buf`.
     #[must_use]
     pub fn new(buf: &'a [u8]) -> Self {
-        Self { buf }
+        Self {
+            buf,
+            total: buf.len(),
+        }
     }
 
     fn skip_spaces(&mut self) {
@@ -88,8 +92,12 @@ impl<'a> Args<'a> {
     }
 
     /// Everything that is left, after the single separating space. Used for free text (private
-    /// messages, topics) where inner spacing matters.
+    /// messages, topics) where inner spacing matters. When nothing was read before it, all the
+    /// leading spaces are separators (a payload never starts with a space of its own).
     pub fn rest(&mut self) -> &'a [u8] {
+        if self.buf.len() == self.total {
+            self.skip_spaces();
+        }
         let r = self.buf.strip_prefix(b" ").unwrap_or(self.buf);
         self.buf = &[];
         r

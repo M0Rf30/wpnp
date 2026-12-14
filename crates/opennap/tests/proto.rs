@@ -22,8 +22,8 @@ fn vectors() -> Vec<Value> {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
-fn t(s: &str) -> Text {
-    Text::from(s)
+fn t(s: &str) -> NapText {
+    NapText::from(s)
 }
 
 // ---- vectors ----
@@ -46,7 +46,7 @@ fn inflate_stream(data: &[u8], chunk: usize) -> Vec<u8> {
     out
 }
 
-fn parse_frames(mut buf: BytesMut) -> Vec<Frame> {
+fn parse_frames(mut buf: BytesMut) -> Vec<NapFrame> {
     let mut c = NapCodec::default();
     let mut v = Vec::new();
     while let Some(f) = c.decode(&mut buf).unwrap() {
@@ -95,7 +95,7 @@ fn link_stream(v: &Value) {
 /// A link message re-encodes to the frame it came from. The extended login is the exception: a
 /// peer may quote the speed (`"5"`), we send it bare; both mean the same. Likewise a link search
 /// whose BITRATE/FREQ numbers a peer quotes is sent back bare.
-fn same_link_frame(name: &str, m: &LinkMsg, f: &Frame) {
+fn same_link_frame(name: &str, m: &LinkMsg, f: &NapFrame) {
     let enc = m.encode();
     if f.ty == ty::LOGIN || name.ends_with("_quoted_bitrate") {
         assert_eq!(&LinkMsg::decode(enc.ty, &enc.payload).unwrap(), m, "{name}");
@@ -156,7 +156,7 @@ fn every_vector_case_is_handled() {
         let wire = hex::decode(v["frame_hex"].as_str().unwrap()).unwrap();
 
         // The frame layout reproduces from type + payload and parses back.
-        let frame = Frame::new(ty, Bytes::copy_from_slice(payload));
+        let frame = NapFrame::new(ty, Bytes::copy_from_slice(payload));
         assert_eq!(
             frame.to_wire().unwrap().as_ref(),
             wire.as_slice(),
@@ -401,8 +401,8 @@ fn vector_values_decode_to_the_documented_fields() {
 
 // ---- round trips ----
 
-fn file(path: &str) -> ShareFile {
-    ShareFile {
+fn file(path: &str) -> NapShareFile {
+    NapShareFile {
         path: t(path),
         md5: t("db2f5df4a83809fbf232507d946c9a61-200000"),
         size: 200_000,
@@ -417,11 +417,11 @@ fn file(path: &str) -> ShareFile {
 fn login() -> Login {
     Login {
         nick: t("alice"),
-        password: t("pw"),
+        password: t("pw").into(),
         port: 0,
         client: t("WinMX v3.54 beta 4"),
         speed: LinkSpeed::Cable,
-        extra: Text::default(),
+        extra: NapText::default(),
     }
 }
 
@@ -491,7 +491,7 @@ fn client_messages_round_trip() {
         ClientMsg::LoginOptions(t("x y")),
         ClientMsg::OptionalPorts(t("1 2")),
         ClientMsg::ChangeSpeed(LinkSpeed::T3),
-        ClientMsg::ChangePassword(t("new pw")),
+        ClientMsg::ChangePassword(t("new pw").into()),
         ClientMsg::ChangeEmail(t("a@b.c")),
         ClientMsg::ChangePort(0),
         ClientMsg::ShareAdd(file(r"C:\share\artist - title.mp3")),
@@ -575,7 +575,7 @@ fn client_messages_round_trip() {
         }),
         ClientMsg::Pong(PingMsg {
             nick: t("bob"),
-            text: Text::default(),
+            text: NapText::default(),
         }),
         ClientMsg::MotdRequest,
         ClientMsg::StatsRequest,
@@ -710,7 +710,7 @@ fn client_messages_round_trip() {
         ClientMsg::Cloak(Some(false)),
         ClientMsg::SetPassword {
             nick: t("bob"),
-            password: t("x"),
+            password: t("x").into(),
             reason: None,
         },
         ClientMsg::ConfigReset(t("var")),
@@ -746,7 +746,7 @@ fn client_messages_round_trip() {
         },
         ClientMsg::Register {
             nick: t("bob"),
-            password: t("pw"),
+            password: t("pw").into(),
             email: t("a@b"),
             level: Some(Level::Elite),
         },
@@ -755,7 +755,7 @@ fn client_messages_round_trip() {
             ty: ty::WHO_WAS,
             args: t("bob"),
         },
-        ClientMsg::Unknown(Frame::new(31337, &b"raw \xff bytes"[..])),
+        ClientMsg::Unknown(NapFrame::new(31337, &b"raw \xff bytes"[..])),
     ];
     for m in msgs {
         let f = m.encode();
@@ -771,13 +771,13 @@ fn server_messages_round_trip() {
         ServerMsg::LoginAck {
             email: t("anon@nsrv.nap"),
         },
-        ServerMsg::VersionReply(Text::default()),
+        ServerMsg::VersionReply(NapText::default()),
         ServerMsg::Upgrade(t("2.0 host:file")),
         ServerMsg::NickFree,
         ServerMsg::NickRegistered,
         ServerMsg::NickInvalid(t("Invalid nick: x")),
         ServerMsg::Motd(t("Welcome bob!")),
-        ServerMsg::Motd(Text::default()),
+        ServerMsg::Motd(NapText::default()),
         ServerMsg::Stats(Stats {
             users: 6,
             files: 100,
@@ -785,7 +785,7 @@ fn server_messages_round_trip() {
         }),
         ServerMsg::Notice(t("channel join failed: invite only")),
         ServerMsg::Disconnect(t("0")),
-        ServerMsg::DuplicateLogin(Text::default()),
+        ServerMsg::DuplicateLogin(NapText::default()),
         ServerMsg::SearchResult(SearchHit {
             file: file(r"C:\x y\z.mp3"),
             nick: t("bob"),
@@ -900,7 +900,7 @@ fn server_messages_round_trip() {
         ServerMsg::BanEntry(ban()),
         ServerMsg::BanNickEntry(t("bob")),
         ServerMsg::BanListEnd,
-        ServerMsg::Whois(Whois {
+        ServerMsg::Whois(NapWhois {
             nick: t("bob"),
             level: Level::User,
             online_secs: 28,
@@ -913,7 +913,7 @@ fn server_messages_round_trip() {
             client: t("bobprobe 0.1"),
             extra: None,
         }),
-        ServerMsg::Whois(Whois {
+        ServerMsg::Whois(NapWhois {
             nick: t("bob"),
             level: Level::Moderator,
             online_secs: 1,
@@ -965,10 +965,10 @@ fn server_messages_round_trip() {
             nick: t("bob"),
             text: t("Both you and bob are firewalled."),
         },
-        ServerMsg::PingServer(Text::default()),
+        ServerMsg::PingServer(NapText::default()),
         ServerMsg::PingUser(PingMsg {
             nick: t("bob"),
-            text: Text::default(),
+            text: NapText::default(),
         }),
         ServerMsg::Pong(PingMsg {
             nick: t("bob"),
@@ -979,7 +979,7 @@ fn server_messages_round_trip() {
             port: 8888,
         },
         ServerMsg::Reconnect { host: t("h") },
-        ServerMsg::Unknown(Frame::new(4242, &b"x"[..])),
+        ServerMsg::Unknown(NapFrame::new(4242, &b"x"[..])),
     ];
     for m in msgs {
         let f = m.encode();
@@ -1025,7 +1025,7 @@ fn link_messages_round_trip() {
         LinkMsg::Registration {
             server: t("a"),
             nick: t("bob"),
-            password: t("pw"),
+            password: t("pw").into(),
             email: t("a@b"),
             level: Level::Admin,
             created: 5,
@@ -1077,7 +1077,7 @@ fn link_messages_round_trip() {
         LinkMsg::SyncAck,
         LinkMsg::relay(ty::CHANNEL_JOIN, b"bob", b"#chan"),
         LinkMsg::relay(ty::PRIVATE_MSG, b"bob", b"alice hello there"),
-        LinkMsg::Other(Frame::new(9999, &b"peer"[..])),
+        LinkMsg::Other(NapFrame::new(9999, &b"peer"[..])),
     ];
     for m in msgs {
         let f = m.encode();
@@ -1281,13 +1281,13 @@ fn quoted_path_with_inner_quote_and_spaces_round_trips() {
 
 #[test]
 fn text_conversion_round_trips_latin1() {
-    let s = Text::from("café – ü");
+    let s = NapText::from("café – ü");
     // "–" is outside Latin-1 but inside cp1252: one byte each.
     assert_eq!(s.as_bytes(), b"caf\xe9 \x96 \xfc");
     assert_eq!(s.to_string_lossy(), "café – ü");
     // Outside cp1252 falls back to UTF-8.
-    assert_eq!(Text::from("日本").as_bytes(), "日本".as_bytes());
-    assert_eq!(Text::from("日本").to_string_lossy(), "日本");
+    assert_eq!(NapText::from("日本").as_bytes(), "日本".as_bytes());
+    assert_eq!(NapText::from("日本").to_string_lossy(), "日本");
 }
 
 // ---- framing ----
@@ -1297,9 +1297,9 @@ fn codec_handles_split_and_concatenated_frames() {
     let mut codec = NapCodec::default();
     let mut wire = BytesMut::new();
     for f in [
-        Frame::new(ty::MOTD, &b"line"[..]),
-        Frame::empty(ty::SEARCH_END),
-        Frame::new(ty::NOTICE, &b"\xff\x00x"[..]),
+        NapFrame::new(ty::MOTD, &b"line"[..]),
+        NapFrame::empty(ty::SEARCH_END),
+        NapFrame::new(ty::NOTICE, &b"\xff\x00x"[..]),
     ] {
         codec.encode(f, &mut wire).unwrap();
     }
@@ -1316,9 +1316,9 @@ fn codec_handles_split_and_concatenated_frames() {
     assert_eq!(
         got,
         vec![
-            Frame::new(ty::MOTD, &b"line"[..]),
-            Frame::empty(ty::SEARCH_END),
-            Frame::new(ty::NOTICE, &b"\xff\x00x"[..]),
+            NapFrame::new(ty::MOTD, &b"line"[..]),
+            NapFrame::empty(ty::SEARCH_END),
+            NapFrame::new(ty::NOTICE, &b"\xff\x00x"[..]),
         ]
     );
     assert!(buf.is_empty());
@@ -1339,13 +1339,13 @@ fn codec_limits() {
     assert!(big.decode(&mut buf).unwrap().is_none());
     // Send side: only the 16-bit field is enforced.
     let mut out = BytesMut::new();
-    let huge = Frame::new(1, vec![b'a'; 70_000]);
+    let huge = NapFrame::new(1, vec![b'a'; 70_000]);
     assert!(matches!(
         codec.encode(huge, &mut out),
         Err(Error::FrameTooLong(70_000))
     ));
     assert!(out.is_empty());
-    let ok = Frame::new(1, vec![b'a'; MAX_SEND_PAYLOAD]);
+    let ok = NapFrame::new(1, vec![b'a'; MAX_SEND_PAYLOAD]);
     codec.encode(ok, &mut out).unwrap();
     assert_eq!(out.len(), MAX_SEND_PAYLOAD + HEADER_LEN);
 }
@@ -1427,4 +1427,178 @@ fn format_vectors_strip_403_text() {
         seen += 1;
     }
     assert_eq!(seen, 2);
+}
+
+// ---- hostile input ----
+
+/// A tiny deterministic generator, so a failure repeats.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % n as u64).unwrap()
+    }
+}
+
+/// Bytes that stress the tokenizer: separators, quotes, colons, digits, high bytes.
+fn hostile_payload(rng: &mut Rng) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"  \"\":: 0123456789abcZ#\\-+\0\r\n\xe9\xff";
+    let len = rng.below(80);
+    (0..len)
+        .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+        .collect()
+}
+
+#[test]
+fn hostile_payloads_never_panic_in_any_decoder() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let types: Vec<u16> = (0..=1200).chain(10_000..=10_400).collect();
+    for ty in types {
+        for _ in 0..40 {
+            let p = hostile_payload(&mut rng);
+            if let Ok(m) = ClientMsg::decode(ty, &p) {
+                let _ = m.encode();
+            }
+            if let Ok(m) = ServerMsg::decode(ty, &p) {
+                let _ = m.encode();
+            }
+            if let Ok(m) = LinkMsg::decode(ty, &p) {
+                let _ = m.encode();
+            }
+        }
+    }
+}
+
+/// `decode → encode → decode` gives the same message back, or the encoding is refused.
+fn assert_stable(ty: u16, payload: &[u8]) {
+    macro_rules! check {
+        ($msg:ident) => {
+            if let Ok(first) = $msg::decode(ty, payload) {
+                let frame = first.encode();
+                let second = $msg::decode(frame.ty, &frame.payload).unwrap_or_else(|e| {
+                    panic!(
+                        "{} {ty} {payload:?}: {first:?} re-encodes to {:?}, which no longer decodes: {e}",
+                        stringify!($msg),
+                        frame.payload
+                    )
+                });
+                assert_eq!(
+                    first,
+                    second,
+                    "{} {ty} {payload:?} is not stable through encode",
+                    stringify!($msg)
+                );
+            }
+        };
+    }
+    check!(ClientMsg);
+    check!(ServerMsg);
+    check!(LinkMsg);
+}
+
+#[test]
+fn a_word_the_encoder_would_rewrite_is_refused_not_altered() {
+    // 603 `[01]`: a control byte inside the nick; the fuzzer's first find
+    assert!(ClientMsg::decode(603, &[0x01]).is_err());
+    assert!(ClientMsg::decode(603, b"a\"b").is_err());
+    assert_eq!(
+        ClientMsg::decode(603, b"alice").unwrap(),
+        ClientMsg::Whois(t("alice"))
+    );
+}
+
+#[test]
+fn decode_encode_decode_is_stable_for_every_vector_and_random_payload() {
+    // payloads over an alphabet with the bytes the tokenizer treats specially, control bytes
+    // and the delete byte included
+    const ALPHABET: &[u8] = b"  \"\":: 0123456789abcZ#\\-+\0\x01\t\r\n\x7f\xe9\xff1 1 1";
+    for v in vectors() {
+        let Some(hex) = v.get("frame_hex").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(raw) = hex::decode(hex) else {
+            continue;
+        };
+        if raw.len() >= HEADER_LEN {
+            let ty = u16::from_le_bytes([raw[2], raw[3]]);
+            assert_stable(ty, &raw[HEADER_LEN..]);
+        }
+    }
+    let mut rng = Rng(0xC0FF_EE11);
+    let types: Vec<u16> = (0..=1200).chain(10_000..=10_400).collect();
+    for ty in types {
+        for _ in 0..300 {
+            let len = rng.below(40);
+            let p: Vec<u8> = (0..len)
+                .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                .collect();
+            assert_stable(ty, &p);
+        }
+    }
+}
+
+#[test]
+fn every_truncation_and_mutation_of_a_vector_is_handled() {
+    let mut rng = Rng(42);
+    for v in vectors() {
+        let Some(hex) = v.get("frame_hex").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(raw) = hex::decode(hex) else {
+            continue;
+        };
+        if raw.len() < HEADER_LEN {
+            continue;
+        }
+        let ty = u16::from_le_bytes([raw[2], raw[3]]);
+        let payload = &raw[HEADER_LEN..];
+        for cut in 0..payload.len() {
+            let _ = ClientMsg::decode(ty, &payload[..cut]);
+            let _ = ServerMsg::decode(ty, &payload[..cut]);
+            let _ = LinkMsg::decode(ty, &payload[..cut]);
+        }
+        for _ in 0..8 {
+            let mut m = payload.to_vec();
+            if m.is_empty() {
+                continue;
+            }
+            let at = rng.below(m.len());
+            m[at] = u8::try_from(rng.next() & 0xff).unwrap();
+            let _ = ClientMsg::decode(ty, &m);
+            let _ = ServerMsg::decode(ty, &m);
+            let _ = LinkMsg::decode(ty, &m);
+        }
+    }
+}
+
+#[test]
+fn the_codec_survives_random_streams_in_random_chunks() {
+    let mut rng = Rng(7);
+    for _ in 0..200 {
+        let mut codec = NapCodec::default();
+        let mut buf = BytesMut::new();
+        'stream: for _ in 0..20 {
+            let chunk: Vec<u8> = (0..rng.below(64))
+                .map(|_| u8::try_from(rng.next() & 0xff).unwrap())
+                .collect();
+            buf.extend_from_slice(&chunk);
+            loop {
+                match codec.decode(&mut buf) {
+                    Ok(Some(f)) => assert!(f.payload.len() <= 2048),
+                    Ok(None) => break,
+                    // an oversized length is an error, and the stream is abandoned
+                    Err(_) => break 'stream,
+                }
+            }
+        }
+        // whatever is left waits for more bytes: it never exceeds one frame
+        assert!(buf.len() <= 2048 + HEADER_LEN + 64);
+    }
 }

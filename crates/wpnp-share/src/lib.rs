@@ -28,6 +28,12 @@ pub mod stream;
 
 pub use error::{Error, Result};
 
+/// The `wpnp-proto` types that appear in this crate's signatures, so that a caller does not have
+/// to depend on `wpnp-proto` itself to name them.
+pub use wpnp_proto::search::MediaCode;
+pub use wpnp_proto::secondary::{IndexAddFile, KeywordSearch};
+pub use wpnp_proto::types::{FileHash, MediaInfo, RawString, SharedFile};
+
 /// The examples of the README, compiled as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

@@ -5,12 +5,27 @@ Used by both `wpnp-transfer` (WPN) and `opennap` (OpenNap).
 
 ## Example
 
-```rust
-use wpnp_share::share::ShareIndex;
+Scan a folder, then look files up. A rescan keeps the entries of a folder it cannot read, can
+be cancelled by dropping the future or with `cancel_scan`, and reports skipped files with the
+reason:
 
-let index = ShareIndex::from_files([]);
-assert!(index.snapshot().is_empty());
+```rust,no_run
+use wpnp_share::MediaCode;
+use wpnp_share::share::{ShareConfig, ShareIndex, ShareQuery, ShareRoot};
+
+# async fn run() -> wpnp_share::Result<()> {
+let index = ShareIndex::new(ShareConfig::new(vec![ShareRoot::new("Music", "/srv/music")]))?;
+let diff = index.rescan().await?;
+println!("{} added, {} skipped", diff.added.len(), diff.skipped_count());
+if let Some(query) = ShareQuery::new(b"never gonna", MediaCode::Any) {
+    for file in index.snapshot().search(&query, 20) {
+        println!("{} ({} bytes)", file.path, file.size);
+    }
+}
+# Ok(()) }
 ```
+
+A complete program is in `examples/share_index.rs`.
 
 Spec: `05-transfer.md` in the specification.
 

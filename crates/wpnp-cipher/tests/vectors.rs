@@ -130,11 +130,11 @@ fn key_derivation(c: &Case) {
     let recv = c.state("connector_recv_state");
     let send = c.state("connector_send_state");
 
-    let conn = SessionKeys::for_connector(pair, &block);
+    let conn = SessionKeys::for_connector(pair, &block).unwrap();
     assert_eq!(conn.recv.state(), recv, "{}: connector recv", c.name());
     assert_eq!(conn.send.state(), send, "{}: connector send", c.name());
 
-    let acc = SessionKeys::for_acceptor(pair, &block);
+    let acc = SessionKeys::for_acceptor(pair, &block).unwrap();
     assert_eq!(acc.recv.state(), send, "{}: acceptor recv", c.name());
     assert_eq!(acc.send.state(), recv, "{}: acceptor send", c.name());
 }
@@ -149,8 +149,8 @@ fn session_stream(c: &Case) {
 
     // Whole-buffer and odd-sized chunks must agree: the cipher is one continuous stream.
     for chunk in [usize::MAX, 1, 5] {
-        let mut conn = SessionKeys::for_connector(pair, &block);
-        let mut acc = SessionKeys::for_acceptor(pair, &block);
+        let mut conn = SessionKeys::for_connector(pair, &block).unwrap();
+        let mut acc = SessionKeys::for_acceptor(pair, &block).unwrap();
         let n = c.name();
         assert_eq!(
             encrypt_chunked(&mut conn.send, &c2a_plain, chunk),
@@ -327,7 +327,7 @@ fn peer_cache_vectors() {
 fn handshake_pairs_round_trip() {
     for pair in [
         HandshakePair::Secondary,
-        HandshakePair::Alt,
+        HandshakePair::Chat,
         HandshakePair::Primary,
     ] {
         assert_eq!(
@@ -336,4 +336,30 @@ fn handshake_pairs_round_trip() {
         );
     }
     assert_eq!(HandshakePair::from_connector_id(CACHE_ANSWER_ID), None);
+}
+
+#[test]
+fn acceptor_ids_classify_the_answer() {
+    for pair in [
+        HandshakePair::Secondary,
+        HandshakePair::Chat,
+        HandshakePair::Primary,
+        HandshakePair::Cache,
+    ] {
+        assert_eq!(
+            HandshakePair::from_acceptor_id(pair.acceptor_id()),
+            Some(pair)
+        );
+    }
+    assert_eq!(
+        HandshakePair::from_acceptor_id(CACHE_ANSWER_ID),
+        Some(HandshakePair::Cache)
+    );
+    assert_eq!(HandshakePair::from_acceptor_id(0x52), None);
+    assert_eq!(HandshakePair::Cache.connector_id(), 0x52);
+    assert!(!HandshakePair::Cache.has_stream_cipher());
+    // A cache answer carries no stream cipher.
+    let block = KeyBlock::generate(CACHE_ANSWER_ID, [9; 16]);
+    assert!(SessionKeys::for_connector(HandshakePair::Cache, &block).is_none());
+    assert!(SessionKeys::for_acceptor(HandshakePair::Cache, &block).is_none());
 }

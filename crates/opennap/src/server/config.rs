@@ -1,12 +1,16 @@
 //! Server configuration, link peers and the `810` variable table.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
+use super::error::ControlError;
 use crate::proto::Level;
 
 /// A channel that exists without members (07 §7: the `channels` file).
+///
+/// Build one with [`ChannelDef::new`] and assign the fields you need.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ChannelDef {
     /// Name, including the `#`/`&` prefix.
     pub name: String,
@@ -18,8 +22,37 @@ pub struct ChannelDef {
     pub topic: String,
 }
 
+impl ChannelDef {
+    /// A channel open to everybody, without a limit.
+    #[must_use]
+    pub fn new(name: impl Into<String>, topic: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            level: Level::User,
+            limit: 0,
+            topic: topic.into(),
+        }
+    }
+
+    /// Parse `#NAME` or `#NAME:TOPIC` (the channel name starts with `#` or `&`).
+    ///
+    /// # Errors
+    /// The spec does not look like that.
+    pub fn from_spec(spec: &str) -> Result<Self, super::file::ConfigError> {
+        let (name, topic) = spec.split_once(':').unwrap_or((spec, ""));
+        if !name.starts_with(['#', '&']) || name.len() < 2 {
+            return Err(super::file::ConfigError::InvalidChannel(spec.to_owned()));
+        }
+        Ok(Self::new(name, topic))
+    }
+}
+
 /// A server this one may link with (07 §12.1: one line of the `servers` file).
-#[derive(Clone, Debug)]
+///
+/// A peer link sends the plaintext passwords of logging-in users to the peer (the link login
+/// of 07 §12.2 carries them): run links only over a network you trust.
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct PeerConfig {
     /// The peer's server name.
     pub name: String,
@@ -35,6 +68,21 @@ pub struct PeerConfig {
     pub verify_ip: bool,
     /// Connect at start and reconnect after a drop.
     pub auto_link: bool,
+}
+
+impl std::fmt::Debug for PeerConfig {
+    /// The secret fields are not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerConfig")
+            .field("name", &self.name)
+            .field("addr", &self.addr)
+            .field("password_in", &"<redacted>")
+            .field("password_out", &"<redacted>")
+            .field("alias", &self.alias)
+            .field("verify_ip", &self.verify_ip)
+            .field("auto_link", &self.auto_link)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PeerConfig {
@@ -56,17 +104,83 @@ impl PeerConfig {
             auto_link: false,
         }
     }
+
+    /// Parse `NAME@HOST:PORT[:PASSWORD]`. The password is proven both ways; without one in the
+    /// spec, `default_password` is used. A password never appears in an error.
+    ///
+    /// # Errors
+    /// The spec is malformed or no password is available.
+    pub fn from_spec(
+        spec: &str,
+        default_password: Option<&str>,
+    ) -> Result<Self, super::file::ConfigError> {
+        use super::file::ConfigError;
+        // NAME@HOST:PORT only; without an `@` the first colon may already start the password
+        let shown = if spec.contains('@') {
+            spec.split(':').take(2).collect::<Vec<_>>().join(":")
+        } else {
+            spec.split(':').next().unwrap_or_default().to_owned()
+        };
+        let bad =
+            || ConfigError::InvalidPeer(format!("`{shown}` is not NAME@HOST:PORT[:PASSWORD]"));
+        let (name, rest) = spec.split_once('@').ok_or_else(bad)?;
+        let mut parts = rest.splitn(3, ':');
+        let host = parts.next().filter(|h| !h.is_empty()).ok_or_else(bad)?;
+        let port: u16 = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
+        let password = parts
+            .next()
+            .or(default_password)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| ConfigError::InvalidPeer(format!("link `{shown}` names no password")))?;
+        if name.is_empty() {
+            return Err(bad());
+        }
+        Ok(Self::new(name, format!("{host}:{port}"), password))
+    }
+
+    /// Parse one line of the peer file (07 §12.1): `<peer> <password-to-verify>
+    /// <password-to-authenticate> <port> [<alias>]`.
+    ///
+    /// # Errors
+    /// The line does not have those fields or the port is not a number.
+    pub fn from_servers_line(line: &str) -> Result<Self, super::file::ConfigError> {
+        use super::file::ConfigError;
+        let bad = || {
+            ConfigError::InvalidPeer(
+                "a peer line is <peer> <verify> <auth> <port> [<alias>]".into(),
+            )
+        };
+        let mut f = line.split_whitespace();
+        let (Some(name), Some(verify), Some(auth), Some(port)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
+            return Err(bad());
+        };
+        let port: u16 = port.parse().map_err(|_| bad())?;
+        let mut peer = Self::new(name, format!("{name}:{port}"), verify);
+        auth.clone_into(&mut peer.password_out);
+        peer.alias = f.next().map(str::to_owned);
+        if f.next().is_some() {
+            return Err(bad());
+        }
+        Ok(peer)
+    }
 }
 
 /// Everything configurable about a server. Defaults follow 07 §11.5 where the spec gives one.
+///
+/// Start from [`ServerConfig::default`] and assign the fields you change; the struct grows with
+/// the protocol, so it cannot be built by a literal outside this crate.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerConfig {
     /// Server name (`SERVER` MOTD line, `anon@<name>`, link handshake).
     pub name: String,
     /// Version string for the `VERSION` MOTD line and `801`.
     pub version: String,
-    /// Listen address; the spec's default port is 8888.
-    pub bind: SocketAddr,
+    /// Listen address; the spec's default port is 8888. IPv4 only: the protocol numbers
+    /// addresses with 32 bits (07 §1.3), so clients on IPv6 are refused.
+    pub bind: SocketAddrV4,
     /// MOTD lines (empty: `No MOTD set.`).
     pub motd: Vec<String>,
 
@@ -201,6 +315,12 @@ pub struct ServerConfig {
     pub link_retry: Duration,
     /// Links allowed at once.
     pub max_links: usize,
+    /// A peer whose clock (`10023`) differs by more than this is reported to moderators
+    /// (07 §12.4; 0: no report). Default 30 s.
+    pub warn_time_delta: Duration,
+    /// A peer whose clock differs by more than this is dropped (07 §12.4; 0: no check).
+    /// Default 90 s.
+    pub max_time_delta: Duration,
 }
 
 impl Default for ServerConfig {
@@ -208,7 +328,7 @@ impl Default for ServerConfig {
         Self {
             name: "opennap.local".into(),
             version: concat!("wpnp-opennap ", env!("CARGO_PKG_VERSION")).into(),
-            bind: SocketAddr::from(([0, 0, 0, 0], 8888)),
+            bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8888),
             motd: Vec::new(),
             max_users: 1000,
             max_clones: 5,
@@ -272,6 +392,8 @@ impl Default for ServerConfig {
             link_ping_interval: Duration::from_secs(60),
             link_retry: Duration::from_secs(30),
             max_links: 16,
+            warn_time_delta: Duration::from_secs(30),
+            max_time_delta: Duration::from_secs(90),
         }
     }
 }
@@ -393,6 +515,8 @@ vars! {
     "block_winmx" => block_winmx: bool,
     "default_level" => default_level: level,
     "level_to_set_flags" => level_to_set_flags: level,
+    "warn_time_delta" => warn_time_delta: secs,
+    "max_time_delta" => max_time_delta: secs,
 }
 
 impl ServerConfig {
@@ -411,16 +535,19 @@ impl ServerConfig {
             .map(|(_, g, _)| g(self))
     }
 
-    /// Set a variable; `Err` names the problem.
-    pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
+    /// Set a variable.
+    ///
+    /// # Errors
+    /// The variable does not exist, or the value does not parse as its type.
+    pub fn set_var(&mut self, name: &str, value: &str) -> Result<(), ControlError> {
         let (_, _, set) = variables()
             .into_iter()
             .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-            .ok_or("no such variable")?;
+            .ok_or_else(|| ControlError::UnknownVariable(name.to_owned()))?;
         if set(self, value) {
             Ok(())
         } else {
-            Err("invalid value")
+            Err(ControlError::InvalidValue(name.to_owned()))
         }
     }
 }

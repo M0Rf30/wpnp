@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,20 +31,20 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 use wpnp_proto::secondary::SearchResult;
+use wpnp_proto::session::ToPrimary;
 use wpnp_proto::transfer::direct::{
     GetRequest, INVALID_REQUEST, Mode, PushReply, RangeRecord, SendRequest, size_text,
 };
 use wpnp_proto::transfer::{
-    ClientMessage, FailureKind, QueuePosition, RequestFile, RequestPush, StartTransfer,
-    TransferFailure,
+    FailureKind, QueuePosition, RequestFile, RequestPush, StartTransfer, TransferFailure,
 };
 use wpnp_proto::types::{FileHash, PeerId, RawString, UserName};
-use wpnp_share::hash::hash_file;
+use wpnp_share::hash::file_hash;
 use wpnp_share::names::{part_path, safe_file_name};
 use wpnp_share::rate::{Flow, Flows};
 use wpnp_share::stream::{BoxedStream, Duplex, connect_and_greet};
 
-use crate::error::{DownloadError, Error, Result};
+use crate::error::{DownloadError, Error, IoFailure, Result};
 use crate::event::{DownloadEvent, EventSink};
 use crate::manager::Signal;
 
@@ -54,10 +55,15 @@ const MAX_OUTSTANDING: usize = 512;
 
 /// Timers and options of the downloader.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DownloadConfig {
     /// How long to wait for the primary's first answer to a request (a request the uploader's
     /// primary never answers ends with this).
     pub request_timeout: Duration,
+    /// How long a download may wait in the uploader's queue once it was queued; `None` (the
+    /// default) waits as long as the uploader keeps it queued. The wait ends with
+    /// [`DownloadError::NoAnswer`].
+    pub queue_timeout: Option<Duration>,
     /// How long to wait for the uploader's push connection.
     pub push_timeout: Duration,
     /// Connect timeout of the direct connection.
@@ -83,6 +89,7 @@ pub struct DownloadConfig {
 
 /// What a finished download does when its destination exists. Existing files are never replaced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum ExistsPolicy {
     /// Store under `name (1).ext`, `name (2).ext`, … (the first free name).
     #[default]
@@ -94,6 +101,7 @@ pub enum ExistsPolicy {
 
 /// When the downloader asks for range mode (05-transfer §4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub enum RangePolicy {
     /// Range mode when the expected content hash is known, offset mode otherwise (the original
     /// client's behaviour).
@@ -109,6 +117,7 @@ impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(90),
+            queue_timeout: None,
             push_timeout: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(5),
             greeting_timeout: Duration::from_secs(8),
@@ -123,8 +132,10 @@ impl Default for DownloadConfig {
     }
 }
 
-/// What to download.
+/// What to download. Build it with [`new`](Self::new), [`from_result`](Self::from_result) or
+/// [`from_result_in`](Self::from_result_in), and set `queue` if the default does not fit.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DownloadRequest {
     /// The uploader's primary (from the search result).
     pub peer: PeerId,
@@ -142,6 +153,26 @@ pub struct DownloadRequest {
 }
 
 impl DownloadRequest {
+    /// Download `path` of `user` (whose primary is `peer`) with the expected `hash` into `dest`,
+    /// queueing if the uploader is busy.
+    #[must_use]
+    pub fn new(
+        peer: PeerId,
+        user: UserName,
+        path: RawString,
+        hash: FileHash,
+        dest: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            peer,
+            user,
+            path,
+            hash,
+            dest: dest.into(),
+            queue: true,
+        }
+    }
+
     /// Download the file of a search result into `dir`, under a name derived from the remote path
     /// by [`safe_file_name`], queueing if the uploader is busy.
     #[must_use]
@@ -153,7 +184,7 @@ impl DownloadRequest {
     #[must_use]
     pub fn from_result(r: &SearchResult, dest: impl Into<PathBuf>) -> Self {
         Self {
-            peer: PeerId::new(r.primary_ip, r.primary_udp_port),
+            peer: PeerId::new(SocketAddrV4::new(r.primary_ip, r.primary_udp_port)),
             user: r.user.clone(),
             path: r.file.path.clone(),
             hash: r.file.hash,
@@ -197,7 +228,7 @@ impl DownloadHandle {
     pub async fn wait(self) -> std::result::Result<PathBuf, DownloadError> {
         self.task
             .await
-            .unwrap_or_else(|e| Err(DownloadError::File(e.to_string())))
+            .unwrap_or_else(|e| Err(DownloadError::Task(e.to_string())))
     }
 }
 
@@ -309,11 +340,14 @@ impl DownloadHub {
 
     /// Start paused download `id` again.
     pub(crate) fn resume(self: &Arc<Self>, id: u64) -> Result<DownloadHandle> {
+        // The request stays parked until the restart has succeeded: a failure (the same file is
+        // being fetched under another id) leaves it there for a later resume or a cancel.
         let req = self
             .lock_paused()
-            .remove(&id)
+            .get(&id)
+            .cloned()
             .ok_or(Error::InvalidRequest("download is not paused"))?;
-        self.start_with(Some(id), req)
+        self.start_inner(Some(id), req, true)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Entry>> {
@@ -325,6 +359,17 @@ impl DownloadHub {
         self: &Arc<Self>,
         id: Option<u64>,
         req: DownloadRequest,
+    ) -> Result<DownloadHandle> {
+        self.start_inner(id, req, false)
+    }
+
+    /// [`start_with`](Self::start_with); `resuming` says that `id` is a parked paused download
+    /// whose request this is, which is unparked once the download is registered as running.
+    fn start_inner(
+        self: &Arc<Self>,
+        id: Option<u64>,
+        req: DownloadRequest,
+        resuming: bool,
     ) -> Result<DownloadHandle> {
         if req.hash.size == 0 {
             return Err(Error::InvalidRequest("file size is 0"));
@@ -342,7 +387,9 @@ impl DownloadHub {
             }
             let id = match id {
                 Some(id) => {
-                    if active.values().any(|e| e.id == id) || self.lock_paused().contains_key(&id) {
+                    if active.values().any(|e| e.id == id)
+                        || (!resuming && self.lock_paused().contains_key(&id))
+                    {
                         return Err(Error::InvalidRequest("download id is in use"));
                     }
                     self.next_id
@@ -367,6 +414,9 @@ impl DownloadHub {
                     push: None,
                 },
             );
+            if resuming {
+                self.lock_paused().remove(&id);
+            }
             id
         };
         let this = Arc::clone(self);
@@ -491,7 +541,7 @@ impl DownloadHub {
         rx
     }
 
-    fn send(&self, msg: &ClientMessage) {
+    fn send(&self, msg: &ToPrimary) {
         match msg.to_frame() {
             Ok(f) => {
                 if let Err(e) = self.signal.send_frame(f) {
@@ -522,7 +572,7 @@ struct Job {
 }
 
 fn io_err(e: &std::io::Error) -> DownloadError {
-    DownloadError::File(e.to_string())
+    DownloadError::File(e.into())
 }
 
 impl Job {
@@ -548,7 +598,7 @@ impl Job {
             return Ok(self.landed());
         }
 
-        self.hub.send(&ClientMessage::RequestFile(RequestFile {
+        self.hub.send(&ToPrimary::RequestFile(RequestFile {
             node: self.req.peer.clone(),
             user: self.req.user.clone(),
             path: self.req.path.clone(),
@@ -573,7 +623,12 @@ impl Job {
     async fn inspect_part(&mut self, part: &Path) -> std::result::Result<u64, DownloadError> {
         let len = match tokio::fs::metadata(part).await {
             Ok(m) if m.is_file() => m.len(),
-            Ok(_) => return Err(DownloadError::File("part path is not a file".into())),
+            Ok(_) => {
+                return Err(DownloadError::File(IoFailure::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "part path is not a file",
+                )));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(io_err(&e)),
         };
@@ -595,6 +650,7 @@ impl Job {
     /// Wait for `0x1FC2`; queue notices are reported, failures end the download.
     async fn wait_for_start(&mut self) -> std::result::Result<StartTransfer, DownloadError> {
         let mut deadline = Some(Instant::now() + self.hub.cfg.request_timeout);
+        let mut queued = false;
         loop {
             let timer = async {
                 match deadline {
@@ -609,8 +665,12 @@ impl Job {
                     Some(DlSignal::Failure(kind)) => return Err(failure(kind)),
                     Some(DlSignal::Position(0)) => return Err(DownloadError::Busy { queue: None }),
                     Some(DlSignal::Position(position)) => {
-                        // Queued: the uploader decides when to start us.
-                        deadline = None;
+                        // Queued: the uploader decides when to start us. The first notice
+                        // starts the queue timer, the following ones do not restart it.
+                        if !queued {
+                            queued = true;
+                            deadline = self.hub.cfg.queue_timeout.map(|t| Instant::now() + t);
+                        }
                         self.emit(DownloadEvent::Queued { position });
                     }
                 },
@@ -624,13 +684,16 @@ impl Job {
         st: &StartTransfer,
     ) -> std::result::Result<(BoxedStream, Opening), DownloadError> {
         let cfg = &self.hub.cfg;
-        let mut why = String::from("uploader is not reachable");
+        let mut why = IoFailure::new(
+            std::io::ErrorKind::HostUnreachable,
+            "uploader is not reachable",
+        );
         if st.port != 0 {
             self.emit(DownloadEvent::Connecting);
             let addr = std::net::SocketAddr::from((st.ip, st.port));
             match connect_and_greet(addr, cfg.connect_timeout, cfg.greeting_timeout).await {
                 Ok(s) => return Ok((Box::new(s), Opening::Get(st.local.clone()))),
-                Err(e) => why = e.to_string(),
+                Err(e) => why = (&e).into(),
             }
         }
         if self.hub.listen_port == 0 {
@@ -643,7 +706,7 @@ impl Job {
         // Ask the uploader to connect to us.
         let key = (self.req.user.clone(), self.req.path.clone());
         let mut pushed = self.hub.arm_push(&key);
-        self.hub.send(&ClientMessage::RequestPush(RequestPush {
+        self.hub.send(&ToPrimary::RequestPush(RequestPush {
             node: self.req.peer.clone(),
             user: self.req.user.clone(),
             path: self.req.path.clone(),
@@ -712,7 +775,12 @@ impl Job {
                     mode,
                 }
                 .to_wire()
-                .map_err(|e| DownloadError::Connect(e.to_string()))?;
+                .map_err(|e| {
+                    DownloadError::Connect(IoFailure::new(
+                        std::io::ErrorKind::InvalidInput,
+                        e.to_string(),
+                    ))
+                })?;
                 write(&mut stream, &line, idle).await?;
                 self.read_size_text(&mut stream).await?;
             }
@@ -742,11 +810,15 @@ impl Job {
         };
         let result = match mode {
             Mode::Offset(_) => self.receive_offset(&mut stream, &mut sink).await,
-            Mode::Ranges => self.receive_ranges(&mut stream, &mut sink, from).await,
+            // `Ranges`; the mode is the one this downloader chose, never a peer's.
+            _ => self.receive_ranges(&mut stream, &mut sink, from).await,
         };
         let flushed = sink.file.flush().await.map_err(|e| io_err(&e));
         drop(stream);
         match result {
+            // What is on disk is not what the uploader has: the part file belongs to other
+            // content and is discarded. (A mismatch among the bytes received in this very
+            // session is reported as `Interrupted` and keeps the file.)
             Err(DownloadError::ResumeMismatch) => {
                 drop(sink);
                 let _ = tokio::fs::remove_file(part).await;
@@ -789,7 +861,10 @@ impl Job {
             Err(DownloadError::Interrupted {
                 received: 0,
                 total: self.total(),
-                reason: "connection closed before the size".into(),
+                reason: IoFailure::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed before the size",
+                ),
             })
         } else {
             Err(DownloadError::SizeMismatch)
@@ -875,16 +950,22 @@ impl Job {
         buf: &mut [u8],
         sink: &Sink,
     ) -> std::result::Result<usize, DownloadError> {
-        let gone = |reason: String| DownloadError::Interrupted {
+        let gone = |reason: IoFailure| DownloadError::Interrupted {
             received: sink.pos.max(sink.existing),
             total: sink.total,
             reason,
         };
         let want = self.flow.chunk(buf.len());
         match timeout(self.hub.cfg.idle_timeout, stream.read(&mut buf[..want])).await {
-            Err(_) => Err(gone("no data".into())),
-            Ok(Err(e)) => Err(gone(e.to_string())),
-            Ok(Ok(0)) => Err(gone("connection closed".into())),
+            Err(_) => Err(gone(IoFailure::new(
+                std::io::ErrorKind::TimedOut,
+                "no data",
+            ))),
+            Ok(Err(e)) => Err(gone((&e).into())),
+            Ok(Ok(0)) => Err(gone(IoFailure::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ))),
             Ok(Ok(n)) => {
                 self.flow.pass(n).await;
                 Ok(n)
@@ -907,11 +988,7 @@ impl Job {
     async fn finalize(&mut self, part: &Path) -> std::result::Result<(), DownloadError> {
         let total = self.total();
         if self.req.hash.digest.iter().any(|&b| b != 0) {
-            let p = part.to_owned();
-            let h = tokio::task::spawn_blocking(move || hash_file(&p, total))
-                .await
-                .map_err(|e| DownloadError::File(e.to_string()))?
-                .map_err(|e| io_err(&e))?;
+            let h = file_hash(part, total).await.map_err(|e| io_err(&e))?;
             if h.digest != self.req.hash.digest {
                 let _ = tokio::fs::remove_file(part).await;
                 return Err(DownloadError::HashMismatch);
@@ -1036,7 +1113,16 @@ impl Sink {
                 return Err(DownloadError::SizeMismatch);
             };
             if self.recent[from..from + k] != data[..k] {
-                return Err(DownloadError::ResumeMismatch);
+                // The uploader contradicts itself within one transfer; what is on disk is
+                // not in question, so the part file stays for a retry from another source.
+                return Err(DownloadError::Interrupted {
+                    received: self.pos.max(self.existing),
+                    total: self.total,
+                    reason: IoFailure::new(
+                        std::io::ErrorKind::InvalidData,
+                        "range overlap differs from the data received before",
+                    ),
+                });
             }
             at += k as u64;
             data = &data[k..];
@@ -1078,6 +1164,8 @@ fn failure(kind: FailureKind) -> DownloadError {
     match kind {
         FailureKind::Busy { queue } => DownloadError::Busy { queue },
         FailureKind::Failed(text) => DownloadError::Refused(text),
+        // A kind this version does not know: it is a refusal all the same.
+        _ => DownloadError::Refused(RawString::default()),
     }
 }
 
@@ -1085,7 +1173,7 @@ fn io_timeout(what: &str) -> DownloadError {
     DownloadError::Interrupted {
         received: 0,
         total: 0,
-        reason: format!("timed out: {what}"),
+        reason: IoFailure::new(std::io::ErrorKind::TimedOut, format!("timed out: {what}")),
     }
 }
 
@@ -1093,7 +1181,7 @@ fn interrupted(received: u64, total: u64, e: &std::io::Error) -> DownloadError {
     DownloadError::Interrupted {
         received,
         total,
-        reason: e.to_string(),
+        reason: e.into(),
     }
 }
 

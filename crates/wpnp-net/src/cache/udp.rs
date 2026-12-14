@@ -11,7 +11,7 @@
 //! source cannot aim the node list at a third party.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,7 @@ const CONFIRM_DATAGRAM: usize = 4 + 13;
 
 /// Bounds of a [`SeedResponder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SeedLimits {
     /// Exchanges waiting for their `'3'`; the oldest is dropped beyond this.
     pub max_pending: usize,
@@ -64,6 +65,7 @@ impl Default for SeedLimits {
 
 /// What a datagram handed to [`SeedResponder::respond_traced`] turned out to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SeedStep {
     /// A valid `'5'`, answered with a `'2'`.
     Probe,
@@ -74,7 +76,7 @@ pub enum SeedStep {
     },
     /// Over the per-source budget; dropped before decoding.
     RateLimited,
-    /// Anything else (wrong size, undecodable, bad token, unmatched `'3'`, not IPv4): dropped.
+    /// Anything else (wrong size, undecodable, bad token, unmatched `'3'`): dropped.
     Ignored,
 }
 
@@ -129,13 +131,13 @@ impl SeedResponder {
     }
 
     /// Handle one received datagram (modified in place by the cipher). Returns the datagram to
-    /// send back to `from`, or `None` to stay silent: not IPv4, over budget, undecodable, not a
+    /// send back to `from`, or `None` to stay silent: over budget, undecodable, not a
     /// well-formed `'5'`/`'3'`, an invalid token₁, or a `'3'` that does not match a `'2'` sent to
     /// the same address.
     pub fn respond(
         &mut self,
         now: Instant,
-        from: SocketAddr,
+        from: SocketAddrV4,
         datagram: &mut [u8],
     ) -> Option<Vec<u8>> {
         self.respond_traced(now, from, datagram).0
@@ -145,12 +147,9 @@ impl SeedResponder {
     pub fn respond_traced(
         &mut self,
         now: Instant,
-        from: SocketAddr,
+        from: SocketAddrV4,
         datagram: &mut [u8],
     ) -> (Option<Vec<u8>>, SeedStep) {
-        let SocketAddr::V4(from) = from else {
-            return (None, SeedStep::Ignored);
-        };
         if !self.admit(now, *from.ip()) {
             return (None, SeedStep::RateLimited);
         }

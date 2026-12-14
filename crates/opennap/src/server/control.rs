@@ -16,12 +16,14 @@ use super::bans::{Ban, normalise_target};
 use super::channels::{Channel, ckey};
 use super::config::{ChannelDef, ServerConfig};
 use super::core::{Core, User, mode};
-use super::store::Account;
+use super::error::ControlError;
+use super::store::NapAccount;
 use crate::proto::{Level, LinkSpeed, Out, ty};
 
 /// A user of the network, local or on a linked server ([`Server::users`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UserInfo {
+#[non_exhaustive]
+pub struct NapUserInfo {
     /// Nick.
     pub nick: String,
     /// Access level.
@@ -60,7 +62,8 @@ pub struct UserInfo {
 
 /// A server ban ([`Server::bans`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BanInfo {
+#[non_exhaustive]
+pub struct NapBan {
     /// Nick, address pattern, or `nick!pattern`.
     pub target: String,
     /// Who set it.
@@ -73,7 +76,7 @@ pub struct BanInfo {
     pub timeout: u64,
 }
 
-impl From<&Ban> for BanInfo {
+impl From<&Ban> for NapBan {
     fn from(b: &Ban) -> Self {
         Self {
             target: b.target.clone(),
@@ -87,6 +90,7 @@ impl From<&Ban> for BanInfo {
 
 /// A channel that exists on this server ([`Server::channels`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChannelSummary {
     /// Name as created.
     pub name: String,
@@ -102,13 +106,22 @@ pub struct ChannelSummary {
     pub predefined: bool,
 }
 
+/// What [`Server::reload`] could not apply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReloadReport {
+    /// Names of the settings that only a restart can change (`name`, `bind`, the index tuning);
+    /// they keep their current value.
+    pub restart_required: Vec<&'static str>,
+}
+
 impl Core {
     fn me(&self) -> Actor {
         Actor::server(&self.cfg.name)
     }
 
-    fn user_info(u: &User) -> UserInfo {
-        UserInfo {
+    fn user_info(u: &User) -> NapUserInfo {
+        NapUserInfo {
             nick: u.nick.clone(),
             level: u.level,
             ip: u.ip,
@@ -129,13 +142,13 @@ impl Core {
         }
     }
 
-    fn online_check(&self, nick: &str) -> Result<(), String> {
+    fn online_check(&self, nick: &str) -> Result<(), ControlError> {
         self.find_str(nick)
             .map(|_| ())
-            .ok_or_else(|| format!("{nick} is not online"))
+            .ok_or_else(|| ControlError::NotOnline(nick.to_owned()))
     }
 
-    pub fn ctl_kick(&mut self, nick: &str, reason: &str) -> Result<(), String> {
+    pub fn ctl_kick(&mut self, nick: &str, reason: &str) -> Result<(), ControlError> {
         self.online_check(nick)?;
         let p = Out::new()
             .word(nick.as_bytes())
@@ -146,9 +159,14 @@ impl Core {
         Ok(())
     }
 
-    pub fn ctl_ban(&mut self, target: &str, reason: &str, seconds: u64) -> Result<(), String> {
+    pub fn ctl_ban(
+        &mut self,
+        target: &str,
+        reason: &str,
+        seconds: u64,
+    ) -> Result<(), ControlError> {
         if target.is_empty() || target.contains(char::is_whitespace) {
-            return Err("a ban target is a nick, an address pattern or nick!pattern".into());
+            return Err(ControlError::InvalidBanTarget);
         }
         let p = Out::new()
             .word(target.as_bytes())
@@ -160,7 +178,7 @@ impl Core {
         Ok(())
     }
 
-    pub fn ctl_unban(&mut self, target: &str) -> Result<(), String> {
+    pub fn ctl_unban(&mut self, target: &str) -> Result<(), ControlError> {
         let t = normalise_target(target);
         let known = self
             .bans
@@ -169,18 +187,18 @@ impl Core {
             .chain(&self.bans.nicks)
             .any(|b| b.target.eq_ignore_ascii_case(&t));
         if !known {
-            return Err(format!("{target} is not banned"));
+            return Err(ControlError::NotBanned(target.to_owned()));
         }
         let a = self.me();
         self.on_unban(&a, t.as_bytes(), None);
         Ok(())
     }
 
-    pub fn ctl_set_level(&mut self, nick: &str, level: Level) -> Result<(), String> {
+    pub fn ctl_set_level(&mut self, nick: &str, level: Level) -> Result<(), ControlError> {
         let online = self.find_str(nick);
         let account = self.store.get(nick);
         if online.is_none() && account.is_none() {
-            return Err(format!("{nick} is not a known user"));
+            return Err(ControlError::UnknownUser(nick.to_owned()));
         }
         match (online, account) {
             (Some(id), _) => self.apply_level(id, level),
@@ -205,7 +223,7 @@ impl Core {
         Ok(())
     }
 
-    pub fn ctl_muzzle(&mut self, nick: &str, on: bool, reason: &str) -> Result<(), String> {
+    pub fn ctl_muzzle(&mut self, nick: &str, on: bool, reason: &str) -> Result<(), ControlError> {
         self.online_check(nick)?;
         let p = Out::new()
             .word(nick.as_bytes())
@@ -216,21 +234,21 @@ impl Core {
         Ok(())
     }
 
-    pub fn ctl_remove_account(&mut self, nick: &str) -> Result<(), String> {
+    pub fn ctl_remove_account(&mut self, nick: &str) -> Result<(), ControlError> {
         if self.store.remove(nick) {
             Ok(())
         } else {
-            Err(format!("{nick} is not registered"))
+            Err(ControlError::NotRegistered(nick.to_owned()))
         }
     }
 
-    pub fn ctl_create_channel(&mut self, def: ChannelDef) -> Result<(), String> {
+    pub fn ctl_create_channel(&mut self, def: ChannelDef) -> Result<(), ControlError> {
         if !self.valid_channel(&def.name) {
-            return Err(format!("{} is not a valid channel name", def.name));
+            return Err(ControlError::InvalidChannel(def.name));
         }
         let key = ckey(&def.name);
         if self.channels.contains_key(&key) {
-            return Err(format!("{} exists already", def.name));
+            return Err(ControlError::ChannelExists(def.name));
         }
         self.install_channel(&def);
         self.cfg.channels.push(def);
@@ -245,10 +263,10 @@ impl Core {
         self.channels.insert(ckey(&def.name), c);
     }
 
-    pub fn ctl_remove_channel(&mut self, name: &str) -> Result<(), String> {
+    pub fn ctl_remove_channel(&mut self, name: &str) -> Result<(), ControlError> {
         let key = ckey(name);
         if !self.channels.contains_key(&key) {
-            return Err(format!("{name} does not exist"));
+            return Err(ControlError::NoSuchChannel(name.to_owned()));
         }
         let a = self.me();
         self.on_drop_channel(&a, name.as_bytes(), None);
@@ -258,7 +276,7 @@ impl Core {
 
     /// Replace the configuration with `new` where that can take effect on a running server and
     /// return the names of the settings that need a restart (they keep their old value).
-    pub fn ctl_reload(&mut self, mut new: ServerConfig) -> Vec<&'static str> {
+    pub fn ctl_reload(&mut self, mut new: ServerConfig) -> ReloadReport {
         let old = &self.cfg;
         let mut restart = Vec::new();
         macro_rules! keep {
@@ -309,13 +327,15 @@ impl Core {
                 None => self.install_channel(&d),
             }
         }
-        restart
+        ReloadReport {
+            restart_required: restart,
+        }
     }
 }
 
 impl Server {
     fn control<R>(&self, f: impl FnOnce(&mut Core) -> R) -> R {
-        let mut core = self.shared.lock();
+        let mut core = self.inner.shared.lock();
         let r = f(&mut core);
         core.flush_doomed();
         r
@@ -323,9 +343,9 @@ impl Server {
 
     /// Everybody online on the network (local and linked), sorted by nick.
     #[must_use]
-    pub fn users(&self) -> Vec<UserInfo> {
-        let core = self.shared.lock();
-        let mut v: Vec<UserInfo> = core.users.values().map(Core::user_info).collect();
+    pub fn users(&self) -> Vec<NapUserInfo> {
+        let core = self.inner.shared.lock();
+        let mut v: Vec<NapUserInfo> = core.users.values().map(Core::user_info).collect();
         v.sort_by(|a, b| {
             a.nick
                 .to_ascii_lowercase()
@@ -336,30 +356,30 @@ impl Server {
 
     /// One user, by nick (case-insensitive).
     #[must_use]
-    pub fn user(&self, nick: &str) -> Option<UserInfo> {
-        let core = self.shared.lock();
+    pub fn user(&self, nick: &str) -> Option<NapUserInfo> {
+        let core = self.inner.shared.lock();
         let id = core.find_str(nick)?;
         core.users.get(&id).map(Core::user_info)
     }
 
     /// The active bans, address bans first.
     #[must_use]
-    pub fn bans(&self) -> Vec<BanInfo> {
-        let mut core = self.shared.lock();
+    pub fn bans(&self) -> Vec<NapBan> {
+        let mut core = self.inner.shared.lock();
         core.bans.expire(super::core::unix_now());
         core.bans
             .ips
             .iter()
             .chain(&core.bans.nicks)
-            .map(BanInfo::from)
+            .map(NapBan::from)
             .collect()
     }
 
     /// Every registered account, sorted by nick; empty for a [`UserStore`](super::UserStore)
     /// that cannot enumerate. Password hashes are included, as in the store.
     #[must_use]
-    pub fn accounts(&self) -> Vec<Account> {
-        let core = self.shared.lock();
+    pub fn accounts(&self) -> Vec<NapAccount> {
+        let core = self.inner.shared.lock();
         let mut v = core.store.accounts();
         v.sort_by(|a, b| {
             a.nick
@@ -373,7 +393,7 @@ impl Server {
     ///
     /// # Errors
     /// The nick is not registered.
-    pub fn remove_account(&self, nick: &str) -> Result<(), String> {
+    pub fn remove_account(&self, nick: &str) -> Result<(), ControlError> {
         self.control(|c| c.ctl_remove_account(nick))
     }
 
@@ -381,7 +401,7 @@ impl Server {
     ///
     /// # Errors
     /// Nobody of that nick is online.
-    pub fn kick(&self, nick: &str, reason: &str) -> Result<(), String> {
+    pub fn kick(&self, nick: &str, reason: &str) -> Result<(), ControlError> {
         self.control(|c| c.ctl_kick(nick, reason))
     }
 
@@ -390,7 +410,7 @@ impl Server {
     ///
     /// # Errors
     /// The target is empty or contains blanks.
-    pub fn ban(&self, target: &str, reason: &str, seconds: u64) -> Result<(), String> {
+    pub fn ban(&self, target: &str, reason: &str, seconds: u64) -> Result<(), ControlError> {
         self.control(|c| c.ctl_ban(target, reason, seconds))
     }
 
@@ -398,7 +418,7 @@ impl Server {
     ///
     /// # Errors
     /// There is no such ban.
-    pub fn unban(&self, target: &str) -> Result<(), String> {
+    pub fn unban(&self, target: &str) -> Result<(), ControlError> {
         self.control(|c| c.ctl_unban(target))
     }
 
@@ -406,7 +426,7 @@ impl Server {
     ///
     /// # Errors
     /// The nick is neither online nor registered.
-    pub fn set_level(&self, nick: &str, level: Level) -> Result<(), String> {
+    pub fn set_level(&self, nick: &str, level: Level) -> Result<(), ControlError> {
         self.control(|c| c.ctl_set_level(nick, level))
     }
 
@@ -414,14 +434,14 @@ impl Server {
     ///
     /// # Errors
     /// Nobody of that nick is online.
-    pub fn muzzle(&self, nick: &str, on: bool, reason: &str) -> Result<(), String> {
+    pub fn muzzle(&self, nick: &str, on: bool, reason: &str) -> Result<(), ControlError> {
         self.control(|c| c.ctl_muzzle(nick, on, reason))
     }
 
     /// The channels that exist now, sorted by name.
     #[must_use]
     pub fn channels(&self) -> Vec<ChannelSummary> {
-        let core = self.shared.lock();
+        let core = self.inner.shared.lock();
         let mut v: Vec<ChannelSummary> = core
             .channels
             .values()
@@ -446,7 +466,7 @@ impl Server {
     ///
     /// # Errors
     /// The name is not a valid channel name, or the channel exists.
-    pub fn create_channel(&self, def: ChannelDef) -> Result<(), String> {
+    pub fn create_channel(&self, def: ChannelDef) -> Result<(), ControlError> {
         self.control(|c| c.ctl_create_channel(def))
     }
 
@@ -455,31 +475,31 @@ impl Server {
     ///
     /// # Errors
     /// The channel does not exist.
-    pub fn remove_channel(&self, name: &str) -> Result<(), String> {
+    pub fn remove_channel(&self, name: &str) -> Result<(), ControlError> {
         self.control(|c| c.ctl_remove_channel(name))
     }
 
     /// The configuration in force, with runtime changes.
     #[must_use]
     pub fn config(&self) -> ServerConfig {
-        self.shared.lock().cfg.clone()
+        self.inner.shared.lock().cfg.clone()
     }
 
     /// Change one `810` variable (see [`ServerConfig::variable_names`]).
     ///
     /// # Errors
     /// The variable is unknown or the value does not parse.
-    pub fn set_variable(&self, name: &str, value: &str) -> Result<(), String> {
-        self.control(|c| c.cfg.set_var(name, value).map_err(str::to_owned))
+    pub fn set_variable(&self, name: &str, value: &str) -> Result<(), ControlError> {
+        self.control(|c| c.cfg.set_var(name, value))
     }
 
     /// Apply a new configuration to the running server: limits and timers, MOTD, peers, the
     /// channel list (channels that left it are removed, new ones created) and everything else
-    /// that is read while serving. Returns the names of the settings that only a restart can
+    /// that is read while serving. The report names the settings that only a restart can
     /// change (`name`, `bind`, the index tuning); they keep their current value. Open links and
     /// connections stay.
     #[allow(clippy::must_use_candidate)]
-    pub fn reload(&self, cfg: ServerConfig) -> Vec<&'static str> {
+    pub fn reload(&self, cfg: ServerConfig) -> ReloadReport {
         self.control(|c| c.ctl_reload(cfg))
     }
 }

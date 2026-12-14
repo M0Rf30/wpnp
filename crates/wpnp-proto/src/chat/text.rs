@@ -1,12 +1,11 @@
 //! Single-string and line messages (06-chat §5.6–§5.13, §6).
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
-use super::cursor::Cur;
 use crate::Payload;
 use crate::error::Result;
 use crate::types::RawString;
-use crate::wire::{check_len, put_cstr};
+use crate::wire::{Reader, check_len, put_cstr};
 
 /// Longest chat text a host broadcasts (06-chat §5.6: below 901 bytes).
 pub const MAX_CHAT_TEXT: usize = 900;
@@ -24,8 +23,8 @@ pub const MAX_TOPIC: usize = 400;
 pub struct Text(pub RawString);
 
 impl Payload for Text {
-    fn decode(payload: &[u8]) -> Result<Self> {
-        Ok(Self(Cur::new("Text", payload).cstr_or_empty()))
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
+        Ok(Self(Reader::new("Text", payload).cstr_or_empty()))
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
@@ -47,10 +46,10 @@ pub struct ChatLine {
 }
 
 impl Payload for ChatLine {
-    fn decode(payload: &[u8]) -> Result<Self> {
-        let mut c = Cur::new("ChatLine", payload);
-        let sender = c.cstr("sender")?;
-        let text = c.cstr("text")?;
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
+        let mut c = Reader::new("ChatLine", payload);
+        let sender = c.cstr_lenient("sender")?;
+        let text = c.cstr_lenient("text")?;
         let flag = if c.is_empty() {
             None
         } else {
@@ -81,9 +80,9 @@ pub struct ActionLine {
 }
 
 impl Payload for ActionLine {
-    fn decode(payload: &[u8]) -> Result<Self> {
-        let mut c = Cur::new("ActionLine", payload);
-        let name = c.cstr("name")?;
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
+        let mut c = Reader::new("ActionLine", payload);
+        let name = c.cstr_lenient("name")?;
         let text = c.cstr_or_empty();
         Ok(Self { name, text })
     }
@@ -103,7 +102,7 @@ impl Payload for ActionLine {
 pub struct Marker;
 
 impl Payload for Marker {
-    fn decode(_payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(_payload: &Bytes) -> Result<Self> {
         Ok(Self)
     }
 
@@ -118,7 +117,7 @@ impl Payload for Marker {
 pub struct Keepalive;
 
 impl Payload for Keepalive {
-    fn decode(_payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(_payload: &Bytes) -> Result<Self> {
         Ok(Self)
     }
 
@@ -140,21 +139,6 @@ pub fn sanitize_outgoing(text: &[u8]) -> Vec<u8> {
         v[0] = b'/';
     }
     v
-}
-
-/// Remove colour escapes (`03` plus one byte, 06-chat §7) and a trailing lone `03`.
-#[must_use]
-pub fn strip_colours(text: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    let mut it = text.iter();
-    while let Some(&b) = it.next() {
-        if b == 3 {
-            it.next();
-        } else {
-            out.push(b);
-        }
-    }
-    out
 }
 
 /// The three kinds of text a client may send as a chat command line (06-chat §6).

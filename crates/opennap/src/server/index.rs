@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::UserId;
-use crate::proto::{MediaType, SearchRequest, Text, index_words};
+use crate::proto::{MediaType, NapText, SearchRequest, index_words};
 
 /// Longest path a server accepts (07 §3.1).
 pub const MAX_PATH: usize = 255;
@@ -44,9 +44,9 @@ impl ShareKind {
 #[derive(Clone, Debug)]
 pub struct FileRec {
     /// Path exactly as shared.
-    pub path: Text,
+    pub path: NapText,
     /// Hash field, lower-cased and cut to [`MAX_HASH`].
-    pub md5: Text,
+    pub md5: NapText,
     /// Bytes.
     pub size: u64,
     /// Table bitrate (0 for typed shares).
@@ -278,7 +278,7 @@ impl FileIndex {
     ) -> Result<(), AddError> {
         // the hash is a bare word: anything that would break a frame is dropped
         if rec.md5.iter().any(|&b| b <= b' ' || b == b'"' || b == 0x7f) {
-            rec.md5 = Text::default();
+            rec.md5 = NapText::default();
         }
         if rec.path.len() > MAX_PATH {
             return Err(AddError::PathTooLong);
@@ -412,7 +412,7 @@ impl FileIndex {
 
     /// Compile a search request into word sets; `None` when no usable include word remains.
     #[must_use]
-    pub fn compile(&self, req: &SearchRequest) -> Option<Query> {
+    pub fn compile(&self, req: &SearchRequest) -> Option<NapIndexQuery> {
         let mut include: Vec<Vec<u8>> = Vec::new();
         let mut exclude: Vec<Vec<u8>> = Vec::new();
         for text in &req.contains {
@@ -438,13 +438,13 @@ impl FileIndex {
         }
         include.truncate(MAX_TERMS);
         exclude.truncate(MAX_TERMS);
-        Some(Query { include, exclude })
+        Some(NapIndexQuery { include, exclude })
     }
 
     /// Candidate files for a compiled query, in index order (owner, then share order). The
     /// caller applies owner-dependent filters; `accept` returns `false` to skip a candidate and
     /// the walk stops when `accept` has taken `limit` of them or the examination budget is spent.
-    pub fn walk(&self, q: &Query, limit: usize, mut accept: impl FnMut(FileKey) -> bool) {
+    pub fn walk(&self, q: &NapIndexQuery, limit: usize, mut accept: impl FnMut(FileKey) -> bool) {
         let mut lists: Vec<&BTreeSet<FileKey>> = Vec::with_capacity(q.include.len());
         for w in &q.include {
             match self.words.get(w) {
@@ -474,7 +474,7 @@ impl FileIndex {
 
 /// A compiled query: every `include` word must be present, no `exclude` word may be.
 #[derive(Clone, Debug)]
-pub struct Query {
+pub struct NapIndexQuery {
     include: Vec<Vec<u8>>,
     exclude: Vec<Vec<u8>>,
 }
@@ -498,8 +498,8 @@ mod tests {
 
     fn rec(path: &str, size: u64, kind: ShareKind) -> FileRec {
         FileRec {
-            path: Text::from(path),
-            md5: Text::from("abc"),
+            path: NapText::from(path),
+            md5: NapText::from("abc"),
             size,
             bitrate: 128,
             freq: 44100,
@@ -579,10 +579,10 @@ mod tests {
             "whole words only"
         );
         let mut ex = SearchRequest::words("foo");
-        ex.excludes.push(Text::from("baz"));
+        ex.excludes.push(NapText::from("baz"));
         assert_eq!(run(&ix, &ex).len(), 1);
         let mut dash = SearchRequest::default();
-        dash.contains.push(Text::from("foo -bar"));
+        dash.contains.push(NapText::from("foo -bar"));
         assert_eq!(run(&ix, &dash).len(), 1);
         assert!(ix.remove(u, &mut f, b"C:\\a\\Foo Bar.mp3"));
         assert_eq!(run(&ix, &SearchRequest::words("foo bar")).len(), 0);
@@ -648,7 +648,7 @@ mod tests {
         };
         let mut f = UserFiles::default();
         let mut r = rec("C:\\x\\alpha one.mp3", u64::MAX, ShareKind::Mp3);
-        r.md5 = Text::from("h 1 2 3 4 victim 123 8");
+        r.md5 = NapText::from("h 1 2 3 4 victim 123 8");
         ix.add(UserId(1), &mut f, r, lim).unwrap();
         ix.add(
             UserId(1),
@@ -687,7 +687,7 @@ mod tests {
         let ix = FileIndex::new(IndexConfig::default());
         let text: Vec<String> = (0..100).map(|i| format!("word{i}")).collect();
         let mut req = SearchRequest::words("keep");
-        req.excludes = vec![Text::from(text.join(" "))];
+        req.excludes = vec![NapText::from(text.join(" "))];
         let q = ix.compile(&req).unwrap();
         assert!(q.exclude.len() <= MAX_TERMS);
     }

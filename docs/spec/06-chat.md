@@ -110,6 +110,11 @@ On failure the host **closes the TCP connection without any message** (no error 
 wrong channel name; user banned; name rejected or already in use; redirect not allowed; send-queue overflow;
 flooding. VERIFIED live (name rejection: socket closed after the login) and (host code).
 
+The reasons above are the complete list of refusals the original host is known to make; a per-address connection
+limit is not among them (**UNVERIFIED** that none exists, reason: the host's accept path was not searched for one), so
+there is no canonical refusal for it. A host that adds a cap (the clean-room host does: 5 per address, loopback exempt) refuses
+the same way as every other join refusal: it closes the connection without sending anything.
+
 ### 3.4 User names
 
 The user name used in chat is the *full WPN user name* (`03-secondary.md` §4): nick, three digits, `_`, client ID
@@ -528,6 +533,12 @@ threshold bytes, one per feature. Defaults, VERIFIED from the channel-object ini
 | ban notices: see ban, with admin name, duration, max level | 55, 40, 40, 255 | `/level_view_ban`, `…bananon`, `…banduration`, `…banmaxlevel` |
 | level-change notices (own / all / max, with and without admin name) | 70/125/220, 40/55/180 | `/level_view_ownlevelchange`, `…alllevelchange`, `…maxlevelchange` and the `…anon` forms |
 | channel-visible flag; incoming-redirect flag | 1; 1 | `/setchannelvisible`, `/allowincomingredirect` |
+
+`/watchcmds` needs level 200 (the `/level_auth_watchcmds` threshold above, the same as `/kickall`). It toggles the
+issuer's command watch: from then on the host echoes every command line typed by other users to the issuer as a `0xD3`
+line (§4), with arguments of the login commands replaced by `***hidden***`. A host that does not implement it can answer
+as for an unknown command; no other client-visible effect exists. (The default level is VERIFIED; its pairing with the command is the table's, see the note below; the `0xD3` echo is VERIFIED; the exact
+set of commands whose arguments are hidden is UNVERIFIED, reason: the argument filter was not enumerated.)
 
 The defaults and the `/level_auth_*` / `/level_view_*` command-to-threshold pairing were read from the handlers; the
 pairing for the flood-exempt, op/voice flag, talk-level and view-IP rows is inferred from the default values and the

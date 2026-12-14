@@ -5,21 +5,22 @@
 
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use common::{raw, user};
 use futures_util::StreamExt;
 use tokio::io::duplex;
-use wpnp_chat::{ChannelLister, Client, ClientConfig, Error, Event, Host, HostConfig};
+use wpnp_chat::{ChannelLister, ChatClient, ChatClientConfig, ChatEvent, Error, Host, HostConfig};
 use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, HandshakeOptions};
 use wpnp_net::listener::{ClassifyOptions, Incoming, classify};
-use wpnp_net::secondary::{Event as SecEvent, Secondary, SecondaryConfig};
+use wpnp_net::secondary::{Secondary, SecondaryConfig, SecondaryEvent as SecEvent};
 use wpnp_proto::Payload;
 use wpnp_proto::chat::{ChannelName, ClientMessage, ListEntry, Login, id};
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::{ClientId, PrimaryMessage};
+use wpnp_proto::secondary::ClientId;
+use wpnp_proto::session::FromPrimary;
 use wpnp_proto::types::{LineType, RawString};
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 5000);
@@ -49,7 +50,7 @@ async fn legacy_client_gets_legacy_frames() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut c = conn::connect(a, HandshakePair::Alt, &HandshakeOptions::default())
+    let mut c = conn::connect(a, HandshakePair::Chat, &HandshakeOptions::default())
         .await
         .unwrap()
         .into_session()
@@ -93,11 +94,11 @@ async fn host_keepalives_and_drops_silent_clients() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut cfg = ClientConfig::new(user("quiet123_10001"));
+    let mut cfg = ChatClientConfig::new(user("quiet123_10001"));
     // The client never speaks and ignores the host's silence: only the host's timers act.
     cfg.keepalive_interval = Duration::from_secs(100_000);
     cfg.idle_timeout = Duration::from_secs(100_000);
-    let (client, mut events) = Client::connect_stream(a, &channel, None, &cfg)
+    let (client, mut events) = ChatClient::connect_stream(a, &channel, None, cfg)
         .await
         .unwrap();
     assert_eq!(host.user_count(), 1);
@@ -109,7 +110,7 @@ async fn host_keepalives_and_drops_silent_clients() {
     assert!(matches!(
         loop {
             match events.next().await {
-                Some(Event::Disconnected(d)) => break format!("{d:?}"),
+                Some(ChatEvent::Disconnected(d)) => break format!("{d:?}"),
                 Some(_) => {}
                 None => break "ended".into(),
             }
@@ -127,9 +128,9 @@ async fn keepalive_from_client_keeps_it_in_the_channel() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut cfg = ClientConfig::new(user("alive123_10001"));
+    let mut cfg = ChatClientConfig::new(user("alive123_10001"));
     cfg.keepalive_interval = Duration::from_secs(300);
-    let (_client, _events) = Client::connect_stream(a, &channel, None, &cfg)
+    let (_client, _events) = ChatClient::connect_stream(a, &channel, None, cfg)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(2000)).await;
@@ -155,15 +156,15 @@ async fn shared_listener_hand_off() {
             other => panic!("unexpected {other:?}"),
         }
     });
-    let (client, mut events) = Client::connect_stream(
+    let (client, mut events) = ChatClient::connect_stream(
         a,
         &channel,
         None,
-        &ClientConfig::new(user("share123_10001")),
+        ChatClientConfig::new(user("share123_10001")),
     )
     .await
     .unwrap();
-    assert!(matches!(events.recv().await, Some(Event::Topic(_))));
+    assert!(matches!(events.recv().await, Some(ChatEvent::Topic(_))));
     assert_eq!(host.user_count(), 1);
     client.shutdown().await;
     server.await.unwrap().unwrap();
@@ -182,11 +183,11 @@ async fn full_channel_does_not_answer() {
         let (a, b) = duplex(16 * 1024);
         let h = host.clone();
         tokio::spawn(async move { h.serve(b, PEER).await });
-        let r = Client::connect_stream(
+        let r = ChatClient::connect_stream(
             a,
             &channel,
             None,
-            &ClientConfig::new(user(&format!("user{i}23_1000{i}"))),
+            ChatClientConfig::new(user(&format!("user{i}23_1000{i}"))),
         )
         .await;
         assert_eq!(r.is_ok(), expect_ok, "{:?}", r.as_ref().err());
@@ -198,8 +199,13 @@ async fn full_channel_does_not_answer() {
 #[tokio::test(start_paused = true)]
 async fn channel_list_query_and_rate_limit() {
     let (ours, theirs) = duplex(64 * 1024);
-    let lobby = ChannelName::new(raw("Lobby"), Ipv4Addr::LOCALHOST, 6699).to_raw();
-    let other = ChannelName::new(raw("Other"), Ipv4Addr::new(192, 0, 2, 1), 0xA2B0).to_raw();
+    let lobby =
+        ChannelName::new(raw("Lobby"), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6699)).to_raw();
+    let other = ChannelName::new(
+        raw("Other"),
+        SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 0xA2B0),
+    )
+    .to_raw();
     let entry = |users, name: &RawString, topic: &str| ListEntry {
         users,
         max: 500,
@@ -217,7 +223,7 @@ async fn channel_list_query_and_rate_limit() {
         let first = c.recv().await.unwrap().unwrap();
         assert_eq!(first.id, 0x03E9);
         c.send(
-            PrimaryMessage::ClientId(ClientId { client_id: 5 })
+            FromPrimary::ClientId(ClientId { client_id: 5 })
                 .to_frame()
                 .unwrap(),
         )
@@ -245,7 +251,7 @@ async fn channel_list_query_and_rate_limit() {
     });
 
     let cfg = SecondaryConfig::new(raw("lister123_10001"));
-    let (session, mut events) = Secondary::connect_stream(ours, &cfg, None).await.unwrap();
+    let (session, mut events) = Secondary::connect_stream(ours, cfg, None).await.unwrap();
     let lister = ChannelLister::new();
     let mut others = 0;
     let list = lister
@@ -336,9 +342,9 @@ async fn client_write_to_a_stalled_host_times_out_and_shutdown_returns() {
     };
     let h = host.clone();
     tokio::spawn(async move { h.serve(gate, PEER).await });
-    let mut cfg = ClientConfig::new(user("stuck123_10001"));
+    let mut cfg = ChatClientConfig::new(user("stuck123_10001"));
     cfg.write_timeout = Duration::from_secs(10);
-    let (client, mut events) = Client::connect_stream(a, &channel, None, &cfg)
+    let (client, mut events) = ChatClient::connect_stream(a, &channel, None, cfg)
         .await
         .unwrap();
     stall.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -347,11 +353,11 @@ async fn client_write_to_a_stalled_host_times_out_and_shutdown_returns() {
     }
     // The pending write is given up on and the connection ends.
     let why = loop {
-        if let Event::Disconnected(d) = events.recv().await.unwrap() {
+        if let ChatEvent::Disconnected(d) = events.recv().await.unwrap() {
             break d;
         }
     };
-    assert!(matches!(why, wpnp_chat::Disconnect::Timeout), "{why:?}");
+    assert!(matches!(why, wpnp_chat::ChatDisconnect::Timeout), "{why:?}");
     tokio::time::timeout(Duration::from_secs(60), client.shutdown())
         .await
         .unwrap();
@@ -375,7 +381,7 @@ async fn raw_0x1450_lines_are_chat_actions_and_commands() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut c = conn::connect(a, HandshakePair::Alt, &HandshakeOptions::default())
+    let mut c = conn::connect(a, HandshakePair::Chat, &HandshakeOptions::default())
         .await
         .unwrap()
         .into_session()

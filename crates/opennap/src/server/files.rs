@@ -11,7 +11,7 @@ use super::index::{AddError, AddLimits, FileKey, FileRec, ShareKind, media_match
 use super::link::{PendingSearch, SearchOrigin};
 use super::{LinkId, UserId};
 use crate::proto::{
-    Args, ClientMsg, Frame, Level, MediaType, Out, SearchRequest, Text, quantize_bitrate,
+    Args, ClientMsg, Level, MediaType, NapFrame, NapText, Out, SearchRequest, quantize_bitrate,
     quantize_freq, ty,
 };
 
@@ -23,12 +23,12 @@ pub(crate) struct Hit {
 /// A refused share with what the refusal text needs.
 struct ShareFail {
     e: AddError,
-    path: Text,
+    path: NapText,
     size: u64,
 }
 
-fn lower_hash(h: &[u8]) -> Text {
-    Text::copy(clip_bytes(&h.to_ascii_lowercase(), super::index::MAX_HASH))
+fn lower_hash(h: &[u8]) -> NapText {
+    NapText::copy(clip_bytes(&h.to_ascii_lowercase(), super::index::MAX_HASH))
 }
 
 impl Core {
@@ -112,7 +112,7 @@ impl Core {
     }
 
     /// `100`, `870`, `10300`.
-    pub fn on_share(&mut self, id: UserId, f: &Frame) {
+    pub fn on_share(&mut self, id: UserId, f: &NapFrame) {
         if self.level_of(id) == Level::Leech {
             self.send_notice(id, "permission denied: you are a leech");
             return;
@@ -146,7 +146,7 @@ impl Core {
                     path.push(b'\\');
                     path.extend_from_slice(&file.name);
                     let rec = FileRec {
-                        path: Text::from(path),
+                        path: NapText::from(path),
                         md5: lower_hash(&file.md5),
                         size: file.size,
                         bitrate: quantize_bitrate(file.audio.bitrate),
@@ -276,7 +276,7 @@ impl Core {
     }
 
     /// `201` for a local hit.
-    fn hit_frame(&self, hit: &Hit) -> Option<Frame> {
+    fn hit_frame(&self, hit: &Hit) -> Option<NapFrame> {
         let u = self.users.get(&hit.key.user)?;
         let r = u.files.get(hit.key.id)?;
         Some(frame(
@@ -295,7 +295,7 @@ impl Core {
     }
 
     /// `200`.
-    pub fn on_search(&mut self, id: UserId, f: &Frame) {
+    pub fn on_search(&mut self, id: UserId, f: &NapFrame) {
         let Some(u) = self.users.get(&id) else { return };
         let (level, port) = (u.level, u.port);
         let end = |this: &mut Self| this.send_empty(id, ty::SEARCH_END);
@@ -357,7 +357,7 @@ impl Core {
             return;
         };
         self.metrics.searches.fetch_add(1, Ordering::Relaxed);
-        let frames: Vec<Frame> = hits.iter().filter_map(|h| self.hit_frame(h)).collect();
+        let frames: Vec<NapFrame> = hits.iter().filter_map(|h| self.hit_frame(h)).collect();
         let n = frames.len();
         for fr in frames {
             self.send(id, fr);

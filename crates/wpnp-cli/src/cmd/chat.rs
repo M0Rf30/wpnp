@@ -10,10 +10,10 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::time::{Instant, timeout_at};
 use wpnp_chat::{
-    Account, ChannelLister, Client, ClientConfig, Disconnect, Event, Events, Host, HostConfig,
-    HostEvent, RejectReason,
+    ChannelLister, ChatAccount, ChatClient, ChatClientConfig, ChatDisconnect, ChatEvent,
+    ChatEvents, Host, HostConfig, HostEvent, RejectReason,
 };
-use wpnp_net::secondary::Event as SessionEvent;
+use wpnp_net::secondary::SecondaryEvent as SessionEvent;
 use wpnp_proto::chat::{ChannelName, InfoUpdate};
 use wpnp_proto::types::{RawString, UserName};
 
@@ -106,25 +106,25 @@ fn chat_name(nick: &str, client_id: u16) -> Result<UserName> {
     }))
 }
 
-fn print_event(ev: &Event) {
+fn print_event(ev: &ChatEvent) {
     let t = ts();
     match ev {
-        Event::Joined => println!("{t} -- joined"),
-        Event::UserJoined { entry, .. } => println!("{t} -- {} joined", clean(&entry.name)),
-        Event::UserListed(entry) => println!("{t} -- here: {}", clean(&entry.name)),
-        Event::UserLeft(key) => println!("{t} -- {} left", clean(&key.name)),
-        Event::UserUpdated { old, new } => {
+        ChatEvent::Joined => println!("{t} -- joined"),
+        ChatEvent::UserJoined { entry, .. } => println!("{t} -- {} joined", clean(&entry.name)),
+        ChatEvent::UserListed(entry) => println!("{t} -- here: {}", clean(&entry.name)),
+        ChatEvent::UserLeft(key) => println!("{t} -- {} left", clean(&key.name)),
+        ChatEvent::UserUpdated { old, new } => {
             if old.name != new.name {
                 println!("{t} -- {} is now {}", clean(&old.name), clean(&new.name));
             }
         }
-        Event::Topic(topic) => println!("{t} -- topic: {}", clean(topic)),
-        Event::Motd(line) => println!("{t} -- motd: {}", clean(line)),
-        Event::Renamed { channel, .. } => println!("{t} -- channel renamed to {channel}"),
-        Event::Chat { sender, text, .. } => println!("{t} <{}> {}", clean(sender), clean(text)),
-        Event::Action { name, text } => println!("{t} * {} {}", clean(name), clean(text)),
-        Event::System(text) => println!("{t} -- {}", clean(text)),
-        Event::Redirect(to) => println!("{t} -- redirected to {to}"),
+        ChatEvent::Topic(topic) => println!("{t} -- topic: {}", clean(topic)),
+        ChatEvent::Motd(line) => println!("{t} -- motd: {}", clean(line)),
+        ChatEvent::Renamed { channel, .. } => println!("{t} -- channel renamed to {channel}"),
+        ChatEvent::Chat { sender, text, .. } => println!("{t} <{}> {}", clean(sender), clean(text)),
+        ChatEvent::Action { name, text } => println!("{t} * {} {}", clean(name), clean(text)),
+        ChatEvent::System(text) => println!("{t} -- {}", clean(text)),
+        ChatEvent::Redirect(to) => println!("{t} -- redirected to {to}"),
         _ => {}
     }
 }
@@ -141,11 +141,11 @@ pub async fn join(s: &Settings, a: ChatJoinArgs) -> Result<()> {
         )
     })?;
     let client_id = rand::rng().random_range(10_000..=64_999);
-    let mut cfg = ClientConfig::new(chat_name(&s.name, client_id)?);
+    let mut cfg = ChatClientConfig::new(chat_name(&s.name, client_id)?);
     cfg.line_type = s.line_type;
     cfg.port = s.port_or(0);
 
-    let (mut client, mut events) = Client::connect(target.to_raw().as_bytes(), &cfg)
+    let (mut client, mut events) = ChatClient::connect(target.to_raw().as_bytes(), cfg.clone())
         .await
         .with_context(|| format!("cannot join {target}"))?;
     println!(
@@ -166,23 +166,23 @@ pub async fn join(s: &Settings, a: ChatJoinArgs) -> Result<()> {
         tokio::select! {
             () = &mut ctrl_c => break Ok(()),
             ev = events.recv() => match ev {
-                Some(Event::Disconnected(Disconnect::Redirected(to))) => {
+                Some(ChatEvent::Disconnected(ChatDisconnect::Redirected(to))) => {
                     hops += 1;
                     if hops > MAX_REDIRECTS {
                         break Err(anyhow!("gave up after {MAX_REDIRECTS} redirects, the last one to {to}"));
                     }
                     println!("{} -- moving to {to}", ts());
                     let from = client.channel();
-                    match Client::connect_redirected(&from, &to, &cfg).await {
+                    match ChatClient::connect_redirected(&from, &to, cfg.clone()).await {
                         Ok((c, e)) => (client, events) = (c, e),
                         Err(e) => break Err(anyhow!(e).context(format!("cannot follow the redirect to {to}"))),
                     }
                 }
-                Some(Event::Disconnected(Disconnect::Shutdown)) | None => break Ok(()),
-                Some(Event::Disconnected(gone)) => {
+                Some(ChatEvent::Disconnected(ChatDisconnect::Shutdown)) | None => break Ok(()),
+                Some(ChatEvent::Disconnected(gone)) => {
                     let why = match gone {
-                        Disconnect::Timeout => "the host went silent".to_owned(),
-                        Disconnect::Error(e) => e.to_string(),
+                        ChatDisconnect::Timeout => "the host went silent".to_owned(),
+                        ChatDisconnect::Error(e) => e.to_string(),
                         _ => "the host closed the connection".to_owned(),
                     };
                     if removed {
@@ -204,7 +204,7 @@ pub async fn join(s: &Settings, a: ChatJoinArgs) -> Result<()> {
                     }
                 }
                 Some(ev) => {
-                    if let Event::UserLeft(key) = &ev
+                    if let ChatEvent::UserLeft(key) = &ev
                         && key.name == *client.user_name()
                     {
                         removed = true;
@@ -234,10 +234,10 @@ pub async fn join(s: &Settings, a: ChatJoinArgs) -> Result<()> {
 /// have changed it) and the channel its session ended in (a redirect may have moved it).
 async fn rejoin(
     s: &Settings,
-    cfg: &ClientConfig,
-    client: &Client,
+    cfg: &ChatClientConfig,
+    client: &ChatClient,
     ctrl_c: &mut (impl Future<Output = ()> + Unpin),
-) -> Retry<(Client, Events)> {
+) -> Retry<(ChatClient, ChatEvents)> {
     let mut again = cfg.clone();
     again.user_name = client.user_name().clone();
     let channel = client.channel().to_raw();
@@ -249,7 +249,7 @@ async fn rejoin(
         || {
             let (channel, again) = (&channel, &again);
             async move {
-                Client::connect(channel.as_bytes(), again)
+                ChatClient::connect(channel.as_bytes(), again.clone())
                     .await
                     .map_err(anyhow::Error::from)
             }
@@ -272,7 +272,7 @@ fn rejoin_is_hopeless(e: &anyhow::Error, rejected: &mut u32) -> bool {
     }
 }
 
-async fn drain(events: &mut Events, wait: Duration) {
+async fn drain(events: &mut ChatEvents, wait: Duration) {
     let deadline = Instant::now() + wait;
     while let Ok(Some(ev)) = timeout_at(deadline, events.recv()).await {
         print_event(&ev);
@@ -285,7 +285,7 @@ enum Flow {
     Quit,
 }
 
-fn handle_line(client: &Client, cfg: &ClientConfig, line: &str) -> Flow {
+fn handle_line(client: &ChatClient, cfg: &ChatClientConfig, line: &str) -> Flow {
     let line = line.trim();
     if line.is_empty() {
         return Flow::Continue;
@@ -319,7 +319,7 @@ fn handle_line(client: &Client, cfg: &ClientConfig, line: &str) -> Flow {
     Flow::Continue
 }
 
-fn change_nick(client: &Client, cfg: &ClientConfig, nick: &str) -> Result<()> {
+fn change_nick(client: &ChatClient, cfg: &ChatClientConfig, nick: &str) -> Result<()> {
     let id = client
         .user_name()
         .client_id()
@@ -373,11 +373,11 @@ pub async fn host(s: &Settings, a: ChatHostArgs) -> Result<()> {
         .collect::<Result<Vec<RawString>>>()?;
     cfg.max_users = a.limit;
     if let Some(password) = &a.op_password {
-        cfg.accounts.push(Account {
-            name: raw("op")?,
-            password: raw(password)?,
-            level: OP_ACCOUNT_LEVEL,
-        });
+        cfg.accounts.push(ChatAccount::new(
+            raw("op")?,
+            raw(password)?,
+            OP_ACCOUNT_LEVEL,
+        ));
     }
     let (host, mut events) = Host::new(cfg).context("cannot create the channel")?;
     let channel = host.channel_name();
@@ -443,6 +443,8 @@ pub fn print_host_event(ev: &HostEvent) {
                 RejectReason::Full => "channel full",
                 RejectReason::Malformed => "malformed login",
                 RejectReason::Redirected => "redirected elsewhere",
+                RejectReason::TooManyFromAddress => "too many connections from this address",
+                _ => "refused",
             };
             println!("{t} -- refused {peer}: {why}");
         }

@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use md5::{Digest, Md5};
 
 use super::args::{Args, Out};
-use super::text::Text;
+use super::text::NapText;
 use crate::error::Error;
 
 // ---- link speed (07 §1.2) ----
@@ -336,18 +336,18 @@ impl Default for AudioInfo {
 /// `"<path>" <md5> <size> <bitrate> <freq> <duration>`: message 100, a direct-browse line and the
 /// tail of 201 and 212.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShareFile {
+pub struct NapShareFile {
     /// Backslash-separated path, exactly as shared.
-    pub path: Text,
+    pub path: NapText,
     /// Hash field (07 §3.3), any text up to ~64 characters.
-    pub md5: Text,
+    pub md5: NapText,
     /// Bytes.
     pub size: u64,
     /// Audio metadata.
     pub audio: AudioInfo,
 }
 
-impl ShareFile {
+impl NapShareFile {
     /// Read the six fields.
     pub(crate) fn read(ty: u16, a: &mut Args<'_>) -> Result<Self, Error> {
         let bad = |reason| Error::Malformed { ty, reason };
@@ -361,8 +361,8 @@ impl ShareFile {
         let freq = a.number32().ok_or_else(|| bad("bad frequency"))?;
         let duration = a.number32().ok_or_else(|| bad("bad duration"))?;
         Ok(Self {
-            path: Text::copy(path),
-            md5: Text::copy(md5),
+            path: NapText::copy(path),
+            md5: NapText::copy(md5),
             size,
             audio: AudioInfo {
                 bitrate,
@@ -398,9 +398,9 @@ impl ShareFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFile {
     /// File name within the directory.
-    pub name: Text,
+    pub name: NapText,
     /// Hash field.
-    pub md5: Text,
+    pub md5: NapText,
     /// Bytes.
     pub size: u64,
     /// Audio metadata.
@@ -416,9 +416,9 @@ pub type Constraint = (Cmp, u64);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchRequest {
     /// `FILENAME CONTAINS` texts, one entry per clause (AND-ed).
-    pub contains: Vec<Text>,
+    pub contains: Vec<NapText>,
     /// `FILENAME EXCLUDES` texts.
-    pub excludes: Vec<Text>,
+    pub excludes: Vec<NapText>,
     /// `MAX_RESULTS`.
     pub max_results: Option<u32>,
     /// `LINESPEED`.
@@ -442,7 +442,7 @@ impl SearchRequest {
     #[must_use]
     pub fn words(words: &str) -> Self {
         Self {
-            contains: words.split_whitespace().map(Text::from).collect(),
+            contains: words.split_whitespace().map(NapText::from).collect(),
             ..Self::default()
         }
     }
@@ -458,7 +458,8 @@ impl SearchRequest {
             match kw.as_slice() {
                 b"FILENAME" => {
                     let how = a.word().ok_or_else(|| bad("FILENAME without clause"))?;
-                    let text = Text::copy(a.field().ok_or_else(|| bad("FILENAME without text"))?);
+                    let text =
+                        NapText::copy(a.field().ok_or_else(|| bad("FILENAME without text"))?);
                     if how.eq_ignore_ascii_case(b"CONTAINS") {
                         s.contains.push(text);
                     } else if how.eq_ignore_ascii_case(b"EXCLUDES") {

@@ -13,17 +13,41 @@ use crate::error::{Error, Result};
 
 /// A login account of the host: `/login <name> <password>` raises the issuer to `level`
 /// (06-chat §9.2: `/login`, `/mklogin`).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Account {
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChatAccount {
     /// Account name.
     pub name: RawString,
-    /// Password, compared bytewise.
+    /// Password, compared bytewise unless the host has a [`PasswordCheck`], in which case it is
+    /// whatever that check expects (a digest, say). Never shown by `Debug`.
     pub password: RawString,
     /// Access level granted (5–230).
     pub level: u8,
 }
 
-/// How `/login` compares the password typed with the one an [`Account`] holds. Without it the two
+impl ChatAccount {
+    /// An account `name` with `password` that grants `level`.
+    #[must_use]
+    pub fn new(name: RawString, password: RawString, level: u8) -> Self {
+        Self {
+            name,
+            password,
+            level,
+        }
+    }
+}
+
+impl fmt::Debug for ChatAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatAccount")
+            .field("name", &self.name)
+            .field("password", &"***")
+            .field("level", &self.level)
+            .finish()
+    }
+}
+
+/// How `/login` compares the password typed with the one a [`ChatAccount`] holds. Without it the two
 /// are compared bytewise; with it the account may hold a digest, and the function says whether
 /// the typed password matches the stored value (`stored`, `typed`).
 #[derive(Clone)]
@@ -53,6 +77,7 @@ impl fmt::Debug for PasswordCheck {
 /// may run the command. The first block is the original host's table; the second holds the
 /// thresholds the spec leaves open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct CommandLevels {
     /// `/topic` (110).
     pub topic: u8,
@@ -76,6 +101,8 @@ pub struct CommandLevels {
     pub setlimit: u8,
     /// `/kickall` (200).
     pub kickall: u8,
+    /// `/watchcmds` (200).
+    pub watchcmds: u8,
     /// `/redirect`, `/allowincomingredirect` (210); users below it are redirected.
     pub redirect: u8,
     /// `/setchannelname` (215).
@@ -108,6 +135,7 @@ impl Default for CommandLevels {
             clearbans: 170,
             setlimit: 190,
             kickall: 200,
+            watchcmds: 200,
             redirect: 210,
             setchannelname: 215,
             setchannelvisible: 220,
@@ -123,6 +151,7 @@ impl Default for CommandLevels {
 /// Parameters of a channel host. The fields that the commands of 06-chat §9.2 change (topic,
 /// MOTD, limits, levels, visibility, base name) are the initial values.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HostConfig {
     /// Base channel name without address suffix; [`Host::new`](super::Host::new) cuts it to 40
     /// bytes and replaces control bytes (06-chat §9.3). Must not be empty.
@@ -162,8 +191,19 @@ pub struct HostConfig {
     pub flood_level: u8,
     /// Users with a level above this see real IPs (`0x75`, `/whois`) (120).
     pub view_ip_level: u8,
-    /// Connections from the loopback address get level 255 (the original host's owner).
+    /// Connections from the loopback address get level 255 (the original host's owner), which
+    /// no command can take away. Off by default: behind a local forwarder (`ssh -L`, `socat`, a
+    /// reverse proxy, a container port mapping) every remote user connects from `127.0.0.1` and
+    /// would be the owner. Turn it on only when the listener is not reachable through one.
     pub loopback_owner: bool,
+    /// Connections one remote address may hold in the channel at the same time (3-digit
+    /// look-alike names from one address would otherwise fill [`max_users`](Self::max_users));
+    /// a further one is closed with [`RejectReason::TooManyFromAddress`](super::RejectReason).
+    /// Loopback addresses are exempt.
+    pub max_per_ip: usize,
+    /// Size of the queue of [`HostEvents`](super::HostEvents); see there for what happens when
+    /// it is full.
+    pub event_capacity: usize,
     /// Accept clients that arrive through a redirect (`0x13EE`).
     pub allow_incoming_redirects: bool,
     /// List the channel in announcements (06-chat §11).
@@ -172,7 +212,7 @@ pub struct HostConfig {
     /// admitting it (06-chat §8). A full channel name.
     pub join_redirect: Option<RawString>,
     /// Login accounts.
-    pub accounts: Vec<Account>,
+    pub accounts: Vec<ChatAccount>,
     /// How `/login` compares passwords; `None` compares them bytewise.
     pub password_check: Option<PasswordCheck>,
     /// Minutes a `/ban` lasts when the command gives none; 0 is permanent.
@@ -220,7 +260,9 @@ impl HostConfig {
             long_name_level: 255,
             flood_level: 190,
             view_ip_level: 120,
-            loopback_owner: true,
+            loopback_owner: false,
+            max_per_ip: 5,
+            event_capacity: 1024,
             allow_incoming_redirects: true,
             visible: true,
             join_redirect: None,
@@ -251,6 +293,12 @@ impl HostConfig {
         }
         if self.max_users == 0 || self.max_users > MAX_USERS as usize {
             return Err(Error::InvalidConfig("max_users must be 1..=600"));
+        }
+        if self.max_per_ip == 0 {
+            return Err(Error::InvalidConfig("max_per_ip must be at least 1"));
+        }
+        if self.event_capacity == 0 {
+            return Err(Error::InvalidConfig("event_capacity must be at least 1"));
         }
         if self.send_queue == 0 {
             return Err(Error::InvalidConfig("send_queue must be at least 1"));

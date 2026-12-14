@@ -2,20 +2,20 @@
 //! queue behaviour.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 use wpnp_proto::frame::Frame;
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::transfer::direct::{INVALID_REQUEST, RangeRecord};
-use wpnp_proto::transfer::{
-    ClientMessage, PrimaryMessage, RefusalStatus, UploadCancelled, UploadRequest,
-};
+use wpnp_proto::transfer::{RefusalStatus, UploadCancelled, UploadRequest};
 use wpnp_proto::types::{FileHash, LineType, MediaInfo, PeerId};
 use wpnp_share::share::{ShareFile, ShareIndex};
 use wpnp_transfer::event::{TransferEvent, UploadEvent};
-use wpnp_transfer::{TransferConfig, TransferManager, UploadConfig};
+use wpnp_transfer::{Admission, TransferConfig, TransferManager, UploadConfig};
 
 mod common;
 use common::{FakeSignal, TempDir, drain, name, pattern, raw, share_of, wait_event};
@@ -33,17 +33,11 @@ impl Solo {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (signal, rx) = FakeSignal::new();
-        let (mgr, events) = TransferManager::new(
-            TransferConfig {
-                port,
-                upload,
-                ..TransferConfig::default()
-            },
-            signal.clone(),
-            name("alice_1"),
-            share,
-        );
-        let (other, _r) = unbounded_channel();
+        let mut config = TransferConfig::default();
+        config.port = port;
+        config.upload = upload;
+        let (mgr, events) = TransferManager::new(config, signal.clone(), name("alice_1"), share);
+        let (other, _r) = tokio::sync::mpsc::channel(8);
         mgr.serve(listener, other);
         Self {
             mgr,
@@ -57,16 +51,10 @@ impl Solo {
     /// Without a listener, for tests that run on paused time.
     fn bare(share: ShareIndex, upload: UploadConfig) -> Self {
         let (signal, rx) = FakeSignal::new();
-        let (mgr, events) = TransferManager::new(
-            TransferConfig {
-                port: 0,
-                upload,
-                ..TransferConfig::default()
-            },
-            signal.clone(),
-            name("alice_1"),
-            share,
-        );
+        let mut config = TransferConfig::default();
+        config.port = 0;
+        config.upload = upload;
+        let (mgr, events) = TransferManager::new(config, signal.clone(), name("alice_1"), share);
         Self {
             mgr,
             rx,
@@ -85,8 +73,8 @@ impl Solo {
     }
 
     fn request_from(&self, node: Ipv4Addr, user: &str, path: &[u8], queue: bool) {
-        let msg = PrimaryMessage::UploadRequest(UploadRequest {
-            node: PeerId::new(node, 7777),
+        let msg = FromPrimary::UploadRequest(UploadRequest {
+            node: PeerId::new(std::net::SocketAddrV4::new(node, 7777)),
             user: name(user),
             path: wpnp_proto::types::RawString::new(path).unwrap(),
             line_type: LineType::Dsl,
@@ -96,25 +84,25 @@ impl Solo {
     }
 
     fn cancel(&self, user: &str, path: &str) {
-        let msg = PrimaryMessage::Cancelled(UploadCancelled {
-            node: PeerId::new(Ipv4Addr::LOCALHOST, 7777),
+        let msg = FromPrimary::UploadCancelled(UploadCancelled {
+            node: PeerId::new(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7777)),
             user: name(user),
             path: raw(path),
         });
         self.mgr.handle_frame(&msg.to_frame().unwrap()).unwrap();
     }
 
-    async fn next(&mut self) -> ClientMessage {
+    async fn next(&mut self) -> ToPrimary {
         let f = tokio::time::timeout(Duration::from_secs(5), self.rx.recv())
             .await
             .expect("no message")
             .unwrap();
-        ClientMessage::from_frame(&f).unwrap().unwrap()
+        ToPrimary::from_frame(&f).unwrap()
     }
 
-    fn pending(&mut self) -> Vec<ClientMessage> {
+    fn pending(&mut self) -> Vec<ToPrimary> {
         std::iter::from_fn(|| self.rx.try_recv().ok())
-            .map(|f| ClientMessage::from_frame(&f).unwrap().unwrap())
+            .map(|f| ToPrimary::from_frame(&f).unwrap())
             .collect()
     }
 
@@ -127,23 +115,23 @@ impl Solo {
     }
 }
 
-fn expect_ready(m: &ClientMessage, user: &str) {
+fn expect_ready(m: &ToPrimary, user: &str) {
     match m {
-        ClientMessage::Ready(r) => assert_eq!(r.user, name(user)),
+        ToPrimary::UploadReady(r) => assert_eq!(r.user, name(user)),
         other => panic!("expected Ready for {user}, got {other:?}"),
     }
 }
 
-fn expect_queued(m: &ClientMessage, user: &str, pos: u32) {
+fn expect_queued(m: &ToPrimary, user: &str, pos: u32) {
     match m {
-        ClientMessage::Queued(q) => assert_eq!((q.user.clone(), q.position), (name(user), pos)),
+        ToPrimary::UploadQueued(q) => assert_eq!((q.user.clone(), q.position), (name(user), pos)),
         other => panic!("expected Queued({user},{pos}), got {other:?}"),
     }
 }
 
-fn expect_refused(m: &ClientMessage, status: RefusalStatus) {
+fn expect_refused(m: &ToPrimary, status: RefusalStatus) {
     match m {
-        ClientMessage::Refused(r) => assert_eq!(r.status, status),
+        ToPrimary::UploadRefused(r) => assert_eq!(r.status, status),
         other => panic!("expected Refused({status:?}), got {other:?}"),
     }
 }
@@ -414,15 +402,14 @@ fn synthetic(path: &str, size: u64) -> ShareFile {
 }
 
 fn cfg(slots: usize, per_user: usize, queue: usize) -> UploadConfig {
-    UploadConfig {
-        slots,
-        per_user_max: per_user,
-        max_queue: queue,
-        per_node_max: usize::MAX,
-        per_node_ready_max: usize::MAX,
-        per_node_queue_max: usize::MAX,
-        ..UploadConfig::default()
-    }
+    let mut cfg = UploadConfig::default();
+    cfg.slots = slots;
+    cfg.per_user_max = per_user;
+    cfg.max_queue = queue;
+    cfg.per_node_max = usize::MAX;
+    cfg.per_node_ready_max = usize::MAX;
+    cfg.per_node_queue_max = usize::MAX;
+    cfg
 }
 
 #[tokio::test(start_paused = true)]
@@ -516,11 +503,9 @@ const NODE_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 #[tokio::test(start_paused = true)]
 async fn a_node_cannot_hold_slots_by_inventing_user_names() {
     let share = ShareIndex::from_files([synthetic("S\\big.bin", 1_000_000)]);
-    let cfg = UploadConfig {
-        per_node_ready_max: 2,
-        per_node_max: 3,
-        ..cfg(4, 4, 10)
-    };
+    let mut cfg = cfg(4, 4, 10);
+    cfg.per_node_ready_max = 2;
+    cfg.per_node_max = 3;
     let mut up = Solo::bare(share, cfg);
     let p = b"S\\big.bin";
     // Three different names from one node: two reservations, the third waits.
@@ -541,10 +526,8 @@ async fn a_node_cannot_hold_slots_by_inventing_user_names() {
 #[tokio::test(start_paused = true)]
 async fn a_node_cannot_fill_the_queue() {
     let share = ShareIndex::from_files([synthetic("S\\big.bin", 1_000_000)]);
-    let cfg = UploadConfig {
-        per_node_queue_max: 2,
-        ..cfg(1, 1, 10)
-    };
+    let mut cfg = cfg(1, 1, 10);
+    cfg.per_node_queue_max = 2;
     let mut up = Solo::bare(share, cfg);
     let p = b"S\\big.bin";
     up.request_from(NODE_B, "y_9", p, true);
@@ -565,17 +548,131 @@ async fn the_configured_greeting_digit_is_used() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (signal, _rx) = FakeSignal::new();
-    let mut cfg = TransferConfig {
-        port,
-        ..TransferConfig::default()
-    };
+    let mut cfg = TransferConfig::default();
+    cfg.port = port;
     cfg.classify.digit = b'7';
     let (mgr, _events) =
         TransferManager::new(cfg, signal, name("alice_1"), ShareIndex::from_files([]));
-    let (other, _r) = unbounded_channel();
+    let (other, _r) = tokio::sync::mpsc::channel(8);
     mgr.serve(listener, other);
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let mut d = [0u8; 1];
     s.read_exact(&mut d).await.unwrap();
     assert_eq!(d[0], b'7');
+}
+
+fn expect_busy(m: &ToPrimary) {
+    match m {
+        ToPrimary::UploadRefused(r) => assert_ne!(r.status, RefusalStatus::NOT_SHARED, "{r:?}"),
+        other => panic!("expected a busy refusal, got {other:?}"),
+    }
+}
+
+fn policy_share() -> ShareIndex {
+    ShareIndex::from_files([
+        synthetic("S\\allow.bin", 1000),
+        synthetic("S\\busy.bin", 1000),
+        synthetic("S\\hidden.bin", 1000),
+        synthetic("S\\later.bin", 1000),
+    ])
+}
+
+fn by_name(_: &UploadRequest, f: &ShareFile) -> Admission {
+    match f.path.as_bytes() {
+        b"S\\busy.bin" => Admission::Busy,
+        b"S\\hidden.bin" => Admission::NotShared,
+        b"S\\later.bin" => Admission::Queue,
+        _ => Admission::Allow,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_upload_policy_decides_each_request() {
+    let mut config = cfg(4, 4, 10);
+    config.policy = Some(Arc::new(by_name));
+    let mut up = Solo::bare(policy_share(), config);
+
+    up.request("x_1", "S\\allow.bin", true);
+    expect_ready(&up.next().await, "x_1");
+    up.request("x_1", "S\\busy.bin", true);
+    expect_busy(&up.next().await);
+    up.request("x_1", "S\\hidden.bin", true);
+    expect_refused(&up.next().await, RefusalStatus::NOT_SHARED);
+    // A slot is free, but the policy wants it queued: it waits when the downloader allows that
+    // and is refused as busy when not.
+    up.request("y_2", "S\\later.bin", true);
+    expect_queued(&up.next().await, "y_2", 1);
+    up.request("z_3", "S\\later.bin", false);
+    expect_busy(&up.next().await);
+    // A path that is not shared never reaches the policy.
+    up.request("x_1", "S\\absent.bin", true);
+    expect_refused(&up.next().await, RefusalStatus::NOT_SHARED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_upload_policy_can_be_replaced_while_running() {
+    let mut up = Solo::bare(policy_share(), cfg(4, 4, 10));
+    up.request("x_1", "S\\busy.bin", true);
+    expect_ready(&up.next().await, "x_1");
+    up.cancel("x_1", "S\\busy.bin");
+
+    up.mgr.set_upload_policy(Some(Arc::new(by_name)));
+    up.request("x_1", "S\\busy.bin", true);
+    expect_busy(&up.next().await);
+
+    up.mgr.set_upload_policy(None);
+    up.request("x_1", "S\\busy.bin", true);
+    expect_ready(&up.next().await, "x_1");
+}
+
+#[tokio::test]
+async fn range_records_in_the_same_write_as_the_get_line_are_served() {
+    let (_d, share, data) = shared_song().await;
+    let mut up = Solo::new(share, UploadConfig::default()).await;
+    up.request("bob_2", "Music\\song.bin", true);
+    expect_ready(&up.next().await, "bob_2");
+
+    let mut s = up.connect().await;
+    // The line, the mode letter and the first request record, with nothing in between that
+    // would let the uploader read them apart.
+    let mut out = format!("{LINE}M").into_bytes();
+    out.extend_from_slice(&RangeRecord { start: 20, end: 30 }.to_bytes());
+    s.write_all(&out).await.unwrap();
+    let mut size = [0u8; 5];
+    s.read_exact(&mut size).await.unwrap();
+    assert_eq!(&size, b"50000");
+    let mut head = [0u8; 8];
+    s.read_exact(&mut head).await.unwrap();
+    assert_eq!(
+        RangeRecord::from_bytes(head),
+        RangeRecord { start: 20, end: 30 }
+    );
+    let mut body = [0u8; 10];
+    s.read_exact(&mut body).await.unwrap();
+    assert_eq!(body, data[20..30]);
+}
+
+#[tokio::test]
+async fn connections_beyond_the_cap_are_closed_without_a_greeting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (signal, _rx) = FakeSignal::new();
+    let mut cfg = TransferConfig::default();
+    cfg.port = port;
+    cfg.max_connections = 1;
+    let (mgr, _events) =
+        TransferManager::new(cfg, signal, name("alice_1"), ShareIndex::from_files([]));
+    let (other, _r) = tokio::sync::mpsc::channel(8);
+    mgr.serve(listener, other);
+
+    let mut first = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut d = [0u8; 1];
+    first.read_exact(&mut d).await.unwrap();
+    assert!(d[0].is_ascii_digit());
+
+    let mut second = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(5), second.read(&mut d))
+        .await
+        .expect("the excess connection was neither served nor closed");
+    assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
 }

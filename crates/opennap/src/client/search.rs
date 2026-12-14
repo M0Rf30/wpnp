@@ -13,15 +13,15 @@ use crate::proto::SearchHit;
 /// Results carry no search ID in this protocol, so the session runs one search at a time and
 /// queues the rest. The stream ends when the server sends `202`, when the search timeout passes
 /// or when the session ends. The queue behind it is bounded
-/// ([`ClientConfig::search_buffer`](super::ClientConfig)): results that arrive while the consumer
+/// ([`NapClientConfig::search_buffer`](super::NapClientConfig)): results that arrive while the consumer
 /// lags that far behind are dropped. Dropping it discards the remaining results; the server's `202` is
 /// still awaited before the next queued search starts.
 #[derive(Debug)]
-pub struct SearchStream {
+pub struct NapSearchStream {
     rx: Receiver<SearchHit>,
 }
 
-impl SearchStream {
+impl NapSearchStream {
     pub(crate) fn new(rx: Receiver<SearchHit>) -> Self {
         Self { rx }
     }
@@ -41,7 +41,7 @@ impl SearchStream {
     }
 }
 
-impl Stream for SearchStream {
+impl Stream for NapSearchStream {
     type Item = SearchHit;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SearchHit>> {

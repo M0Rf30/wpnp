@@ -9,11 +9,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use super::args::Out;
 use super::client_msg::Login;
-use super::frame::Frame;
+use super::frame::NapFrame;
 use super::rd::Rd;
-use super::text::Text;
+use super::text::{NapSecret, NapText};
 use super::ty;
-use super::types::{Level, ShareFile, ip_to_u32};
+use super::types::{Level, NapShareFile, ip_to_u32};
 use crate::error::Error;
 
 /// `2 <nick> <password> <port> "<client>" <speed> <email> <connect-time> <ip> <server>
@@ -23,13 +23,13 @@ pub struct UserLogin {
     /// The login fields (`extra` is unused).
     pub login: Login,
     /// Email.
-    pub email: Text,
+    pub email: NapText,
     /// Unix time the user connected.
     pub connect_time: u64,
     /// The user's address.
     pub ip: Ipv4Addr,
     /// Server the user is on.
-    pub server: Text,
+    pub server: NapText,
     /// That server's port.
     pub server_port: u16,
 }
@@ -41,22 +41,22 @@ pub enum LinkMsg {
     /// 10010 `<name> <nonce> <compression>`.
     Hello {
         /// Server name.
-        name: Text,
+        name: NapText,
         /// 16 hex digits.
-        nonce: Text,
-        /// 0..=9; use 0.
+        nonce: NapText,
+        /// Zlib level offered, 0..=9 (0: no compression). The server's default is 1.
         compression: u8,
     },
     /// 10011 `<digest>`: see [`super::link_digest`].
-    Digest(Text),
+    Digest(NapText),
     /// 10019 `<name> <port> <peer-name> <peer-port> <hops>`.
     Info {
         /// First server.
-        name: Text,
+        name: NapText,
         /// Its port.
         port: u16,
         /// Second server.
-        peer: Text,
+        peer: NapText,
         /// Its port.
         peer_port: u16,
         /// Hops (2 on a direct link).
@@ -65,18 +65,18 @@ pub enum LinkMsg {
     /// 10023 `:<server> <unix-time>`.
     Time {
         /// Sending server.
-        server: Text,
+        server: NapText,
         /// Its clock.
         unix: u64,
     },
     /// 2 (extended form).
     UserLogin(UserLogin),
     /// 10000 `<nick>`.
-    UserQuit(Text),
+    UserQuit(NapText),
     /// 10012 `<nick> <shared> <size-kb>`.
     UserShares {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Files shared.
         shared: u64,
         /// Kilobytes shared.
@@ -85,13 +85,13 @@ pub enum LinkMsg {
     /// 10014 `:<server> <nick> <pass> <email> <Level> <created> 0`.
     Registration {
         /// Origin server.
-        server: Text,
+        server: NapText,
         /// Nick.
-        nick: Text,
-        /// Password.
-        password: Text,
+        nick: NapText,
+        /// Password hash.
+        password: NapSecret,
         /// Email.
-        email: Text,
+        email: NapText,
         /// Level.
         level: Level,
         /// Creation time.
@@ -100,70 +100,70 @@ pub enum LinkMsg {
     /// 10015 `<sender-server-or-nick> <id> <clauses…>`.
     Search {
         /// Who asked.
-        origin: Text,
+        origin: NapText,
         /// Search id: 8 uppercase letters in practice.
-        id: Text,
+        id: NapText,
         /// The query.
         request: super::SearchRequest,
     },
     /// 10016 `<id> <nick> "<path>" <md5> <size> <bitrate> <freq> <duration>`.
     SearchResult {
         /// Search id.
-        id: Text,
+        id: NapText,
         /// Owner.
-        nick: Text,
+        nick: NapText,
         /// The file.
-        file: ShareFile,
+        file: NapShareFile,
     },
     /// 10017 `<id>`.
-    SearchEnd(Text),
+    SearchEnd(NapText),
     /// 10018 `:<server> <target> <raw packet>`.
     Encap {
         /// Sending server.
-        server: Text,
+        server: NapText,
         /// Target.
-        target: Text,
+        target: NapText,
         /// The raw packet text.
         raw: Bytes,
     },
     /// 750 `:<sender> <server>`.
     Ping {
         /// Sender.
-        sender: Text,
+        sender: NapText,
         /// Server pinged.
-        server: Text,
+        server: NapText,
     },
     /// 10022 `:<server> <recipient>`.
     Pong {
         /// Answering server.
-        server: Text,
+        server: NapText,
         /// Recipient.
-        recipient: Text,
+        recipient: NapText,
     },
     /// 10021 `:<server> <loglevel> "<message>"`: a notice for moderators.
     ModNotice {
         /// Sending server.
-        server: Text,
+        server: NapText,
         /// Log level.
         level: u32,
         /// The message.
-        message: Text,
+        message: NapText,
     },
     /// 10024 `:<sender> <nick>`: `nick` was looked up by the moderator `sender`.
     WhoisNotice {
         /// The moderator who asked.
-        sender: Text,
+        sender: NapText,
         /// The user looked up.
-        nick: Text,
+        nick: NapText,
     },
     /// 10101 `[:<nick>] <server> ["<reason>"]` (10020 is a deprecated alias): a peer unlinks.
     Unlink {
         /// The user who ordered it, if any.
-        by: Option<Text>,
+        by: Option<NapText>,
         /// The server that quits.
-        server: Text,
+        server: NapText,
         /// Why.
-        reason: Option<Text>,
+        reason: Option<NapText>,
     },
     /// 10262.
     SyncEnd,
@@ -174,12 +174,12 @@ pub enum LinkMsg {
         /// Message number.
         ty: u16,
         /// Origin without the colon.
-        origin: Text,
+        origin: NapText,
         /// The rest of the payload.
         rest: Bytes,
     },
     /// Anything else, preserved raw.
-    Other(Frame),
+    Other(NapFrame),
 }
 
 fn split_origin(payload: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -195,16 +195,16 @@ impl LinkMsg {
     pub fn relay(ty: u16, origin: &[u8], rest: &[u8]) -> Self {
         Self::Relay {
             ty,
-            origin: Text::copy(origin),
+            origin: NapText::copy(origin),
             rest: Bytes::copy_from_slice(rest),
         }
     }
 
     /// A 10018 that carries `inner` to the local user `target` of the receiving server.
     pub fn encap(
-        server: impl Into<Text>,
-        target: impl Into<Text>,
-        inner: &Frame,
+        server: impl Into<NapText>,
+        target: impl Into<NapText>,
+        inner: &NapFrame,
     ) -> Result<Self, Error> {
         Ok(Self::Encap {
             server: server.into(),
@@ -214,7 +214,7 @@ impl LinkMsg {
     }
 
     /// The client frame inside the `raw` field of a 10018 (`u16le length, u16le type, payload`).
-    pub fn encap_inner(raw: &[u8]) -> Result<Frame, Error> {
+    pub fn encap_inner(raw: &[u8]) -> Result<NapFrame, Error> {
         use tokio_util::codec::Decoder;
         let mut buf = BytesMut::from(raw);
         let frame = super::NapCodec::default().decode(&mut buf)?;
@@ -228,8 +228,27 @@ impl LinkMsg {
     }
 
     /// Decode a frame received on a server link.
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// A message that would change when it is encoded and decoded again (text a field cannot
+    /// carry, such as a quote that closes a quoted field early) is refused, so what a server
+    /// relays is what it received.
+    ///
+    /// # Errors
+    /// [`Error::Malformed`] when the payload does not parse or does not survive re-encoding.
     pub fn decode(ty: u16, payload: &[u8]) -> Result<Self, Error> {
+        let msg = Self::decode_raw(ty, payload)?;
+        let frame = msg.encode();
+        match Self::decode_raw(frame.ty, &frame.payload) {
+            Ok(again) if again == msg => Ok(msg),
+            _ => Err(Error::Malformed {
+                ty,
+                reason: "does not survive re-encoding",
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_raw(ty: u16, payload: &[u8]) -> Result<Self, Error> {
         let mut r = Rd::new(ty, payload);
         let origin = split_origin(payload);
         Ok(match ty {
@@ -250,13 +269,13 @@ impl LinkMsg {
             ty::LINK_TIME => {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 Self::Time {
-                    server: Text::copy(o),
+                    server: NapText::copy(o),
                     unix: super::args::parse_u64(rest).ok_or_else(|| r.err("bad time"))?,
                 }
             }
             ty::LOGIN => {
                 let nick = r.word("missing nick")?;
-                let password = r.word("missing password")?;
+                let password = r.word("missing password")?.into();
                 let port = r.port("bad port")?;
                 let client = r.field("missing client")?;
                 let speed = r.speed_strict()?;
@@ -272,7 +291,7 @@ impl LinkMsg {
                         port,
                         client,
                         speed,
-                        extra: Text::default(),
+                        extra: NapText::default(),
                     },
                     email,
                     connect_time,
@@ -291,9 +310,9 @@ impl LinkMsg {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 let mut r = Rd::new(ty, rest);
                 Self::Registration {
-                    server: Text::copy(o),
+                    server: NapText::copy(o),
                     nick: r.word("missing nick")?,
-                    password: r.word("missing password")?,
+                    password: r.word("missing password")?.into(),
                     email: r.field("missing email")?,
                     level: r.level()?,
                     created: r.num("bad time")?,
@@ -314,7 +333,7 @@ impl LinkMsg {
                 Self::SearchResult {
                     id,
                     nick,
-                    file: ShareFile::read(ty, &mut r.a)?,
+                    file: NapShareFile::read(ty, &mut r.a)?,
                 }
             }
             ty::LINK_SEARCH_END => Self::SearchEnd(r.word("missing id")?),
@@ -322,7 +341,7 @@ impl LinkMsg {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 let mut r = Rd::new(ty, rest);
                 Self::ModNotice {
-                    server: Text::copy(o),
+                    server: NapText::copy(o),
                     level: r.num32("bad log level")?,
                     message: r.field_or_rest(),
                 }
@@ -331,13 +350,13 @@ impl LinkMsg {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 let mut r = Rd::new(ty, rest);
                 Self::WhoisNotice {
-                    sender: Text::copy(o),
+                    sender: NapText::copy(o),
                     nick: r.word("missing nick")?,
                 }
             }
             ty::UNLINK_SERVER | ty::LINK_SERVER_QUIT => {
                 let (by, rest) = match origin {
-                    Some((o, rest)) => (Some(Text::copy(o)), rest),
+                    Some((o, rest)) => (Some(NapText::copy(o)), rest),
                     None => (None, payload),
                 };
                 let mut r = Rd::new(ty, rest);
@@ -349,7 +368,7 @@ impl LinkMsg {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 let mut r = Rd::new(ty, rest);
                 Self::Encap {
-                    server: Text::copy(o),
+                    server: NapText::copy(o),
                     target: r.word("missing target")?,
                     raw: Bytes::copy_from_slice(r.a.rest()),
                 }
@@ -357,22 +376,22 @@ impl LinkMsg {
             ty::PING_SERVER if origin.is_some() => {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 Self::Ping {
-                    sender: Text::copy(o),
-                    server: Text::copy(rest),
+                    sender: NapText::copy(o),
+                    server: NapText::copy(rest),
                 }
             }
             ty::LINK_PONG => {
                 let (o, rest) = origin.ok_or_else(|| r.err("missing origin"))?;
                 Self::Pong {
-                    server: Text::copy(o),
-                    recipient: Text::copy(rest),
+                    server: NapText::copy(o),
+                    recipient: NapText::copy(rest),
                 }
             }
             ty::LINK_SYNC_END => Self::SyncEnd,
             ty::LINK_SYNC_ACK => Self::SyncAck,
             _ => match origin {
                 Some((o, rest)) => Self::relay(ty, o, rest),
-                None => Self::Other(Frame::new(ty, Bytes::copy_from_slice(payload))),
+                None => Self::Other(NapFrame::new(ty, Bytes::copy_from_slice(payload))),
             },
         })
     }
@@ -380,9 +399,9 @@ impl LinkMsg {
     /// The frame for this message.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn encode(&self) -> Frame {
+    pub fn encode(&self) -> NapFrame {
         let o = Out::new;
-        let f = Frame::new;
+        let f = NapFrame::new;
         let colon = |origin: &[u8], rest: Out| -> Bytes {
             let mut b = BytesMut::new();
             b.put_u8(b':');
@@ -501,13 +520,11 @@ impl LinkMsg {
                 target,
                 raw,
             } => f(ty::LINK_ENCAP, colon(server, o().word(target).rest(raw))),
-            Self::Ping { sender, server } => f(ty::PING_SERVER, colon(sender, o().rest(server))),
-            Self::Pong { server, recipient } => {
-                f(ty::LINK_PONG, colon(server, o().rest(recipient)))
-            }
-            Self::SyncEnd => Frame::empty(ty::LINK_SYNC_END),
-            Self::SyncAck => Frame::empty(ty::LINK_SYNC_ACK),
-            Self::Relay { ty, origin, rest } => f(*ty, colon(origin, o().rest(rest))),
+            Self::Ping { sender, server } => f(ty::PING_SERVER, colon(sender, o().raw(server))),
+            Self::Pong { server, recipient } => f(ty::LINK_PONG, colon(server, o().raw(recipient))),
+            Self::SyncEnd => NapFrame::empty(ty::LINK_SYNC_END),
+            Self::SyncAck => NapFrame::empty(ty::LINK_SYNC_ACK),
+            Self::Relay { ty, origin, rest } => f(*ty, colon(origin, o().raw(rest))),
             Self::Other(fr) => fr.clone(),
         }
     }

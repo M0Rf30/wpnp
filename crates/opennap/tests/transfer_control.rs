@@ -15,21 +15,22 @@ use std::time::{Duration, Instant};
 
 use common::{Fake, LIMIT, Shares, connect, content, event, lo, t};
 use opennap::client::{
-    Client, ClientConfig, Download, DownloadRequest, Event, Events, TransferEvent, UploadState,
+    Download, NapClient, NapClientConfig, NapDownloadRequest, NapEvent, NapEvents,
+    NapTransferEvent, NapUploadState,
 };
 use opennap::proto::{
-    AudioInfo, ClientMsg, FileOffer, LinkSpeed, NickPath, ServerMsg, ShareFile, Text,
+    AudioInfo, ClientMsg, FileOffer, LinkSpeed, NapShareFile, NapText, NickPath, ServerMsg,
 };
 
 const MD5: &str = "00000000000000000000000000000000";
 
 struct Peer {
-    client: Client,
-    events: Events,
+    client: NapClient,
+    events: NapEvents,
     srv: Fake,
 }
 
-async fn peer(cfg: ClientConfig, shares: Option<&Shares>) -> Peer {
+async fn peer(cfg: NapClientConfig, shares: Option<&Shares>) -> Peer {
     let mut cfg = cfg;
     cfg.data_idle_timeout = Duration::from_secs(5);
     let n = shares.map_or(0, |s| s.index.snapshot().len());
@@ -47,7 +48,7 @@ async fn peer(cfg: ClientConfig, shares: Option<&Shares>) -> Peer {
     }
 }
 
-fn np(nick: &str, path: &Text) -> NickPath {
+fn np(nick: &str, path: &NapText) -> NickPath {
     NickPath {
         nick: t(nick),
         path: path.clone(),
@@ -55,14 +56,19 @@ fn np(nick: &str, path: &Text) -> NickPath {
 }
 
 /// Bob (listening, with `shares`) and alice.
-async fn pair(bob_cfg: ClientConfig, shares: &Shares, name: &str) -> (Peer, Peer, Text) {
+async fn pair(bob_cfg: NapClientConfig, shares: &Shares, name: &str) -> (Peer, Peer, NapText) {
     let bob = peer(bob_cfg.password("x").listen(lo()), Some(shares)).await;
-    let alice = peer(ClientConfig::new("alice").password("x"), None).await;
+    let alice = peer(NapClientConfig::new("alice").password("x"), None).await;
     (bob, alice, Shares::wire(name))
 }
 
 /// The signalling of one download: `203`, then `607`/`608` at the uploader.
-async fn start(bob: &mut Peer, alice: &mut Peer, path: &Text, dl_req: DownloadRequest) -> Download {
+async fn start(
+    bob: &mut Peer,
+    alice: &mut Peer,
+    path: &NapText,
+    dl_req: NapDownloadRequest,
+) -> Download {
     let dl = alice.client.download(dl_req).expect("download");
     assert_eq!(
         alice.srv.recv().await,
@@ -83,7 +89,7 @@ async fn start(bob: &mut Peer, alice: &mut Peer, path: &Text, dl_req: DownloadRe
 }
 
 /// The `204` that lets alice connect to bob.
-async fn connect_alice(bob: &Peer, alice: &mut Peer, path: &Text) {
+async fn connect_alice(bob: &Peer, alice: &mut Peer, path: &NapText) {
     alice
         .srv
         .send(ServerMsg::DownloadAck(FileOffer {
@@ -97,7 +103,7 @@ async fn connect_alice(bob: &Peer, alice: &mut Peer, path: &Text) {
         .await;
 }
 
-async fn until_no_uploads(client: &Client) {
+async fn until_no_uploads(client: &NapClient) {
     let t0 = Instant::now();
     while !client.uploads().is_empty() {
         assert!(t0.elapsed() < LIMIT, "{:?}", client.uploads());
@@ -109,7 +115,7 @@ async fn until_no_uploads(client: &Client) {
 async fn an_upload_shows_as_reserved_then_active_with_progress() {
     let data = content(300_000, b"7");
     let shares = Shares::new(&[("slow.mp3", &data)]).await;
-    let mut cfg = ClientConfig::new("bob");
+    let mut cfg = NapClientConfig::new("bob");
     cfg.max_upload_rate = Some(150_000);
     cfg.progress_interval = Duration::from_millis(100);
     let (mut bob, mut alice, path) = pair(cfg, &shares, "slow.mp3").await;
@@ -118,13 +124,13 @@ async fn an_upload_shows_as_reserved_then_active_with_progress() {
         &mut bob,
         &mut alice,
         &path,
-        DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
+        NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
     )
     .await;
 
     // reserved: the slot is held, nothing flows yet
     let id = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadAccepted { id, nick, .. }) => {
+        NapEvent::Transfer(NapTransferEvent::UploadAccepted { id, nick, .. }) => {
             assert_eq!(nick, t("alice"));
             Some(id)
         }
@@ -135,13 +141,13 @@ async fn an_upload_shows_as_reserved_then_active_with_progress() {
     assert_eq!(up.len(), 1);
     assert_eq!(
         (up[0].id, up[0].state, up[0].sent),
-        (id, UploadState::Reserved, 0)
+        (id, NapUploadState::Reserved, 0)
     );
     assert_eq!((up[0].nick.clone(), up[0].size), (t("alice"), 300_000));
 
     connect_alice(&bob, &mut alice, &path).await;
     let started = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadStarted { id, size, .. }) => Some((id, size)),
+        NapEvent::Transfer(NapTransferEvent::UploadStarted { id, size, .. }) => Some((id, size)),
         _ => None,
     })
     .await;
@@ -156,19 +162,19 @@ async fn an_upload_shows_as_reserved_then_active_with_progress() {
             .expect("event")
             .expect("open");
         match e {
-            Event::Transfer(TransferEvent::UploadProgress {
+            NapEvent::Transfer(NapTransferEvent::UploadProgress {
                 id: i, sent, size, ..
             }) => {
                 assert_eq!((i, size), (id, 300_000));
                 seen.push(sent);
                 if !active_seen {
                     let up = bob.client.data_server().uploads();
-                    assert_eq!(up[0].state, UploadState::Active);
+                    assert_eq!(up[0].state, NapUploadState::Active);
                     assert!(up[0].sent > 0 && up[0].sent <= 300_000);
                     active_seen = true;
                 }
             }
-            Event::Transfer(TransferEvent::UploadDone { bytes, .. }) => {
+            NapEvent::Transfer(NapTransferEvent::UploadDone { bytes, .. }) => {
                 assert_eq!(bytes, 300_000);
                 break;
             }
@@ -187,7 +193,7 @@ async fn an_upload_shows_as_reserved_then_active_with_progress() {
 async fn a_running_upload_can_be_cancelled() {
     let data = content(300_000, b"7");
     let shares = Shares::new(&[("slow.mp3", &data)]).await;
-    let mut cfg = ClientConfig::new("bob");
+    let mut cfg = NapClientConfig::new("bob");
     cfg.max_upload_rate = Some(50_000);
     let (mut bob, mut alice, path) = pair(cfg, &shares, "slow.mp3").await;
     let dest = shares.scratch("slow.mp3");
@@ -195,12 +201,12 @@ async fn a_running_upload_can_be_cancelled() {
         &mut bob,
         &mut alice,
         &path,
-        DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
+        NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
     )
     .await;
     connect_alice(&bob, &mut alice, &path).await;
     let id = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadStarted { id, .. }) => Some(id),
+        NapEvent::Transfer(NapTransferEvent::UploadStarted { id, .. }) => Some(id),
         _ => None,
     })
     .await;
@@ -208,7 +214,7 @@ async fn a_running_upload_can_be_cancelled() {
 
     assert!(bob.client.cancel_upload(id));
     let reason = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadFailed { id: i, reason, .. }) if i == id => {
+        NapEvent::Transfer(NapTransferEvent::UploadFailed { id: i, reason, .. }) if i == id => {
             Some(reason)
         }
         _ => None,
@@ -231,24 +237,24 @@ async fn a_running_upload_can_be_cancelled() {
 async fn a_reserved_upload_can_be_withdrawn() {
     let data = content(10_000, b"7");
     let shares = Shares::new(&[("a.mp3", &data)]).await;
-    let (mut bob, mut alice, path) = pair(ClientConfig::new("bob"), &shares, "a.mp3").await;
+    let (mut bob, mut alice, path) = pair(NapClientConfig::new("bob"), &shares, "a.mp3").await;
     let dest = shares.scratch("a.mp3");
     let dl = start(
         &mut bob,
         &mut alice,
         &path,
-        DownloadRequest::new("bob", path.clone(), &dest),
+        NapDownloadRequest::new("bob", path.clone(), &dest),
     )
     .await;
     let id = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadAccepted { id, .. }) => Some(id),
+        NapEvent::Transfer(NapTransferEvent::UploadAccepted { id, .. }) => Some(id),
         _ => None,
     })
     .await;
     assert!(bob.client.data_server().cancel_upload(id));
     assert!(bob.client.uploads().is_empty());
     event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadFailed { id: i, .. }) if i == id => Some(()),
+        NapEvent::Transfer(NapTransferEvent::UploadFailed { id: i, .. }) if i == id => Some(()),
         _ => None,
     })
     .await;
@@ -267,13 +273,13 @@ async fn a_reserved_upload_can_be_withdrawn() {
 async fn download_rates_are_paced() {
     let data = content(120_000, b"3");
     let shares = Shares::new(&[("d.mp3", &data)]).await;
-    let (mut bob, mut alice, path) = pair(ClientConfig::new("bob"), &shares, "d.mp3").await;
+    let (mut bob, mut alice, path) = pair(NapClientConfig::new("bob"), &shares, "d.mp3").await;
     let dest = shares.scratch("d.mp3");
     let dl = start(
         &mut bob,
         &mut alice,
         &path,
-        DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
+        NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64),
     )
     .await;
     dl.set_rate(Some(60_000));
@@ -304,7 +310,7 @@ async fn download_rates_are_paced() {
 
 #[tokio::test]
 async fn lagging_consumers_are_told_how_many_events_they_missed() {
-    let mut cfg = ClientConfig::new("me").password("x");
+    let mut cfg = NapClientConfig::new("me").password("x");
     cfg.event_buffer = 4;
     let (client, mut events, mut fake, _) = connect(cfg).await;
     for n in 0..20 {
@@ -319,21 +325,21 @@ async fn lagging_consumers_are_told_how_many_events_they_missed() {
     // the next event that fits is preceded by the count
     fake.send(ServerMsg::Notice(t("after"))).await;
     let n = event(&mut events, |e| match e {
-        Event::Lagged(n) => Some(n),
+        NapEvent::Lagged(n) => Some(n),
         _ => None,
     })
     .await;
     assert_eq!(n, dropped);
     let next = event(&mut events, Some).await;
     assert!(
-        matches!(&next, Event::Notice(x) if *x == t("after")),
+        matches!(&next, NapEvent::Notice(x) if *x == t("after")),
         "{next:?}"
     );
     drop(client);
 }
 
-fn shared(path: &str, size: u64) -> ShareFile {
-    ShareFile {
+fn shared(path: &str, size: u64) -> NapShareFile {
+    NapShareFile {
         path: t(path),
         md5: t(MD5),
         size,
@@ -347,7 +353,7 @@ fn shared(path: &str, size: u64) -> ShareFile {
 
 #[tokio::test]
 async fn a_browse_stream_delivers_files_as_they_arrive() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("bob").password("x")).await;
     let mut s = client.browse_stream("Alice").expect("stream");
     assert_eq!(
         fake.recv().await,
@@ -414,7 +420,7 @@ async fn a_browse_stream_delivers_files_as_they_arrive() {
 
 #[tokio::test]
 async fn a_browse_stream_is_capped_and_ends_without_summary_when_the_session_does() {
-    let mut cfg = ClientConfig::new("bob").password("x");
+    let mut cfg = NapClientConfig::new("bob").password("x");
     cfg.max_browse_entries = 2;
     let (client, _events, mut fake, _) = connect(cfg).await;
     let mut s = client.browse_stream("alice").expect("stream");
@@ -448,11 +454,11 @@ async fn a_direct_browse_stream_delivers_the_list() {
     ])
     .await;
     let mut bob = peer(
-        ClientConfig::new("bob").password("x").listen(lo()),
+        NapClientConfig::new("bob").password("x").listen(lo()),
         Some(&shares),
     )
     .await;
-    let mut alice = peer(ClientConfig::new("alice").password("x"), None).await;
+    let mut alice = peer(NapClientConfig::new("alice").password("x"), None).await;
     let c = alice.client.clone();
     let task = tokio::spawn(async move { c.browse_direct_stream("bob").await });
     assert_eq!(alice.srv.recv().await, ClientMsg::DirectBrowse(t("bob")));

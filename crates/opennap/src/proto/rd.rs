@@ -2,8 +2,8 @@
 
 use std::net::Ipv4Addr;
 
-use super::args::{Args, parse_u64};
-use super::text::Text;
+use super::args::{Args, is_word_byte, parse_u64};
+use super::text::NapText;
 use super::types::{Level, LinkSpeed, u32_to_ip};
 use crate::error::Error;
 
@@ -27,22 +27,34 @@ impl<'a> Rd<'a> {
         }
     }
 
-    /// A bare word (nicks, channel names, hashes).
-    pub fn word(&mut self, what: &'static str) -> Result<Text, Error> {
-        self.a.word().map(Text::copy).ok_or_else(|| self.err(what))
+    /// A bare word (nicks, channel names, hashes). A word with a quote, a control byte or the
+    /// delete byte is refused: [`Out::word`](super::args::Out::word) would rewrite it, and a
+    /// message that changes when it is forwarded is not one to pass on.
+    pub fn word(&mut self, what: &'static str) -> Result<NapText, Error> {
+        match self.a.word() {
+            Some(w) if w.iter().copied().all(is_word_byte) => Ok(NapText::copy(w)),
+            _ => Err(self.err(what)),
+        }
     }
 
-    pub fn opt_word(&mut self) -> Option<Text> {
-        self.a.word().map(Text::copy)
+    /// The next word when there is one; a word that [`Rd::word`] would refuse counts as absent.
+    pub fn opt_word(&mut self) -> Option<NapText> {
+        self.a
+            .word()
+            .filter(|w| w.iter().copied().all(is_word_byte))
+            .map(NapText::copy)
     }
 
     /// A quoted or bare field (paths, client strings).
-    pub fn field(&mut self, what: &'static str) -> Result<Text, Error> {
-        self.a.field().map(Text::copy).ok_or_else(|| self.err(what))
+    pub fn field(&mut self, what: &'static str) -> Result<NapText, Error> {
+        self.a
+            .field()
+            .map(NapText::copy)
+            .ok_or_else(|| self.err(what))
     }
 
-    pub fn opt_field(&mut self) -> Option<Text> {
-        self.a.field().map(Text::copy)
+    pub fn opt_field(&mut self) -> Option<NapText> {
+        self.a.field().map(NapText::copy)
     }
 
     pub fn num(&mut self, what: &'static str) -> Result<u64, Error> {
@@ -57,25 +69,25 @@ impl<'a> Rd<'a> {
         u16::try_from(self.num(what)?).map_err(|_| self.err(what))
     }
 
-    pub fn rest(&mut self) -> Text {
-        Text::copy(self.a.rest())
+    pub fn rest(&mut self) -> NapText {
+        NapText::copy(self.a.rest())
     }
 
     /// Free text that a server may have wrapped in one pair of quotes (`404 "text"`).
-    pub fn rest_unquoted(&mut self) -> Text {
+    pub fn rest_unquoted(&mut self) -> NapText {
         let r = self.a.rest();
         match r {
-            [b'"', inner @ .., b'"'] => Text::copy(inner),
-            _ => Text::copy(r),
+            [b'"', inner @ .., b'"'] => NapText::copy(inner),
+            _ => NapText::copy(r),
         }
     }
 
-    pub fn field_or_rest(&mut self) -> Text {
-        Text::copy(self.a.field_or_rest())
+    pub fn field_or_rest(&mut self) -> NapText {
+        NapText::copy(self.a.field_or_rest())
     }
 
     /// An optional trailing reason: nothing, a quoted field or free text.
-    pub fn opt_reason(&mut self) -> Option<Text> {
+    pub fn opt_reason(&mut self) -> Option<NapText> {
         if self.a.is_empty() {
             None
         } else {

@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::ops::Deref;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -36,10 +36,15 @@ impl RawString {
         Ok(Self(Bytes::copy_from_slice(b)))
     }
 
-    /// Build from bytes already known to hold no NUL (decoded from a NUL-terminated field).
-    pub(crate) fn from_wire(bytes: &[u8]) -> Self {
+    /// Wrap bytes already known to hold no NUL (a shared slice of a NUL-terminated field).
+    pub(crate) fn from_shared(bytes: Bytes) -> Self {
         debug_assert!(!bytes.contains(&0));
-        Self(Bytes::copy_from_slice(bytes))
+        Self(bytes)
+    }
+
+    /// Copy bytes already known to hold no NUL.
+    pub(crate) fn from_wire(bytes: &[u8]) -> Self {
+        Self::from_shared(Bytes::copy_from_slice(bytes))
     }
 
     /// The raw bytes (no terminator).
@@ -84,6 +89,37 @@ impl TryFrom<&[u8]> for RawString {
     type Error = Error;
     fn try_from(s: &[u8]) -> Result<Self> {
         Self::new(s)
+    }
+}
+
+impl TryFrom<String> for RawString {
+    type Error = Error;
+    fn try_from(s: String) -> Result<Self> {
+        Self::try_from(Bytes::from(s))
+    }
+}
+
+impl TryFrom<Vec<u8>> for RawString {
+    type Error = Error;
+    fn try_from(v: Vec<u8>) -> Result<Self> {
+        Self::try_from(Bytes::from(v))
+    }
+}
+
+impl TryFrom<Bytes> for RawString {
+    type Error = Error;
+    /// Wraps `b` without copying.
+    fn try_from(b: Bytes) -> Result<Self> {
+        if b.contains(&0) {
+            return Err(Error::InteriorNul);
+        }
+        Ok(Self(b))
+    }
+}
+
+impl From<RawString> for Bytes {
+    fn from(s: RawString) -> Self {
+        s.0
     }
 }
 
@@ -208,21 +244,21 @@ raw_newtype! {
 }
 
 impl PeerId {
-    /// Build the string for a primary at `ip` with UDP port `udp_port`.
+    /// Build the string for the primary at `addr` (IP and **UDP** port).
     #[must_use]
-    pub fn new(ip: Ipv4Addr, udp_port: u16) -> Self {
+    pub fn new(addr: SocketAddrV4) -> Self {
         let s = format!(
             "WinMX {:08x}{:04x}",
-            u32::from_le_bytes(ip.octets()),
-            udp_port
+            u32::from_le_bytes(addr.ip().octets()),
+            addr.port()
         );
         Self(RawString::from_wire(s.as_bytes()))
     }
 
-    /// Interpret the text as `(primary IP, UDP port)`; `None` unless it has exactly the §5 shape
-    /// (lowercase or uppercase hex digits are both accepted).
+    /// Interpret the text as the primary's IP and UDP port; `None` unless it has exactly the §5
+    /// shape (lowercase or uppercase hex digits are both accepted).
     #[must_use]
-    pub fn addr(&self) -> Option<(Ipv4Addr, u16)> {
+    pub fn addr(&self) -> Option<SocketAddrV4> {
         let hex = self.as_bytes().strip_prefix(b"WinMX ")?;
         if hex.len() != 12 || !hex.iter().all(u8::is_ascii_hexdigit) {
             return None;
@@ -230,7 +266,7 @@ impl PeerId {
         let s = std::str::from_utf8(hex).ok()?;
         let ip = u32::from_str_radix(&s[..8], 16).ok()?;
         let port = u16::from_str_radix(&s[8..], 16).ok()?;
-        Some((Ipv4Addr::from(ip.to_le_bytes()), port))
+        Some(SocketAddrV4::new(Ipv4Addr::from(ip.to_le_bytes()), port))
     }
 }
 
@@ -245,9 +281,11 @@ raw_newtype! {
 
 impl QueueStatus {
     /// Text for `free` free slots out of `total`: `"<9000+free, 4 digits> <free> of <total> available"`.
+    /// The lead number is clamped to 4 digits (`free` above 999 still prints in full after it).
     #[must_use]
     pub fn available(free: u16, total: u16) -> Self {
-        let s = format!("{:04} {free} of {total} available", 9000 + u32::from(free));
+        let lead = 9000 + u32::from(free.min(999));
+        let s = format!("{lead:04} {free} of {total} available");
         Self(RawString::from_wire(s.as_bytes()))
     }
 
@@ -282,8 +320,27 @@ impl QueueStatus {
 // LineType
 // ---------------------------------------------------------------------------------------------
 
+/// A wire value without an assigned meaning, kept so it re-encodes unchanged. Only the decoders
+/// ([`LineType::from_u8`], [`MediaCode::from_u8`](crate::search::MediaCode::from_u8)) make one,
+/// so an assigned value is never wrapped in it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Unassigned(u8);
+
+impl Unassigned {
+    pub(crate) const fn new(v: u8) -> Self {
+        Self(v)
+    }
+
+    /// The wire value.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
 /// Connection-speed enum (03-secondary §6.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
 pub enum LineType {
     /// 0
     #[default]
@@ -309,7 +366,7 @@ pub enum LineType {
     /// 10 — T3 or faster
     T3,
     /// A value above 10 (shown as Unknown by the original client).
-    Other(u8),
+    Other(Unassigned),
 }
 
 impl LineType {
@@ -328,7 +385,7 @@ impl LineType {
             8 => Self::Dsl,
             9 => Self::T1,
             10 => Self::T3,
-            v => Self::Other(v),
+            v => Self::Other(Unassigned::new(v)),
         }
     }
 
@@ -354,7 +411,7 @@ impl LineType {
             Self::Dsl => 8,
             Self::T1 => 9,
             Self::T3 => 10,
-            Self::Other(v) => v,
+            Self::Other(v) => v.get(),
         }
     }
 
@@ -402,6 +459,26 @@ impl FileHash {
     /// Encoded length.
     pub const LEN: usize = 20;
 
+    /// The 20 wire bytes: digest, then the size as `u32le`.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[..16].copy_from_slice(&self.digest);
+        out[16..].copy_from_slice(&self.size.to_le_bytes());
+        out
+    }
+
+    /// Build from the 20 wire bytes.
+    #[must_use]
+    pub fn from_bytes(b: &[u8; Self::LEN]) -> Self {
+        let mut digest = [0u8; 16];
+        digest.copy_from_slice(&b[..16]);
+        Self {
+            digest,
+            size: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+        }
+    }
+
     pub(crate) fn read(r: &mut Reader<'_>) -> Result<Self> {
         Ok(Self {
             digest: r.array("hash digest")?,
@@ -412,6 +489,41 @@ impl FileHash {
     pub(crate) fn write(&self, dst: &mut BytesMut) {
         dst.put_slice(&self.digest);
         dst.put_u32_le(self.size);
+    }
+}
+
+/// The 40 lowercase hex digits of the 20 wire bytes.
+impl fmt::Display for FileHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.to_bytes() {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for FileHash {
+    type Err = Error;
+
+    /// Parse the 40 hex digits of [`Display`](fmt::Display) (either case).
+    fn from_str(s: &str) -> Result<Self> {
+        let bad = |reason| Error::Invalid {
+            msg: "FileHash",
+            field: "text",
+            reason,
+        };
+        let s = s.as_bytes();
+        if s.len() != Self::LEN * 2 {
+            return Err(bad("not 40 hex digits"));
+        }
+        let mut raw = [0u8; Self::LEN];
+        let (pairs, _) = s.as_chunks::<2>();
+        for (out, [hi, lo]) in raw.iter_mut().zip(pairs) {
+            let hi = char::from(*hi).to_digit(16).ok_or_else(|| bad("not hex"))?;
+            let lo = char::from(*lo).to_digit(16).ok_or_else(|| bad("not hex"))?;
+            *out = u8::try_from(hi * 16 + lo).map_err(|_| bad("not hex"))?;
+        }
+        Ok(Self::from_bytes(&raw))
     }
 }
 
@@ -531,7 +643,7 @@ impl SharedFile {
         if meta_len != MediaInfo::BLOCK_LEN || block[0] != MediaInfo::BLOCK_TAG {
             return Ok(None);
         }
-        let mut br = Reader::new("metadata", &block[1..]);
+        let mut br = r.sub("metadata", &block[1..]);
         Ok(Some(MediaInfo::read_fields(&mut br)?))
     }
 

@@ -1,7 +1,7 @@
 //! Cache server (02-peer-cache §6).
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -11,6 +11,8 @@ use rand::RngExt;
 use rand::seq::IndexedRandom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 use wpnp_cipher::{CACHE_ANSWER_ID, ChainEncoder, KeyBlock};
 use wpnp_proto::cache::NodeRecord;
@@ -76,7 +78,11 @@ pub async fn answer_cache_mode<W>(stream: &mut W, nodes: &[NodeRecord]) -> Resul
 where
     W: AsyncWrite + Unpin,
 {
-    let eligible: Vec<NodeRecord> = nodes.iter().copied().filter(|r| r.c2 > 0).collect();
+    let eligible: Vec<NodeRecord> = nodes
+        .iter()
+        .copied()
+        .filter(|r| r.spare_secondary > 0)
+        .collect();
     let chosen: Vec<NodeRecord> = eligible
         .sample(&mut rand::rng(), CACHE_MODE_MAX_RECORDS)
         .copied()
@@ -133,6 +139,7 @@ pub struct CacheStats {
 
 /// Plain copy of [`CacheStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheStatsSnapshot {
     /// TCP sessions served completely.
     pub sessions: u64,
@@ -178,19 +185,19 @@ pub enum CacheEvent {
     /// A seed `'5'` was answered with `'2'` (the start of a UDP bootstrap).
     SeedProbe {
         /// The client.
-        from: SocketAddr,
+        from: SocketAddrV4,
     },
     /// A seed `'3'` was answered with `'4'`, the node list.
     SeedNodes {
         /// The client.
-        from: SocketAddr,
+        from: SocketAddrV4,
         /// Records sent.
         records: usize,
     },
     /// A seed datagram was dropped.
     SeedDropped {
         /// The sender.
-        from: SocketAddr,
+        from: SocketAddrV4,
         /// Dropped for the per-source budget rather than for being invalid.
         rate_limited: bool,
     },
@@ -217,6 +224,8 @@ pub struct CacheServer {
     drain_timeout: Duration,
     udp_ports: Vec<u16>,
     udp_limits: SeedLimits,
+    max_connections: usize,
+    slots: Arc<Semaphore>,
     stats: Arc<CacheStats>,
     observer: Option<Observer>,
 }
@@ -226,6 +235,7 @@ impl std::fmt::Debug for CacheServer {
         f.debug_struct("CacheServer")
             .field("digit", &self.digit)
             .field("records", &self.records)
+            .field("max_connections", &self.max_connections)
             .finish_non_exhaustive()
     }
 }
@@ -233,6 +243,9 @@ impl std::fmt::Debug for CacheServer {
 impl CacheServer {
     /// Records per session on live caches.
     pub const LIVE_RECORDS: usize = 10;
+
+    /// Default bound of [`max_connections`](Self::max_connections).
+    pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
     /// A cache serving [`LIVE_RECORDS`](Self::LIVE_RECORDS) random nodes of `source` per
     /// session. The `0x54` block is generated once and reused, as live caches do.
@@ -247,6 +260,8 @@ impl CacheServer {
             drain_timeout: Duration::from_secs(5),
             udp_ports: SEED_UDP_PORTS.to_vec(),
             udp_limits: SeedLimits::default(),
+            max_connections: Self::DEFAULT_MAX_CONNECTIONS,
+            slots: Arc::new(Semaphore::new(Self::DEFAULT_MAX_CONNECTIONS)),
             stats: Arc::new(CacheStats::default()),
             observer: None,
         }
@@ -271,6 +286,19 @@ impl CacheServer {
         if let Some(f) = &self.observer {
             f(&event);
         }
+    }
+
+    /// Most TCP sessions served at the same time (default
+    /// [`DEFAULT_MAX_CONNECTIONS`](Self::DEFAULT_MAX_CONNECTIONS)). While all slots are busy the
+    /// server stops accepting; the kernel queues or refuses further connections. A session
+    /// holds its slot for at most the write and drain timeouts. Clones made after this call
+    /// share the slots.
+    #[must_use]
+    pub fn max_connections(mut self, n: usize) -> Self {
+        let n = n.max(1);
+        self.max_connections = n;
+        self.slots = Arc::new(Semaphore::new(n));
+        self
     }
 
     /// Number of records per session (default 10).
@@ -324,10 +352,10 @@ impl CacheServer {
     ///
     /// # Errors
     /// Any bind failure (for example a port already in use); sockets bound before it are closed.
-    pub async fn bind_udp(&self, ip: IpAddr) -> io::Result<Vec<UdpSocket>> {
+    pub async fn bind_udp(&self, ip: Ipv4Addr) -> io::Result<Vec<UdpSocket>> {
         let mut sockets = Vec::with_capacity(self.udp_ports.len());
         for &port in &self.udp_ports {
-            sockets.push(UdpSocket::bind(SocketAddr::new(ip, port)).await?);
+            sockets.push(UdpSocket::bind(SocketAddrV4::new(ip, port)).await?);
         }
         Ok(sockets)
     }
@@ -347,6 +375,10 @@ impl CacheServer {
                 Ok(r) => r,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e),
+            };
+            let SocketAddr::V4(from) = from else {
+                // The exchange is IPv4-only (02-peer-cache §7.1).
+                continue;
             };
             let (reply, step) = responder.respond_traced(Instant::now(), from, &mut buf[..n]);
             match step {
@@ -379,12 +411,16 @@ impl CacheServer {
     }
 
     /// Serve the TCP sessions on `listener` and the UDP seed exchange on the configured ports of
-    /// the listener's address (all interfaces when it is unspecified), until one fails.
+    /// the listener's IPv4 address (all IPv4 interfaces when it is unspecified or IPv6), until
+    /// a UDP socket fails. TCP accept errors do not end it, see [`serve`](Self::serve).
     ///
     /// # Errors
-    /// A UDP bind failure, or the failure of the TCP accept loop or a UDP socket.
+    /// A UDP bind failure, or the failure of a UDP socket.
     pub async fn run(self, listener: TcpListener) -> io::Result<()> {
-        let ip = listener.local_addr()?.ip();
+        let ip = match listener.local_addr()? {
+            SocketAddr::V4(a) => *a.ip(),
+            SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        };
         let sockets = self.bind_udp(ip).await?;
         let this = Arc::new(self);
         let mut udp = tokio::task::JoinSet::new();
@@ -456,14 +492,53 @@ impl CacheServer {
         Ok(())
     }
 
-    /// Accept connections on `listener` forever, serving each in its own task.
+    /// Accept connections on `listener`, serving each in its own task, at most
+    /// [`max_connections`](Self::max_connections) at a time. Runs until the future is dropped,
+    /// which also ends the sessions in progress.
+    ///
+    /// A failed `accept` (a peer that reset before it was accepted, or the process out of file
+    /// descriptors) is logged and retried after a short pause; it never ends the server.
+    ///
+    /// # Errors
+    /// None in practice: the result type is kept for a stable signature.
     pub async fn serve(self, listener: TcpListener) -> io::Result<()> {
+        self.serve_accepting(|| listener.accept()).await
+    }
+
+    /// The accept loop of [`serve`](Self::serve), over any source of connections.
+    async fn serve_accepting<F, Fut>(self, mut accept: F) -> io::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = io::Result<(TcpStream, SocketAddr)>>,
+    {
         let this = Arc::new(self);
+        let mut sessions = JoinSet::new();
         loop {
-            let (mut stream, peer): (TcpStream, _) = listener.accept().await?;
+            // The permit is taken before accepting so a flood waits in the kernel's backlog.
+            let Ok(permit) = Arc::clone(&this.slots).acquire_owned().await else {
+                return Ok(());
+            };
+            let next = accept();
+            tokio::pin!(next);
+            let accepted = loop {
+                tokio::select! {
+                    r = &mut next => break r,
+                    // Reap finished sessions while waiting.
+                    Some(_) = sessions.join_next(), if !sessions.is_empty() => {}
+                }
+            };
+            let (mut stream, peer) = match accepted {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "cache accept failed");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
             let this = Arc::clone(&this);
-            tokio::spawn(async move {
+            sessions.spawn(async move {
                 let result = this.serve_session(&mut stream).await;
+                drop(permit);
                 if let Err(e) = &result {
                     tracing::debug!(%peer, error = %e, "cache session failed");
                 }
@@ -478,5 +553,48 @@ impl CacheServer {
                 );
             });
         }
+    }
+}
+
+/// Pause after a failed `accept`, so a persistent error does not spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A failing `accept` (here: a scripted `EMFILE`-like error) must not end the server: the
+    /// next connection is still served.
+    #[tokio::test]
+    async fn accept_errors_do_not_end_serve() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+        let script = Mutex::new(VecDeque::from([
+            io::Error::from(io::ErrorKind::ConnectionAborted),
+            io::Error::other("too many open files"),
+        ]));
+        let server = CacheServer::new(Vec::<NodeRecord>::new());
+        let task = tokio::spawn(server.serve_accepting(move || {
+            let fail = script.lock().unwrap().pop_front();
+            let listener = Arc::clone(&listener);
+            async move {
+                match fail {
+                    Some(e) => Err(e),
+                    None => listener.accept().await,
+                }
+            }
+        }));
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut digit = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut digit))
+            .await
+            .expect("served after accept errors")
+            .unwrap();
+        assert!(digit[0].is_ascii_digit());
+        assert!(!task.is_finished());
+        task.abort();
     }
 }

@@ -3,7 +3,7 @@
 mod common;
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use common::{hex_field, vectors};
@@ -21,26 +21,19 @@ use wpnp_proto::cache::NodeRecord;
 const STEP: Duration = Duration::from_millis(300);
 
 fn node(last: u8, c1: u8, c2: u8, age_s: u16) -> NodeRecord {
-    NodeRecord {
-        ip: Ipv4Addr::new(10, 0, 0, last),
-        udp_port: 6257,
-        tcp_port: 6699,
-        c1,
-        c2,
-        age_s,
-    }
+    common::record(Ipv4Addr::new(10, 0, 0, last), 6257, 6699, c1, c2, age_s)
 }
 
 async fn bind() -> (TcpListener, u16) {
     let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = l.local_addr().expect("addr").port();
+    let port = l.local_addr().map(common::v4).expect("addr").port();
     (l, port)
 }
 
 /// Serve fixed bytes to every connection, then close.
-async fn serve_bytes(bytes: Vec<u8>) -> SocketAddr {
+async fn serve_bytes(bytes: Vec<u8>) -> SocketAddrV4 {
     let (l, _) = bind().await;
-    let addr = l.local_addr().expect("addr");
+    let addr = l.local_addr().map(common::v4).expect("addr");
     tokio::spawn(async move {
         loop {
             let (mut s, _) = l.accept().await.expect("accept");
@@ -125,13 +118,16 @@ async fn client_server_round_trip() {
             (n.udp_port, n.tcp_port),
             (original.udp_port, original.tcp_port)
         );
-        assert!(n.c1 <= NodeRecord::COUNTER_MAX && n.c2 <= NodeRecord::COUNTER_MAX);
+        assert!(
+            n.spare_primary <= NodeRecord::SPARE_MAX && n.spare_secondary <= NodeRecord::SPARE_MAX
+        );
     }
     // Best first.
     assert!(
         nodes
             .windows(2)
-            .all(|w| (w[0].c2, w[0].c1) >= (w[1].c2, w[1].c1))
+            .all(|w| (w[0].spare_secondary, w[0].spare_primary)
+                >= (w[1].spare_secondary, w[1].spare_primary))
     );
 }
 
@@ -189,7 +185,7 @@ async fn a_list_that_stalls_after_records_is_complete() {
     let server = CacheServer::new(nodes.clone()).records(3);
     let bytes = server.session_bytes();
     let (l, _) = bind().await;
-    let addr = l.local_addr().expect("addr");
+    let addr = l.local_addr().map(common::v4).expect("addr");
     tokio::spawn(async move {
         let (mut s, _) = l.accept().await.expect("accept");
         s.write_all(&bytes).await.expect("write");
@@ -204,7 +200,7 @@ async fn a_list_that_stalls_after_records_is_complete() {
 #[tokio::test]
 async fn silent_server_is_a_timeout_and_junk_is_not_a_cache() {
     let (l, _) = bind().await;
-    let addr = l.local_addr().expect("addr");
+    let addr = l.local_addr().map(common::v4).expect("addr");
     tokio::spawn(async move {
         let (_s, _) = l.accept().await.expect("accept");
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -235,9 +231,13 @@ fn ranking_sanitizes_dedupes_clamps_and_sorts() {
     ]);
     let order: Vec<u8> = ranked.iter().map(|n| n.ip.octets()[3]).collect();
     assert_eq!(order, [3, 2, 4, 1]);
-    assert_eq!(ranked[0].c1, NodeRecord::COUNTER_MAX);
+    assert_eq!(ranked[0].spare_primary, NodeRecord::SPARE_MAX);
     assert_eq!(
-        ranked.iter().find(|n| n.ip.octets()[3] == 2).expect("2").c1,
+        ranked
+            .iter()
+            .find(|n| n.ip.octets()[3] == 2)
+            .expect("2")
+            .spare_primary,
         3
     );
 
@@ -245,7 +245,7 @@ fn ranking_sanitizes_dedupes_clamps_and_sorts() {
     assert!(pool.is_empty());
     pool.extend([node(1, 1, 1, 1), node(1, 2, 2, 9)]);
     assert_eq!(pool.len(), 1);
-    assert_eq!(pool.into_ranked()[0].c2, 2);
+    assert_eq!(pool.into_ranked()[0].spare_secondary, 2);
 }
 
 #[test]

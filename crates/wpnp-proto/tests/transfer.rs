@@ -1,9 +1,10 @@
 //! Transfer messages (05-transfer §2–§4): round trips, limits and the spec's wire example.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use wpnp_proto::Payload;
 use wpnp_proto::frame::Frame;
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::transfer::direct::{
     GetRequest, Mode, PushReply, RangeAction, RangeRecord, SendRequest,
 };
@@ -11,8 +12,8 @@ use wpnp_proto::transfer::relay::{
     Body, FailureBody, FileRequestBody, Packet, PushRequestBody, QueuePositionBody, ReadyBody,
 };
 use wpnp_proto::transfer::{
-    ClientMessage, FailureKind, PrimaryMessage, QueuePosition, RefusalStatus, RequestFile,
-    StartTransfer, TransferFailure, UploadRefused, UploadRequest, id,
+    FailureKind, QueuePosition, RefusalStatus, RequestFile, StartTransfer, TransferFailure,
+    UploadRefused, UploadRequest, id,
 };
 use wpnp_proto::types::{LineType, PeerId, RawString, UserName};
 
@@ -25,7 +26,7 @@ fn user(v: &str) -> UserName {
 }
 
 fn node() -> PeerId {
-    PeerId::new(Ipv4Addr::new(173, 25, 117, 74), 45424)
+    PeerId::new(SocketAddrV4::new(Ipv4Addr::new(173, 25, 117, 74), 45424))
 }
 
 #[test]
@@ -139,7 +140,7 @@ fn upload_request_line_type_is_u16() {
 
 #[test]
 fn enums_dispatch_by_id() {
-    let m = ClientMessage::RequestFile(RequestFile {
+    let m = ToPrimary::RequestFile(RequestFile {
         node: node(),
         user: user("u_1"),
         path: s("p"),
@@ -147,20 +148,21 @@ fn enums_dispatch_by_id() {
     });
     let f = m.to_frame().unwrap();
     assert_eq!(f.id, id::REQUEST_FILE);
-    assert_eq!(ClientMessage::from_frame(&f).unwrap(), Some(m));
-    assert!(PrimaryMessage::from_frame(&f).unwrap().is_none());
+    assert_eq!(ToPrimary::from_frame(&f).unwrap(), m);
+    // An S→P ID is unknown to the P→S dispatcher.
+    assert!(matches!(
+        FromPrimary::from_frame(&f).unwrap(),
+        FromPrimary::Unknown(u) if u == f
+    ));
     let f = Frame::new(id::QUEUE_POSITION, b"a\0b\0c\0".to_vec());
-    assert!(PrimaryMessage::from_frame(&f).is_err());
-    let q = PrimaryMessage::QueuePosition(QueuePosition {
+    assert!(FromPrimary::from_frame(&f).is_err());
+    let q = FromPrimary::QueuePosition(QueuePosition {
         node: node(),
         user: user("u_1"),
         path: s("p"),
         position: 4,
     });
-    assert_eq!(
-        PrimaryMessage::from_frame(&q.to_frame().unwrap()).unwrap(),
-        Some(q)
-    );
+    assert_eq!(FromPrimary::from_frame(&q.to_frame().unwrap()).unwrap(), q);
     assert!(id::is_transfer(0x1F40) && id::is_transfer(0x1FFF) && !id::is_transfer(0x2000));
 }
 
@@ -289,7 +291,7 @@ fn m_conversions_from_signalling() {
         (body.src.clone(), body.dst.clone()),
         (user("d_1"), user("u_2"))
     );
-    let up = body.deliver(PeerId::new(Ipv4Addr::new(9, 9, 9, 9), 1));
+    let up = body.deliver(PeerId::new(SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 1)));
     assert_eq!(up.user, user("d_1"));
     assert_eq!(up.line_type, LineType::Cable);
     assert!(up.queue);

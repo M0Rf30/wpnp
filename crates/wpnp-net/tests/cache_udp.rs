@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,14 +19,7 @@ use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::udp::{LegacyProbe, UdpMessage};
 
 fn node(last: u8) -> NodeRecord {
-    NodeRecord {
-        ip: Ipv4Addr::new(10, 0, 0, last),
-        udp_port: 6257,
-        tcp_port: 6699,
-        c1: 2,
-        c2: 2,
-        age_s: 0,
-    }
+    common::record(Ipv4Addr::new(10, 0, 0, last), 6257, 6699, 2, 2, 0)
 }
 
 fn nodes(n: u8) -> Vec<NodeRecord> {
@@ -66,20 +59,17 @@ fn open(mut d: Vec<u8>) -> Vec<u8> {
 }
 
 struct Seed {
-    server: SocketAddr,
+    server: SocketAddrV4,
     client: UdpSocket,
 }
 
 impl Seed {
     async fn start(nodes: Vec<NodeRecord>) -> Self {
         let cache = CacheServer::new(nodes).udp_ports([0]);
-        let mut sockets = cache
-            .bind_udp(IpAddr::V4(Ipv4Addr::LOCALHOST))
-            .await
-            .expect("bind");
+        let mut sockets = cache.bind_udp(Ipv4Addr::LOCALHOST).await.expect("bind");
         assert_eq!(sockets.len(), 1);
         let socket = sockets.remove(0);
-        let server = socket.local_addr().expect("addr");
+        let server = socket.local_addr().map(common::v4).expect("addr");
         tokio::spawn(async move { cache.serve_udp(socket).await });
         let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
         Self { server, client }
@@ -96,7 +86,7 @@ impl Seed {
             .await
             .ok()?
             .expect("recv");
-        assert_eq!(from, self.server);
+        assert_eq!(common::v4(from), self.server);
         buf.truncate(n);
         Some(open(buf))
     }
@@ -213,16 +203,13 @@ async fn junk_gets_no_answer() {
 async fn udp_follows_the_configured_ports() {
     let off = CacheServer::new(nodes(1)).udp_ports(Vec::new());
     assert!(
-        off.bind_udp(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        off.bind_udp(Ipv4Addr::LOCALHOST)
             .await
             .expect("bind")
             .is_empty()
     );
     let two = CacheServer::new(nodes(1)).udp_ports([0, 0]);
-    let sockets = two
-        .bind_udp(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .await
-        .expect("bind");
+    let sockets = two.bind_udp(Ipv4Addr::LOCALHOST).await.expect("bind");
     assert_eq!(sockets.len(), 2);
     assert_eq!(
         CacheServer::new(nodes(1)).configured_udp_ports(),
@@ -230,21 +217,27 @@ async fn udp_follows_the_configured_ports() {
     );
 }
 
+/// Default limits adjusted by `f` (`SeedLimits` is `#[non_exhaustive]`).
+fn seed_limits(f: impl FnOnce(&mut SeedLimits)) -> SeedLimits {
+    let mut limits = SeedLimits::default();
+    f(&mut limits);
+    limits
+}
+
 fn responder(limits: SeedLimits) -> SeedResponder {
     SeedResponder::new(Arc::new(nodes(5)), 10, limits)
 }
 
-fn src(last: u8, port: u16) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)), port)
+fn src(last: u8, port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), port)
 }
 
 #[tokio::test]
 async fn sources_have_a_datagram_budget_per_window() {
-    let limits = SeedLimits {
-        per_source: 3,
-        window: Duration::from_secs(10),
-        ..SeedLimits::default()
-    };
+    let limits = seed_limits(|l| {
+        l.per_source = 3;
+        l.window = Duration::from_secs(10);
+    });
     let mut r = responder(limits);
     let t0 = Instant::now();
     let answered = |r: &mut SeedResponder, at, from| r.respond(at, from, &mut probe(5)).is_some();
@@ -268,12 +261,11 @@ async fn sources_have_a_datagram_budget_per_window() {
 
 #[tokio::test]
 async fn pending_exchanges_are_bounded_and_expire() {
-    let limits = SeedLimits {
-        max_pending: 2,
-        pending_ttl: Duration::from_secs(30),
-        per_source: 1000,
-        ..SeedLimits::default()
-    };
+    let limits = seed_limits(|l| {
+        l.max_pending = 2;
+        l.pending_ttl = Duration::from_secs(30);
+        l.per_source = 1000;
+    });
     let mut r = responder(limits);
     let t0 = Instant::now();
     let mut twelve = Vec::new();
@@ -304,13 +296,6 @@ async fn pending_exchanges_are_bounded_and_expire() {
 }
 
 #[tokio::test]
-async fn ipv6_sources_are_ignored() {
-    let mut r = responder(SeedLimits::default());
-    let from = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 1000);
-    assert!(r.respond(Instant::now(), from, &mut probe(5)).is_none());
-}
-
-#[tokio::test]
 async fn the_server_counts_and_reports_seed_traffic() {
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = Arc::clone(&events);
@@ -319,15 +304,12 @@ async fn the_server_counts_and_reports_seed_traffic() {
         .observer(move |e| log.lock().expect("log").push(*e));
     let stats = cache.stats();
     assert_eq!(stats.snapshot(), CacheStatsSnapshot::default());
-    let mut sockets = cache
-        .bind_udp(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .await
-        .expect("bind");
+    let mut sockets = cache.bind_udp(Ipv4Addr::LOCALHOST).await.expect("bind");
     let socket = sockets.remove(0);
-    let server = socket.local_addr().expect("addr");
+    let server = socket.local_addr().map(common::v4).expect("addr");
     tokio::spawn(async move { cache.serve_udp(socket).await });
     let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
-    let me = client.local_addr().expect("addr");
+    let me = client.local_addr().map(common::v4).expect("addr");
     let mut buf = vec![0u8; 2048];
 
     // a full exchange, then a stale '3' and junk
@@ -360,17 +342,14 @@ async fn the_server_counts_and_reports_seed_traffic() {
     }
 
     let records = list.nodes.len() as u64;
-    assert_eq!(
-        stats.snapshot(),
-        CacheStatsSnapshot {
-            sessions: 0,
-            session_errors: 0,
-            seed_probes: 1,
-            seed_answers: 1,
-            seed_records: records,
-            seed_dropped: 2,
-        }
-    );
+    assert_eq!(stats.snapshot(), {
+        let mut want = CacheStatsSnapshot::default();
+        want.seed_probes = 1;
+        want.seed_answers = 1;
+        want.seed_records = records;
+        want.seed_dropped = 2;
+        want
+    });
     assert_eq!(
         *events.lock().expect("log"),
         [
@@ -393,10 +372,9 @@ async fn the_server_counts_and_reports_seed_traffic() {
 
 #[tokio::test]
 async fn respond_traced_tells_probe_nodes_budget_and_junk_apart() {
-    let limits = SeedLimits {
-        per_source: 3,
-        ..SeedLimits::default()
-    };
+    let limits = seed_limits(|l| {
+        l.per_source = 3;
+    });
     let mut r = responder(limits);
     let t0 = Instant::now();
     let from = src(7, 4000);

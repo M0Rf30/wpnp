@@ -9,7 +9,7 @@
 //! [`Connection::into_split`] yields reader and writer halves that live in separate tasks.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -37,6 +37,7 @@ pub const GREETING_DIGIT: u8 = b'1';
 
 /// Which side of the handshake a connection is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
     /// Opened the TCP connection; sent the first key block.
     Connector,
@@ -46,6 +47,7 @@ pub enum Role {
 
 /// Facts about an established connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ConnInfo {
     /// This side's role.
     pub role: Role,
@@ -55,8 +57,23 @@ pub struct ConnInfo {
     pub acceptor_block: KeyBlock,
 }
 
+impl ConnInfo {
+    /// Facts of a handshake that completed with `acceptor_block` as the acceptor's block.
+    #[must_use]
+    pub fn new(role: Role, pair: HandshakePair, acceptor_block: KeyBlock) -> Self {
+        Self {
+            role,
+            pair,
+            acceptor_block,
+        }
+    }
+}
+
 /// Parameters of [`connect`], [`accept`] and [`accept_block`].
+///
+/// Start from [`Default`] and assign the fields to change.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HandshakeOptions {
     /// Limit for the handshake bytes exchange (default [`HANDSHAKE_TIMEOUT`]).
     pub timeout: Duration,
@@ -64,8 +81,19 @@ pub struct HandshakeOptions {
     pub connect_timeout: Duration,
     /// Greeting digit an acceptor sends (default [`GREETING_DIGIT`]).
     pub digit: u8,
-    /// Use this block instead of a random one for this side's block (test vectors).
+    /// Use this block instead of a random one for this side's block (test vectors only: a fixed
+    /// block makes the session keys predictable).
+    #[doc(hidden)]
     pub local_block: Option<KeyBlock>,
+}
+
+impl HandshakeOptions {
+    /// These options with another limit for the handshake bytes exchange.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 impl Default for HandshakeOptions {
@@ -237,17 +265,21 @@ pub struct Connection<S> {
 
 impl<S: AsyncRead + AsyncWrite> Connection<S> {
     /// Start the ciphers of an already completed handshake on `stream`.
-    pub fn new(stream: S, info: ConnInfo) -> Self {
+    ///
+    /// # Errors
+    /// [`Error::NoStreamCipher`] when `info.pair` has no stream cipher (the cache pair).
+    pub fn new(stream: S, info: ConnInfo) -> Result<Self> {
         let keys = match info.role {
             Role::Connector => SessionKeys::for_connector(info.pair, &info.acceptor_block),
             Role::Acceptor => SessionKeys::for_acceptor(info.pair, &info.acceptor_block),
-        };
+        }
+        .ok_or(Error::NoStreamCipher(info.pair))?;
         let (r, w) = tokio::io::split(stream);
-        Self {
+        Ok(Self {
             info,
             reader: FramedRead::new(DecryptRead::new(r, keys.recv), Codec),
             writer: FramedWrite::new(EncryptWrite::new(w, keys.send), Codec),
-        }
+        })
     }
 
     /// Handshake facts.
@@ -376,12 +408,8 @@ where
     match remote.id() {
         Some(id) if id == pair.acceptor_id() => Ok(ConnectOutcome::Session(Connection::new(
             stream,
-            ConnInfo {
-                role: Role::Connector,
-                pair,
-                acceptor_block: remote,
-            },
-        ))),
+            ConnInfo::new(Role::Connector, pair, remote),
+        )?)),
         Some(CACHE_ANSWER_ID) if pair == HandshakePair::Secondary => {
             Ok(ConnectOutcome::Cache(stream))
         }
@@ -390,9 +418,22 @@ where
     }
 }
 
-/// Open a TCP connection (with `opts.connect_timeout`, `TCP_NODELAY`) and run [`connect`].
+/// Turn on `SO_KEEPALIVE` so the kernel probes a peer that went silent (idle 60 s, then every
+/// 15 s), and a vanished peer is noticed even on a connection that never sends.
+///
+/// # Errors
+/// The socket option cannot be set.
+pub fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    socket2::SockRef::from(stream).set_tcp_keepalive(&ka)
+}
+
+/// Open a TCP connection (with `opts.connect_timeout`, `TCP_NODELAY` and `SO_KEEPALIVE`) and run
+/// [`connect`].
 pub async fn connect_tcp(
-    addr: SocketAddr,
+    addr: SocketAddrV4,
     pair: HandshakePair,
     opts: &HandshakeOptions,
 ) -> Result<ConnectOutcome<TcpStream>> {
@@ -400,6 +441,7 @@ pub async fn connect_tcp(
         .await
         .map_err(|_| Error::Timeout("tcp connect"))??;
     stream.set_nodelay(true)?;
+    enable_keepalive(&stream)?;
     connect(stream, pair, opts).await
 }
 
@@ -448,12 +490,5 @@ where
     })
     .await
     .map_err(|_| Error::Timeout("handshake"))??;
-    Ok(Connection::new(
-        stream,
-        ConnInfo {
-            role: Role::Acceptor,
-            pair,
-            acceptor_block: local,
-        },
-    ))
+    Connection::new(stream, ConnInfo::new(Role::Acceptor, pair, local))
 }

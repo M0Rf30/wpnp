@@ -9,8 +9,8 @@ use tokio::time::Instant;
 use super::UserId;
 use super::core::{Conn, Core, User, clip, frame, lossy, mode, notice, unix_now};
 use super::index::UserFiles;
-use super::store::{Account, StoreError, hash_password};
-use crate::proto::{Frame, Level, Out, Text, ty};
+use super::store::{NapAccount, StoreError};
+use crate::proto::{Level, NapFrame, NapText, Out, ty};
 
 const RESERVED: [&str; 4] = ["operserv", "chanserv", "operator", "nickserv"];
 
@@ -19,7 +19,7 @@ pub(crate) struct LoginReq {
     pub nick: String,
     pub password: Vec<u8>,
     pub port: u16,
-    pub client: Text,
+    pub client: NapText,
     pub speed: u8,
     /// `Some` for command 6 (register and log in).
     pub email: Option<String>,
@@ -37,14 +37,16 @@ pub(crate) enum Settled {
     Transient,
 }
 
-fn error(text: impl AsRef<[u8]>) -> Frame {
-    Frame::new(ty::ERROR, bytes::Bytes::copy_from_slice(text.as_ref()))
+fn error(text: impl AsRef<[u8]>) -> NapFrame {
+    NapFrame::new(ty::ERROR, bytes::Bytes::copy_from_slice(text.as_ref()))
 }
 
-fn ipv4_of(ip: IpAddr) -> Ipv4Addr {
+/// The IPv4 address of a peer: the protocol carries addresses as 32-bit numbers, so a peer
+/// that is not IPv4 (or an IPv4-mapped IPv6 address) cannot log in.
+fn ipv4_of(ip: IpAddr) -> Option<Ipv4Addr> {
     match ip.to_canonical() {
-        IpAddr::V4(v) => v,
-        IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        IpAddr::V4(v) => Some(v),
+        IpAddr::V6(_) => None,
     }
 }
 
@@ -79,24 +81,24 @@ impl Core {
     }
 
     /// `7`: answer for a nick check.
-    pub fn nick_check(&self, nick: &[u8]) -> Frame {
+    pub fn nick_check(&self, nick: &[u8]) -> NapFrame {
         match self.valid_nick(nick) {
             None => frame(
                 ty::NICK_INVALID,
                 Out::new()
                     .rest(format!("Invalid nick: {}", String::from_utf8_lossy(nick)).as_bytes()),
             ),
-            Some(n) if self.store.get(&n).is_some() => Frame::empty(ty::NICK_REGISTERED),
-            Some(_) => Frame::empty(ty::NICK_FREE),
+            Some(n) if self.store.get(&n).is_some() => NapFrame::empty(ty::NICK_REGISTERED),
+            Some(_) => NapFrame::empty(ty::NICK_FREE),
         }
     }
 
     /// Checks that need no password. `Ok` carries the account of the nick, if registered.
-    pub fn login_precheck(&mut self, req: &LoginReq) -> Result<Option<Account>, Vec<Frame>> {
+    pub fn login_precheck(&mut self, req: &LoginReq) -> Result<Option<NapAccount>, Vec<NapFrame>> {
         let now = unix_now();
         let t = Instant::now();
         self.bans.expire(now);
-        let fail = |this: &Self, f: Vec<Frame>| {
+        let fail = |this: &Self, f: Vec<NapFrame>| {
             this.metrics.login_failures.fetch_add(1, Ordering::Relaxed);
             f
         };
@@ -197,6 +199,12 @@ impl Core {
         self.metrics.login_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Passwords are kept (wiped on drop) only for servers that link: the link login carries
+    /// them to the peers.
+    pub fn keeps_secrets(&self) -> bool {
+        !self.cfg.peers.is_empty()
+    }
+
     /// May a new account be created right now?
     pub fn may_register(&self, req: &LoginReq) -> bool {
         if self.cfg.restrict_registration {
@@ -210,8 +218,8 @@ impl Core {
         &mut self,
         req: LoginReq,
         settled: Settled,
-        tx: mpsc::Sender<Frame>,
-    ) -> Result<UserId, Vec<Frame>> {
+        tx: mpsc::Sender<NapFrame>,
+    ) -> Result<UserId, Vec<NapFrame>> {
         let fail = |this: &Self, text: String| {
             this.metrics.login_failures.fetch_add(1, Ordering::Relaxed);
             vec![error(text)]
@@ -220,14 +228,16 @@ impl Core {
             return Err(fail(self, "Invalid nick".into()));
         };
         let key = nick.to_ascii_lowercase();
-        let ipv4 = ipv4_of(req.peer);
+        let Some(ipv4) = ipv4_of(req.peer) else {
+            return Err(fail(self, "Only IPv4 clients are supported".into()));
+        };
         if let Some(old) = self.nicks.get(&key).copied() {
             let (old_local, old_ip) = self.users.get(&old).map_or((false, req.peer), |u| {
                 (u.is_local(), u.conn.as_ref().map_or(req.peer, |c| c.peer))
             });
             let authed = matches!(settled, Settled::Existing);
             if old_local && self.cfg.ghost_kill && (old_ip == req.peer || authed) {
-                self.send(old, Frame::empty(ty::DUPLICATE_LOGIN));
+                self.send(old, NapFrame::empty(ty::DUPLICATE_LOGIN));
                 self.send_notice(old, "Someone else is logging in as you");
                 self.disconnect(old, true);
             } else {
@@ -248,7 +258,7 @@ impl Core {
         let account = match settled {
             Settled::Existing => self.store.get(&nick),
             Settled::Register(hash) => {
-                let acct = Account {
+                let acct = NapAccount {
                     nick: nick.clone(),
                     pass_hash: hash,
                     email: req.email.clone().unwrap_or_default(),
@@ -299,12 +309,16 @@ impl Core {
         let t = Instant::now();
         let user = User {
             nick: nick.clone(),
-            secret: String::from_utf8_lossy(&req.password).into_owned(),
+            secret: if self.keeps_secrets() {
+                super::core::Secret::new(&req.password)
+            } else {
+                super::core::Secret::default()
+            },
             src_port: req.src_port,
             level,
             speed: req.speed,
             port: req.port,
-            client: Text::from(
+            client: NapText::from(
                 clip(&req.client.to_string_lossy(), self.cfg.max_client_string).to_owned(),
             ),
             email: email.clone(),
@@ -393,7 +407,7 @@ impl Core {
         }
     }
 
-    pub fn motd_frames(&self, id: UserId) -> Vec<Frame> {
+    pub fn motd_frames(&self, id: UserId) -> Vec<NapFrame> {
         let nick = self.nick_of(id);
         let line = |s: &str| frame(ty::MOTD, Out::new().rest(clip(s, 2000).as_bytes()));
         let (users, _, _) = self.stats();
@@ -423,7 +437,7 @@ impl Core {
     }
 
     /// `214 <users> <files> <gigs>`, unquoted (07 §2.6).
-    pub fn stats_frame(&self) -> Frame {
+    pub fn stats_frame(&self) -> NapFrame {
         let (u, f, g) = self.stats();
         frame(ty::STATS, Out::new().num(u).num(f).num(g))
     }
@@ -434,7 +448,12 @@ impl Core {
     }
 
     /// `700`..`703` and the account side of them (local user changing own settings).
-    pub fn on_account_change(&mut self, id: UserId, f: &Frame, src: Option<super::LinkId>) {
+    ///
+    /// `701` (password, in clear) and `702` (email) are flooded as `<code> :<nick> <value>` to
+    /// every peer, also when this server holds no account for the nick; every server that has
+    /// one applies the change (07 §12.5). A frame from a peer arrives here with `src` set and is
+    /// passed on to the other peers.
+    pub fn on_account_change(&mut self, id: UserId, f: &NapFrame, src: Option<super::LinkId>) {
         let word = crate::proto::Args::new(&f.payload)
             .word()
             .map(<[u8]>::to_vec);
@@ -470,15 +489,28 @@ impl Core {
                 }
             }
             ty::CHANGE_PASSWORD => {
-                if self.users.get(&id).is_some_and(super::core::User::is_local) {
-                    let Some(mut a) = self.store.get(&nick) else {
-                        self.send_notice(id, "your nick is not registered");
+                let local = self.users.get(&id).is_some_and(super::core::User::is_local);
+                if let Some(mut a) = self.store.get(&nick) {
+                    let Some(hash) = self.prehashed.take() else {
+                        if local {
+                            self.send_notice(id, "server busy, try again");
+                        }
                         return;
                     };
-                    a.pass_hash = hash_password(&f.payload);
+                    a.pass_hash = hash;
                     self.store.update(a);
+                } else if local && self.links.is_empty() {
+                    self.send_notice(id, "your nick is not registered");
+                    return;
                 }
-                return; // never relayed: passwords stay on their home server
+                if local
+                    && let Some(u) = self.users.get_mut(&id)
+                    && !u.secret.is_empty()
+                {
+                    u.secret = super::core::Secret::new(&f.payload);
+                }
+                // flooded in clear to every peer, also when this server holds no account:
+                // each server with an account for the nick applies it (07 §12.5)
             }
             ty::CHANGE_EMAIL => {
                 let email: String = rest
@@ -489,13 +521,10 @@ impl Core {
                 if let Some(u) = self.users.get_mut(&id) {
                     u.email.clone_from(&email);
                 }
-                if let Some(mut a) = self.store.get(&nick)
-                    && self.users.get(&id).is_some_and(super::core::User::is_local)
-                {
-                    a.email = email;
+                if let Some(mut a) = self.store.get(&nick) {
+                    a.email.clone_from(&email);
                     self.store.update(a);
                 }
-                return;
             }
             _ => return,
         }

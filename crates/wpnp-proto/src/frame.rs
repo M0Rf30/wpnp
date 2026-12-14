@@ -21,7 +21,7 @@ pub const LIMIT: usize = 0x0FA0;
 pub const MAX_PAYLOAD: usize = LIMIT - 1;
 
 /// One packet: message ID and payload.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Frame {
     /// Message ID.
     pub id: u16,
@@ -50,7 +50,10 @@ impl Frame {
     pub fn encode(&self, dst: &mut BytesMut) -> Result<()> {
         let len = self.payload.len();
         if len > MAX_PAYLOAD {
-            return Err(Error::PayloadTooLong { len });
+            return Err(Error::PayloadTooLong {
+                len,
+                max: MAX_PAYLOAD,
+            });
         }
         dst.reserve(HEADER_LEN + len);
         dst.put_u16_le(self.id);
@@ -72,7 +75,10 @@ impl Frame {
         let id = u16::from_le_bytes([buf[0], buf[1]]);
         let len = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
         if len >= LIMIT {
-            return Err(Error::FrameTooLong { len });
+            return Err(Error::FrameTooLong {
+                len,
+                max: MAX_PAYLOAD,
+            });
         }
         if buf.len() < HEADER_LEN + len {
             buf.reserve(HEADER_LEN + len - buf.len());

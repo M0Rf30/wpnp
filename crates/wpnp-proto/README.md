@@ -6,13 +6,26 @@ Pure data: no sockets, no clock, no randomness.
 ## Example
 
 ```rust
+use bytes::BytesMut;
+use wpnp_proto::Frame;
+use wpnp_proto::secondary::Keepalive;
+use wpnp_proto::session::ToPrimary;
 use wpnp_proto::types::RawString;
 
 let nick = RawString::try_from("alice123").unwrap();
 assert_eq!(nick.len(), 8);
+
+// A message becomes a frame, the frame wire bytes, and back.
+let mut wire = BytesMut::new();
+ToPrimary::Keepalive(Keepalive).to_frame().unwrap().encode(&mut wire).unwrap();
+let frame = Frame::decode(&mut wire).unwrap().expect("a whole frame");
+assert!(matches!(ToPrimary::from_frame(&frame).unwrap(), ToPrimary::Keepalive(_)));
 ```
 
-The `codec` feature adds the tokio-util codecs that frame and encrypt a stream; it is off by default.
+The `codec` feature (on by default) adds the tokio-util codecs that frame a decrypted stream.
+
+Decoders take a shared `Bytes` and borrow from it (`Payload::decode_bytes`); `decode(&[u8])`
+copies once. Every decoder is fuzzed: see `fuzz/` in the repository.
 
 Spec: `02`-`06` and `08` in the specification.
 

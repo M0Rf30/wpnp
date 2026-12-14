@@ -9,7 +9,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::{Instant, timeout_at};
-use wpnp_net::secondary::{Event, Events, Secondary};
+use wpnp_net::secondary::{
+    Secondary, SecondaryEvent as SessionEvent, SecondaryEvents as SessionEvents,
+};
 use wpnp_proto::Payload;
 use wpnp_proto::chat::{ListEntry, ListRequest, id};
 use wpnp_proto::frame::Frame;
@@ -46,6 +48,17 @@ impl ChannelLister {
         }
     }
 
+    /// A lister with its own minimum time between requests. The spec's 300 s
+    /// ([`MIN_REQUEST_INTERVAL`]) is the original client's policy and what [`new`](Self::new)
+    /// uses; the primary may refuse a shorter one.
+    #[must_use]
+    pub fn with_interval(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: Mutex::new(None),
+        }
+    }
+
     /// Send `0x238D` on the session. Fails with [`Error::RateLimited`] when the previous request
     /// was less than 300 s ago.
     pub fn request(&self, session: &Secondary) -> Result<()> {
@@ -66,7 +79,7 @@ impl ChannelLister {
 
     /// The list entry carried by a session event, if it is one. Malformed entries are skipped.
     #[must_use]
-    pub fn entry_of(event: &Event) -> Option<ListEntry> {
+    pub fn entry_of(event: &SessionEvent) -> Option<ListEntry> {
         event.channel_entry()
     }
 
@@ -76,9 +89,9 @@ impl ChannelLister {
     pub async fn collect(
         &self,
         session: &Secondary,
-        events: &mut Events,
+        events: &mut SessionEvents,
         wait: Duration,
-        mut other: impl FnMut(Event),
+        mut other: impl FnMut(SessionEvent),
     ) -> Result<Vec<ListEntry>> {
         self.request(session)?;
         let deadline = Instant::now() + wait;
@@ -90,7 +103,7 @@ impl ChannelLister {
                     None => out.push(e),
                 }
             } else {
-                let done = matches!(ev, Event::Disconnected(_));
+                let done = matches!(ev, SessionEvent::Disconnected(_));
                 other(ev);
                 if done {
                     break;

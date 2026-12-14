@@ -43,14 +43,9 @@ fn parse_nodes(text: &str) -> Result<Vec<NodeRecord>> {
         if parts.next().is_some() {
             return Err(bad("too many fields"));
         }
-        let rec = NodeRecord {
-            ip,
-            udp_port,
-            tcp_port,
-            c1: NodeRecord::COUNTER_MAX,
-            c2: NodeRecord::COUNTER_MAX,
-            age_s: 0,
-        };
+        let mut rec = NodeRecord::new(ip, udp_port, tcp_port);
+        rec.spare_primary = NodeRecord::SPARE_MAX;
+        rec.spare_secondary = NodeRecord::SPARE_MAX;
         if !rec.is_usable() {
             return Err(bad("unusable node (zero address or port)"));
         }

@@ -14,19 +14,18 @@ use tokio::time::timeout;
 use wpnp_cipher::{udp_decode_in_place, udp_encode, udp_token_generate};
 use wpnp_net::Error as NetError;
 use wpnp_net::secondary::{
-    Event, Events, SearchOptions, Secondary, SecondaryConfig, ShareEntry, UserRef,
+    SearchOptions, Secondary, SecondaryConfig, SecondaryEvent, SecondaryEvents, ShareEntry, UserRef,
 };
 use wpnp_primary::{
     ChannelAnnouncer, NodeConfig, NodeEvent, NodeHandle, PrimaryNode, SeedKind, SlotLimits, Timers,
 };
 use wpnp_proto::Payload;
 use wpnp_proto::cache::Blocklist;
-use wpnp_proto::chat::id::{LIST_ENTRY, LIST_REQUEST};
+use wpnp_proto::chat::id::LIST_REQUEST;
 use wpnp_proto::chat::{Announce, ListEntry};
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::PrimaryMessage;
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::transfer::signal::{REQUEST_TIMED_OUT, RequestFile};
-use wpnp_proto::transfer::{ClientMessage, PrimaryMessage as TransferMessage};
 use wpnp_proto::types::{FileHash, FileInfo, MediaInfo, PeerId, RawString};
 use wpnp_proto::udp::tx::{Family, PmRequest, PmStatusReply, Step};
 use wpnp_proto::udp::{LegacyProbe, LinkConfirm, LinkProbe, TxPacket, UdpMessage};
@@ -40,25 +39,32 @@ fn ms(n: u64) -> Duration {
 }
 
 fn timers() -> Timers {
-    Timers {
-        tick: ms(20),
-        link_keepalive: ms(100),
-        link_idle: ms(1500),
-        link_retry: ms(100),
-        retry_node: ms(300),
-        tx_resend: ms(300),
-        tx_record: Duration::from_secs(5),
-        whois: Duration::from_secs(2),
-        browse_first: Duration::from_secs(2),
-        browse_total: Duration::from_secs(5),
-        alt_nodes: ms(300),
-        channel_query: ms(100),
-        ..Timers::default()
-    }
+    let mut t = Timers::default();
+    t.tick = ms(20);
+    t.link_keepalive = ms(100);
+    t.link_idle = ms(1500);
+    t.link_retry = ms(100);
+    t.retry_node = ms(300);
+    t.tx_resend = ms(300);
+    t.tx_record = Duration::from_secs(5);
+    t.whois = Duration::from_secs(2);
+    t.browse_first = Duration::from_secs(2);
+    t.browse_total = Duration::from_secs(5);
+    t.alt_nodes = ms(300);
+    t.channel_query = ms(100);
+    t
 }
 
 fn limits() -> SlotLimits {
     SlotLimits::new(10, 10, 5, 5, 5)
+}
+
+/// The record of a node whose address is known (they bind loopback addresses).
+async fn rec(n: &NodeHandle) -> wpnp_proto::cache::NodeRecord {
+    n.wait_status(|s| s.own_ip.is_some(), LONG)
+        .await
+        .expect("own address");
+    n.record().expect("record")
 }
 
 async fn start_with(
@@ -80,7 +86,7 @@ async fn start_tuned(
     tune: impl FnOnce(&mut NodeConfig),
     blocklist: Option<Blocklist>,
 ) -> NodeHandle {
-    let mut cfg = NodeConfig::new(name);
+    let mut cfg = NodeConfig::new(RawString::new(name).unwrap());
     cfg.tcp_bind = SocketAddrV4::new(ip, 0);
     cfg.udp_bind = SocketAddrV4::new(ip, 0);
     cfg.allow_private_own_ip = true;
@@ -105,12 +111,12 @@ async fn mesh() -> (NodeHandle, NodeHandle) {
 
 async fn mesh_with(channel_on_b: Option<Arc<dyn ChannelAnnouncer>>) -> (NodeHandle, NodeHandle) {
     let b = start_with(B_IP, "nodeb", &[], limits(), channel_on_b).await;
-    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    let a = start_with(A_IP, "nodea", &[rec(&b).await], limits(), None).await;
     for (n, other) in [(&a, B_IP), (&b, A_IP)] {
         let s = n
             .wait_status(|s| s.links == [other], LONG)
             .await
-            .unwrap_or_else(|| panic!("no link to {other}: {:?}", n.status()));
+            .unwrap_or_else(|e| panic!("no link to {other}: {e}: {:?}", n.status()));
         assert_eq!(s.links, [other]);
     }
     (a, b)
@@ -130,25 +136,29 @@ fn entry(path: &str, size: u32) -> ShareEntry {
     }
 }
 
-async fn login(node: &NodeHandle, name: &str, share: Vec<ShareEntry>) -> (Secondary, Events) {
+async fn login(
+    node: &NodeHandle,
+    name: &str,
+    share: Vec<ShareEntry>,
+) -> (Secondary, SecondaryEvents) {
     let mut cfg = SecondaryConfig::new(RawString::new(name).unwrap());
     cfg.share = share;
     cfg.port = 7000;
     cfg.index_interval = ms(10);
-    Secondary::connect_addr(SocketAddr::V4(node.tcp_addr()), &cfg)
+    Secondary::connect_addr(node.tcp_addr(), cfg.clone())
         .await
         .unwrap()
 }
 
 /// The user as a client on the other node addresses it.
 fn user_on(node: &NodeHandle, s: &Secondary) -> UserRef {
-    UserRef::new(
-        PeerId::new(node.ip(), node.udp_addr().port()),
-        s.info().user_name.clone(),
-    )
+    UserRef::new(PeerId::new(node.udp_addr()), s.info().user_name.clone())
 }
 
-async fn next_event<T>(events: &mut Events, mut f: impl FnMut(Event) -> Option<T>) -> T {
+async fn next_event<T>(
+    events: &mut SecondaryEvents,
+    mut f: impl FnMut(SecondaryEvent) -> Option<T>,
+) -> T {
     timeout(LONG, async {
         while let Some(e) = events.recv().await {
             if let Some(t) = f(e) {
@@ -177,7 +187,7 @@ async fn links_stay_up_by_keepalive() {
 
 #[tokio::test]
 async fn private_address_is_not_adopted_by_default() {
-    let mut cfg = NodeConfig::new("lonely");
+    let mut cfg = NodeConfig::new(RawString::new("lonely").unwrap());
     cfg.tcp_bind = SocketAddrV4::new(A_IP, 0);
     cfg.udp_bind = SocketAddrV4::new(A_IP, 0);
     cfg.timers = timers();
@@ -202,10 +212,7 @@ async fn search_crosses_the_mesh() {
     let (sa, _ea) = login(&a, "alice123", vec![entry("Docs\\notes.txt", 10)]).await;
     tokio::time::sleep(ms(300)).await;
 
-    let opts = SearchOptions {
-        timeout: Duration::from_secs(5),
-        ..SearchOptions::default()
-    };
+    let opts = SearchOptions::new().timeout(Duration::from_secs(5));
     let mut stream = sa.search("blue song", opts).unwrap();
     let r = timeout(LONG, stream.next())
         .await
@@ -261,7 +268,7 @@ async fn whois_pm_and_browse_cross_the_mesh() {
     // Private message, delivered and acknowledged.
     sa.send_pm(&bob, "hello bob").await.unwrap();
     let pm = next_event(&mut eb, |e| match e {
-        Event::PrivateMessage(pm) => Some(pm),
+        SecondaryEvent::PrivateMessage(pm) => Some(pm),
         _ => None,
     })
     .await;
@@ -275,7 +282,7 @@ async fn whois_pm_and_browse_cross_the_mesh() {
     );
     sb.send_pm(&alice, "hi alice").await.unwrap();
     let pm = next_event(&mut ea, |e| match e {
-        Event::PrivateMessage(pm) => Some(pm),
+        SecondaryEvent::PrivateMessage(pm) => Some(pm),
         _ => None,
     })
     .await;
@@ -305,20 +312,14 @@ async fn transfer_notices_are_relayed() {
         path: RawString::new("x\\one.mp3").unwrap(),
         queue: false,
     };
-    sa.send_frame(
-        ClientMessage::RequestFile(request.clone())
-            .to_frame()
-            .unwrap(),
-    )
-    .unwrap();
+    sa.send_frame(ToPrimary::RequestFile(request.clone()).to_frame().unwrap())
+        .unwrap();
     let got = next_event(&mut eb, |e| match e {
-        Event::Message(PrimaryMessage::Unknown(f)) => {
-            TransferMessage::from_frame(&f).ok().flatten()
-        }
+        SecondaryEvent::Message(m @ FromPrimary::UploadRequest(_)) => Some(m),
         _ => None,
     })
     .await;
-    let TransferMessage::UploadRequest(req) = got else {
+    let FromPrimary::UploadRequest(req) = got else {
         panic!("not an upload request: {got:?}");
     };
     assert_eq!(req.path.as_bytes(), b"x\\one.mp3");
@@ -326,16 +327,13 @@ async fn transfer_notices_are_relayed() {
     // A request to a node that never answers ends with the secondary's timeout notice
     // (05-transfer §3.7); an unknown user on a node that did answer ends silently.
     let ghost = RequestFile {
-        node: PeerId::new(Ipv4Addr::new(127, 0, 0, 9), 9),
+        node: PeerId::new(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 9), 9)),
         ..request
     };
-    sa.send_frame(ClientMessage::RequestFile(ghost).to_frame().unwrap())
+    sa.send_frame(ToPrimary::RequestFile(ghost).to_frame().unwrap())
         .unwrap();
     let failure = next_event(&mut ea, |e| match e {
-        Event::Message(PrimaryMessage::Unknown(f)) => match TransferMessage::from_frame(&f) {
-            Ok(Some(TransferMessage::Failure(x))) => Some(x),
-            _ => None,
-        },
+        SecondaryEvent::Message(FromPrimary::TransferFailure(x)) => Some(x),
         _ => None,
     })
     .await;
@@ -349,14 +347,14 @@ struct Room;
 
 impl ChannelAnnouncer for Room {
     fn announce(&self, token: u32) -> Option<Announce> {
-        Some(Announce {
+        Some(Announce::new(
             token,
-            users: 3,
-            max: 50,
-            port: 7001,
-            base: RawString::new("testroom").unwrap(),
-            topic: RawString::new("hello").unwrap(),
-        })
+            3,
+            50,
+            7001,
+            RawString::new("testroom").unwrap(),
+            RawString::new("hello").unwrap(),
+        ))
     }
 
     fn listing(&self) -> Option<ListEntry> {
@@ -371,9 +369,7 @@ async fn channel_list_asks_the_mesh() {
     sa.send_frame(Frame::new(LIST_REQUEST, Bytes::new()))
         .unwrap();
     let entry = next_event(&mut ea, |e| match e {
-        Event::Message(PrimaryMessage::Unknown(f)) if f.id == LIST_ENTRY => {
-            ListEntry::decode(&f.payload).ok()
-        }
+        SecondaryEvent::Message(FromPrimary::ListEntry(l)) => Some(l),
         _ => None,
     })
     .await;
@@ -389,7 +385,7 @@ async fn a_full_node_answers_like_a_cache() {
     let a = start_with(
         A_IP,
         "nodea",
-        &[b.record()],
+        &[rec(&b).await],
         SlotLimits::new(5, 1, 5, 5, 5),
         None,
     )
@@ -397,7 +393,7 @@ async fn a_full_node_answers_like_a_cache() {
     let (_first, _events) = login(&a, "alice123", Vec::new()).await;
 
     let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
-    let err = Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+    let err = Secondary::connect_addr(a.tcp_addr(), cfg.clone())
         .await
         .expect_err("the node has no free slot");
     let NetError::CacheMode(nodes) = err else {
@@ -516,10 +512,10 @@ async fn udp_heartbeat_is_not_reflected_and_node_addrs_are_ignored() {
         "an announcement went back to the sender of a heartbeat"
     );
     let addrs = [
-        (Ipv4Addr::new(8, 8, 8, 8), 6257),
-        (Ipv4Addr::new(8, 8, 4, 4), 6257),
-        (Ipv4Addr::new(9, 9, 9, 9), 6257),
-        (Ipv4Addr::new(1, 1, 1, 1), 6257),
+        SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 6257),
+        SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 6257),
+        SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 6257),
+        SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 6257),
     ];
     assert!(probe_silent(&sock, to, &UdpMessage::NodeAddrs(addrs), ms(200)).await);
     assert_eq!(n.status().known_nodes, 0);
@@ -543,7 +539,7 @@ async fn sessions_per_address_are_capped() {
     let (_s2, _e2) = login(&n, "bobby123", Vec::new()).await;
     let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
     assert!(
-        Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+        Secondary::connect_addr(n.tcp_addr(), cfg.clone())
             .await
             .is_err(),
         "a third session from the same address was admitted"
@@ -559,7 +555,7 @@ async fn blocklisted_addresses_are_refused() {
     let n = start_tuned(A_IP, "nodea", &[], limits(), None, |_| {}, Some(list)).await;
     let cfg = SecondaryConfig::new(RawString::new("alice123").unwrap());
     assert!(
-        Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+        Secondary::connect_addr(n.tcp_addr(), cfg.clone())
             .await
             .is_err(),
         "a blocklisted address got a session"
@@ -589,7 +585,7 @@ async fn remote_searches_are_rate_bounded() {
         None,
     )
     .await;
-    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    let a = start_with(A_IP, "nodea", &[rec(&b).await], limits(), None).await;
     for (n, other) in [(&a, B_IP), (&b, A_IP)] {
         n.wait_status(|s| s.links == [other], LONG)
             .await
@@ -598,10 +594,7 @@ async fn remote_searches_are_rate_bounded() {
     let (_sb, _eb) = login(&b, "bobby123", vec![entry("Music\\Blue Song.mp3", 1000)]).await;
     let (sa, _ea) = login(&a, "alice123", Vec::new()).await;
     tokio::time::sleep(ms(300)).await;
-    let opts = SearchOptions {
-        timeout: ms(800),
-        ..SearchOptions::default()
-    };
+    let opts = SearchOptions::new().timeout(ms(800));
     let mut stream = sa.search("blue song", opts).unwrap();
     assert!(
         timeout(Duration::from_secs(3), stream.next())
@@ -628,7 +621,7 @@ async fn local_browse_returns_every_file() {
     cfg.port = 7000;
     cfg.index_batch = 500;
     cfg.index_interval = ms(5);
-    let (s, _events) = Secondary::connect_addr(SocketAddr::V4(n.tcp_addr()), &cfg)
+    let (s, _events) = Secondary::connect_addr(n.tcp_addr(), cfg.clone())
         .await
         .unwrap();
     let me = user_on(&n, &s);
@@ -658,7 +651,7 @@ async fn cache_mode_answer_is_closed_without_a_reset() {
     let a = start_with(
         A_IP,
         "nodea",
-        &[b.record()],
+        &[rec(&b).await],
         SlotLimits::new(5, 1, 5, 5, 5),
         None,
     )
@@ -755,7 +748,7 @@ async fn link_to_a_silent_peer_stays_up() {
     let n = start_with(A_IP, "nodea", &[], limits(), None).await;
     let mut events = n.subscribe();
     let ConnectOutcome::Session(c) = conn::connect_tcp(
-        SocketAddr::V4(n.tcp_addr()),
+        n.tcp_addr(),
         HandshakePair::Primary,
         &HandshakeOptions::default(),
     )
@@ -816,8 +809,8 @@ async fn the_handle_lists_secondaries_links_and_nodes_and_can_kick() {
     .expect("the index arrives");
     assert_eq!(infos.len(), 1);
     let info = &infos[0];
-    assert_eq!(info.name, alice.info().user_name.to_string());
-    assert_eq!(info.addr, SocketAddr::new(A_IP.into(), 7000));
+    assert_eq!(info.name, alice.info().user_name);
+    assert_eq!(info.addr, SocketAddrV4::new(A_IP, 7000));
     assert_eq!(info.client_id, alice.info().client_id);
     assert!(info.index_bytes > 0);
     assert!(b.secondaries().await.unwrap().is_empty());
@@ -834,15 +827,18 @@ async fn the_handle_lists_secondaries_links_and_nodes_and_can_kick() {
     assert!(nodes.iter().any(|n| n.ip == A_IP), "{nodes:?}");
     assert!(b.known_nodes(0).await.unwrap().is_empty());
 
-    assert!(a.kick_secondary(&info.name).await.unwrap());
+    assert!(a.kick_secondary(info.name.0.as_bytes()).await.unwrap());
     next_event(&mut events, |e| match e {
-        Event::Disconnected(_) => Some(()),
+        SecondaryEvent::Disconnected(_) => Some(()),
         _ => None,
     })
     .await;
-    assert!(a.wait_status(|s| s.secondaries == 0, LONG).await.is_some());
+    assert!(a.wait_status(|s| s.secondaries == 0, LONG).await.is_ok());
     assert!(a.secondaries().await.unwrap().is_empty());
-    assert!(!a.kick_secondary(&info.name).await.unwrap(), "already gone");
+    assert!(
+        !a.kick_secondary(info.name.0.as_bytes()).await.unwrap(),
+        "already gone"
+    );
 
     a.shutdown().await;
     assert!(
@@ -855,7 +851,7 @@ async fn the_handle_lists_secondaries_links_and_nodes_and_can_kick() {
 #[tokio::test]
 async fn limits_can_be_changed_while_the_node_runs() {
     let b = start_with(B_IP, "nodeb", &[], limits(), None).await;
-    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    let a = start_with(A_IP, "nodea", &[rec(&b).await], limits(), None).await;
     assert_eq!(a.tuning().limits, limits());
     let (_first, _e1) = login(&a, "alice123", Vec::new()).await;
 
@@ -865,7 +861,7 @@ async fn limits_can_be_changed_while_the_node_runs() {
     assert_eq!(a.set_tuning(t).await.unwrap(), t);
     assert_eq!(a.tuning(), t, "the handle reads what is in force");
     let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
-    let err = Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+    let err = Secondary::connect_addr(a.tcp_addr(), cfg.clone())
         .await
         .expect_err("full");
     assert!(matches!(err, NetError::CacheMode(_)), "{err}");
@@ -878,7 +874,7 @@ async fn limits_can_be_changed_while_the_node_runs() {
     t.max_sessions_per_ip = 1;
     a.set_tuning(t).await.unwrap();
     assert!(
-        Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+        Secondary::connect_addr(a.tcp_addr(), cfg.clone())
             .await
             .is_err(),
         "one session from this address already"
@@ -938,4 +934,145 @@ async fn seed_datagrams_are_reported_and_counted() {
     assert_eq!(got, seed.map(|(_, k)| k));
     assert_eq!(n.metrics().seed_in, 3);
     n.shutdown().await;
+}
+
+// ---- lifetime, admission and the local user ----
+
+/// After `shutdown` the listening ports are free again: the accept and UDP tasks end with the
+/// node instead of outliving it.
+#[tokio::test]
+async fn shutdown_releases_the_ports() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let (tcp, udp) = (n.tcp_addr(), n.udp_addr());
+    n.shutdown().await;
+    n.stopped().await;
+    assert!(n.is_stopped());
+    let mut ok = false;
+    for _ in 0..50 {
+        if tokio::net::TcpListener::bind(tcp).await.is_ok() && UdpSocket::bind(udp).await.is_ok() {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(ms(20)).await;
+    }
+    assert!(ok, "ports {tcp} / {udp} still held after shutdown");
+}
+
+/// A node bound to a wildcard address has no public address yet, so it has no record to give
+/// away: the bind address is never reported as the own record.
+#[tokio::test]
+async fn record_is_none_while_the_own_address_is_unknown() {
+    let mut cfg = NodeConfig::new(RawString::new("wild").unwrap());
+    cfg.tcp_bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+    cfg.udp_bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+    cfg.timers = timers();
+    let n = PrimaryNode::builder(cfg).bind().await.unwrap().spawn();
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(n.record(), None);
+    n.shutdown().await;
+}
+
+/// Idle connections that never send a key block exhaust only their own per-address allowance:
+/// a real login from the same address still succeeds once the idle ones are over the limit,
+/// and they are closed after the handshake timeout.
+#[tokio::test]
+async fn idle_sockets_do_not_block_logins() {
+    let n = start_tuned(
+        A_IP,
+        "nodea",
+        &[],
+        limits(),
+        None,
+        |c| {
+            c.max_pending_connections_per_ip = 3;
+            c.timers.handshake = ms(300);
+        },
+        None,
+    )
+    .await;
+    let mut idle = Vec::new();
+    for _ in 0..6 {
+        idle.push(tokio::net::TcpStream::connect(n.tcp_addr()).await.unwrap());
+    }
+    // The pending ones are bounded, and the excess is closed at once.
+    tokio::time::sleep(ms(600)).await;
+    let (_s, _e) = login(&n, "alice123", Vec::new()).await;
+    assert_eq!(n.status().secondaries, 1);
+    drop(idle);
+    n.shutdown().await;
+}
+
+/// A blocklisted address is closed before it learns anything: no digit, no bytes.
+#[tokio::test]
+async fn blocklisted_connections_get_nothing() {
+    use tokio::io::AsyncReadExt;
+    let list = Blocklist::parse(b"test:127.0.0.1-127.0.0.2\n");
+    let n = start_tuned(A_IP, "nodea", &[], limits(), None, |_| {}, Some(list)).await;
+    let mut s = tokio::net::TcpStream::connect(n.tcp_addr()).await.unwrap();
+    let mut buf = [0u8; 16];
+    let got = timeout(LONG, s.read(&mut buf))
+        .await
+        .expect("closed in time");
+    assert!(
+        matches!(got, Ok(0) | Err(_)),
+        "bytes from a blocked address: {got:?}"
+    );
+    n.shutdown().await;
+}
+
+/// The node's own user is a normal session: it shares, searches across the mesh and a second
+/// one is refused while the first is attached.
+#[tokio::test]
+async fn local_user_shares_searches_and_is_unique() {
+    use wpnp_primary::Error as NodeError;
+    let (a, b) = mesh().await;
+    let (_sb, _eb) = login(&b, "bobby123", vec![entry("Music\\Blue Song.mp3", 1000)]).await;
+    let (local, _events) = a.local_user().await.unwrap();
+    assert!(matches!(
+        a.local_user().await,
+        Err(NodeError::LocalUserInUse)
+    ));
+    tokio::time::sleep(ms(300)).await;
+    let mut stream = local
+        .search(
+            "blue song",
+            SearchOptions::new().timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+    let r = timeout(LONG, stream.next())
+        .await
+        .expect("no result in time")
+        .expect("search ended without a result");
+    assert_eq!(r.file.path.as_bytes(), b"Music\\Blue Song.mp3");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// `kick_secondary` takes raw bytes; a name nobody has is simply not found.
+#[tokio::test]
+async fn kick_secondary_takes_raw_bytes() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    assert!(!n.kick_secondary(b"\xff\xfe_1").await.unwrap());
+    n.shutdown().await;
+}
+
+/// A `0x038E` of the wrong length is dropped silently: the session stays up and usable.
+#[tokio::test]
+async fn malformed_rename_queued_keeps_the_session() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let (s, _e) = login(&n, "alice123", Vec::new()).await;
+    for payload in [vec![], vec![b'x'], b"alice_1\0\x7f\0\0\x01".to_vec()] {
+        s.send_frame(Frame::new(0x038E, payload)).unwrap();
+    }
+    tokio::time::sleep(ms(200)).await;
+    assert!(!s.is_closed());
+    assert_eq!(n.status().secondaries, 1);
+    // Still served: a search is accepted and no error comes back.
+    s.search("anything", SearchOptions::new()).unwrap();
+    n.shutdown().await;
+}
+
+#[test]
+fn seed_divisor_starts_at_36000() {
+    assert_eq!(NodeConfig::default().seed_divisor, 36_000);
 }

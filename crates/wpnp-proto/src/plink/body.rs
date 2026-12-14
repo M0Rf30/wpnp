@@ -21,7 +21,7 @@ pub const HASH_SEARCH_LEN: usize = 19;
 /// Keyword search frame, letter `'S'` (reachable requester) or `'T'` (firewalled), §10.1.
 ///
 /// [`Payload::decode`] / [`Payload::encode`] work on the whole payload including the letter.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct KeywordSearchFrame {
     /// `true` for `'T'`: the requesting secondary's port is closed.
     pub firewalled: bool,
@@ -38,9 +38,10 @@ pub struct KeywordSearchFrame {
 impl Payload for KeywordSearchFrame {
     /// Fails for another letter and for strings above 400 bytes. A missing second string reads
     /// as empty. [`Payload::encode`] copies each string only if it is non-empty (§10.1 step 3), so
-    /// the usual frame has no second NUL; a frame with an empty first and a non-empty second
-    /// string cannot be told from one with only a first string.
-    fn decode(payload: &[u8]) -> Result<Self> {
+    /// the usual frame has no second NUL; it refuses an empty `keywords`, because a frame with an
+    /// empty first and a non-empty second string cannot be told from one with only a first
+    /// string, and a frame with neither is dropped by every primary.
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("KeywordSearchFrame", payload);
         let firewalled = match r.u8("letter")? {
             b'S' => false,
@@ -95,6 +96,13 @@ impl Payload for KeywordSearchFrame {
             self.second.len(),
             MAX_SEARCH_STRING,
         )?;
+        if self.keywords.is_empty() {
+            return Err(Error::Invalid {
+                msg: "KeywordSearchFrame",
+                field: "keywords",
+                reason: "empty: a frame without strings is dropped (§10.1) and a lone second string would read back as the keywords",
+            });
+        }
         dst.put_u8(if self.firewalled { b'T' } else { b'S' });
         dst.put_u8(self.min_line_type.to_u8());
         dst.put_u8(self.media.to_u8());
@@ -110,7 +118,7 @@ impl Payload for KeywordSearchFrame {
 }
 
 /// Hash search frame, letter `'U'` (reachable requester) or `'V'` (firewalled), §10.1.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct HashSearchFrame {
     /// `true` for `'V'`.
     pub firewalled: bool,
@@ -124,7 +132,7 @@ pub struct HashSearchFrame {
 
 impl Payload for HashSearchFrame {
     /// Requires exactly 19 bytes.
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         if payload.len() != HASH_SEARCH_LEN {
             return Err(Error::BadLength {
                 msg: "HashSearchFrame",
@@ -165,7 +173,8 @@ impl Payload for HashSearchFrame {
 }
 
 /// A P-frame payload by type letter (§6.1).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum PBody {
     /// `'N'`: heartbeat and channel query (exactly one byte).
     Heartbeat,
@@ -178,17 +187,16 @@ pub enum PBody {
     /// `'U'` / `'V'`.
     HashSearch(HashSearchFrame),
     /// Any other letter, or a known letter with an unexpected length: relayed unchanged, no local
-    /// action.
+    /// action. The letter is the first byte of the payload ([`PBody::letter`]).
     Other {
-        /// The letter.
-        letter: u8,
-        /// The whole payload including the letter.
+        /// The whole payload including the letter; must not be empty.
         payload: Bytes,
     },
 }
 
 impl PBody {
-    /// The type letter.
+    /// The type letter (0 for an [`PBody::Other`] built with an empty payload, which
+    /// [`encode`](Payload::encode) refuses).
     #[must_use]
     pub fn letter(&self) -> u8 {
         match self {
@@ -209,7 +217,7 @@ impl PBody {
                     b'U'
                 }
             }
-            Self::Other { letter, .. } => *letter,
+            Self::Other { payload } => payload.first().copied().unwrap_or(0),
         }
     }
 }
@@ -217,7 +225,7 @@ impl PBody {
 impl Payload for PBody {
     /// Fails for an empty payload and for search frames that do not parse; everything else is
     /// accepted (unknown letters become [`PBody::Other`]).
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let Some(&letter) = payload.first() else {
             return Err(Error::Truncated {
                 msg: "PBody",
@@ -225,8 +233,7 @@ impl Payload for PBody {
             });
         };
         let other = || Self::Other {
-            letter,
-            payload: Bytes::copy_from_slice(payload),
+            payload: payload.clone(),
         };
         Ok(match letter {
             b'N' if payload.len() == 1 => Self::Heartbeat,
@@ -236,8 +243,8 @@ impl Payload for PBody {
                 records.truncate(MAX_NODE_LIST);
                 Self::NodeList(records)
             }
-            b'S' | b'T' => Self::KeywordSearch(KeywordSearchFrame::decode(payload)?),
-            b'U' | b'V' => Self::HashSearch(HashSearchFrame::decode(payload)?),
+            b'S' | b'T' => Self::KeywordSearch(KeywordSearchFrame::decode_bytes(payload)?),
+            b'U' | b'V' => Self::HashSearch(HashSearchFrame::decode_bytes(payload)?),
             _ => other(),
         })
     }
@@ -253,7 +260,16 @@ impl Payload for PBody {
             }
             Self::KeywordSearch(k) => k.encode(dst)?,
             Self::HashSearch(h) => h.encode(dst)?,
-            Self::Other { payload, .. } => dst.put_slice(payload),
+            Self::Other { payload } => {
+                if payload.is_empty() {
+                    return Err(Error::Invalid {
+                        msg: "PBody",
+                        field: "payload",
+                        reason: "an opaque body needs at least its letter",
+                    });
+                }
+                dst.put_slice(payload);
+            }
         }
         Ok(())
     }
@@ -273,14 +289,11 @@ mod tests {
     fn bodies_round_trip() {
         round(&PBody::Heartbeat);
         round(&PBody::Keepalive);
-        round(&PBody::NodeList(vec![NodeRecord {
-            ip: Ipv4Addr::new(1, 2, 3, 4),
-            udp_port: 6257,
-            tcp_port: 6699,
-            c1: 1,
-            c2: 2,
-            age_s: 9,
-        }]));
+        let mut rec = NodeRecord::new(Ipv4Addr::new(1, 2, 3, 4), 6257, 6699);
+        rec.spare_primary = 1;
+        rec.spare_secondary = 2;
+        rec.age_s = 9;
+        round(&PBody::NodeList(vec![rec]));
         round(&PBody::KeywordSearch(KeywordSearchFrame {
             firewalled: true,
             min_line_type: LineType::Cable,
@@ -295,7 +308,6 @@ mod tests {
             digest: [7; 16],
         }));
         round(&PBody::Other {
-            letter: b'Q',
             payload: Bytes::from_static(b"Qxyz"),
         });
     }
@@ -310,6 +322,39 @@ mod tests {
     }
 
     #[test]
+    fn keyword_encode_refuses_what_cannot_round_trip() {
+        let mut frame = KeywordSearchFrame {
+            firewalled: false,
+            min_line_type: LineType::Unknown,
+            media: MediaCode::Any,
+            keywords: RawString::default(),
+            second: RawString::default(),
+        };
+        let mut dst = BytesMut::new();
+        assert!(frame.encode(&mut dst).is_err());
+        // A lone second string would be read back as the keywords.
+        frame.second = RawString::new("x").unwrap();
+        assert!(frame.encode(&mut dst).is_err());
+        assert!(dst.is_empty());
+        frame.keywords = RawString::new("k").unwrap();
+        frame.encode(&mut dst).unwrap();
+        assert_eq!(KeywordSearchFrame::decode(&dst).unwrap(), frame);
+    }
+
+    #[test]
+    fn opaque_body_keeps_its_letter() {
+        let p = PBody::decode(b"Qxyz").unwrap();
+        assert_eq!(p.letter(), b'Q');
+        assert!(
+            PBody::Other {
+                payload: Bytes::new()
+            }
+            .to_bytes()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn missing_second_string_is_empty() {
         let PBody::KeywordSearch(k) = PBody::decode(b"S\x00\x00abc\x00").unwrap() else {
             panic!("not a keyword search");
@@ -319,9 +364,7 @@ mod tests {
 
     #[test]
     fn odd_heartbeat_length_is_opaque() {
-        assert!(matches!(
-            PBody::decode(b"Nx").unwrap(),
-            PBody::Other { letter: b'N', .. }
-        ));
+        assert!(matches!(PBody::decode(b"Nx").unwrap(), PBody::Other { .. }));
+        assert_eq!(PBody::decode(b"Nx").unwrap().letter(), b'N');
     }
 }

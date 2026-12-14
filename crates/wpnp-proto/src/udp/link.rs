@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Token, expect_exact, expect_letter, expect_min};
 use crate::Payload;
@@ -14,7 +14,8 @@ use crate::wire::{Reader, put_ipv4};
 /// written exactly like this, ignored on receive.
 pub const CONSTANTS: (u16, u16) = (0x1940, 0x0001);
 
-/// Most records a `D`/`E` sender adds (§7.1: the original stops at 109 bytes).
+/// Most records a `D`/`E` sender adds (§7.1: the original stops at 109 bytes). Advisory: the
+/// encoders write the records they are given and the decoders accept any count that fits.
 pub const MAX_NODES: usize = 10;
 
 /// `'A'` — probe, I→R, 11 bytes (§7.1).
@@ -34,7 +35,7 @@ pub struct LinkProbe {
 }
 
 impl Payload for LinkProbe {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_exact("LinkProbe", p, 11)?;
         let mut r = Reader::new("LinkProbe", p);
         expect_letter("LinkProbe", r.u8("type")?, b'A')?;
@@ -72,7 +73,7 @@ pub struct LegacyProbe {
 }
 
 impl Payload for LegacyProbe {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_exact("LegacyProbe", p, 12)?;
         let mut r = Reader::new("LegacyProbe", p);
         expect_letter("LegacyProbe", r.u8("type")?, b'5')?;
@@ -116,15 +117,22 @@ impl LinkChallenge {
     }
 }
 
-impl Payload for LinkChallenge {
-    fn decode(p: &[u8]) -> Result<Self> {
+impl LinkChallenge {
+    /// Decode with another type letter (the legacy `'2'` has this layout).
+    pub(super) fn decode_letter(p: &Bytes, letter: u8) -> Result<Self> {
         expect_exact("LinkChallenge", p, 13)?;
         let mut r = Reader::new("LinkChallenge", p);
-        expect_letter("LinkChallenge", r.u8("type")?, b'B')?;
+        expect_letter("LinkChallenge", r.u8("type")?, letter)?;
         Ok(Self {
             echo: r.array("echo")?,
             token: r.array("token")?,
         })
+    }
+}
+
+impl Payload for LinkChallenge {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
+        Self::decode_letter(p, b'B')
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
@@ -142,14 +150,21 @@ pub struct LinkConfirm {
     pub echo: [u8; 12],
 }
 
-impl Payload for LinkConfirm {
-    fn decode(p: &[u8]) -> Result<Self> {
+impl LinkConfirm {
+    /// Decode with another type letter (the legacy `'3'` has this layout).
+    pub(super) fn decode_letter(p: &Bytes, letter: u8) -> Result<Self> {
         expect_exact("LinkConfirm", p, 13)?;
         let mut r = Reader::new("LinkConfirm", p);
-        expect_letter("LinkConfirm", r.u8("type")?, b'C')?;
+        expect_letter("LinkConfirm", r.u8("type")?, letter)?;
         Ok(Self {
             echo: r.array("echo")?,
         })
+    }
+}
+
+impl Payload for LinkConfirm {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
+        Self::decode_letter(p, b'C')
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
@@ -170,11 +185,12 @@ pub struct LinkNoSlot {
     pub nodes: Vec<NodeRecord>,
 }
 
-impl Payload for LinkNoSlot {
-    fn decode(p: &[u8]) -> Result<Self> {
+impl LinkNoSlot {
+    /// Decode with another type letter (the legacy `'4'` has this layout).
+    pub(super) fn decode_letter(p: &Bytes, letter: u8) -> Result<Self> {
         expect_min("LinkNoSlot", p, 21)?;
         let mut r = Reader::new("LinkNoSlot", p);
-        expect_letter("LinkNoSlot", r.u8("type")?, b'D')?;
+        expect_letter("LinkNoSlot", r.u8("type")?, letter)?;
         let echo = r.array("echo")?;
         let your_ip = r.ipv4("your ip")?;
         let _constants = r.bytes(4, "constants")?;
@@ -183,6 +199,12 @@ impl Payload for LinkNoSlot {
             your_ip,
             nodes: NodeRecord::decode_list(r.rest()),
         })
+    }
+}
+
+impl Payload for LinkNoSlot {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
+        Self::decode_letter(p, b'D')
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
@@ -212,7 +234,7 @@ pub struct LinkConnect {
 }
 
 impl Payload for LinkConnect {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("LinkConnect", p, 23)?;
         let mut r = Reader::new("LinkConnect", p);
         expect_letter("LinkConnect", r.u8("type")?, b'E')?;

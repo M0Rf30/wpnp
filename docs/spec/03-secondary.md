@@ -80,7 +80,9 @@ cipher state is never reset) carrying packets back to back:
   that the last field *ends inside* the payload; bytes after it are ignored. This holds for the
   messages checked: P→S `0x177A`, `0x138A`, `0x1BC6`/`0x1BD0` and S→P `0x1389`. A message
   with fixed-length fields demands the exact length instead: S→P `0x03E9` (`n + 5`), `0x0FA1` (`n + 35`),
-  `0x1772` (24), and P→S `0x0460` (2); `0x03A1` takes `⌊length/12⌋` records. A sender MUST send every
+  `0x1772` (24), S→P `0x038E` (`n + 7`: the string with its NUL, 4 IP bytes, 2 port bytes; a payload of any
+  other length is dropped **silently**, the connection stays open), and P→S `0x0460` (2); `0x03A1` takes
+  `⌊length/12⌋` records. A sender MUST send every
   message at exactly the length given in its table (no padding); a receiver SHOULD ignore trailing
   bytes on the tolerant messages and SHOULD NOT reject them on the others of this file, because
   those were not individually checked (**UNVERIFIED** for them).
@@ -285,7 +287,9 @@ should send `0x038D` only when it intends to send `0x038E` later (live-verified:
 | n+1 | 4 | bytes | IP | IPv4 of the secondary's primary, network order |
 | n+5 | 2 | u16le | UDP port | UDP port of that primary |
 
-Payload length MUST be `n + 7` and ≤ 96. The primary then rewrites the queued entries of that user
+Payload length MUST be exactly `n + 7` and ≤ 96, and `n` ≤ 61: a longer payload (trailing bytes included) is
+ignored without reply (VERIFIED against the original primary's parser; unlike the tolerant messages of §3, this is an
+exact-length message). The primary then rewrites the queued entries of that user
 (previously announced name → new name). Not exercised live (**UNVERIFIED**).
 
 ### 7.7 Keepalive and idle handling
@@ -350,10 +354,11 @@ an empty keyword string is pointless and may be dropped.
 Limits the primary applies to one secondary connection (original primary code; the cap numbers
 for results are in `04-primary.md` §10.2):
 
-- **Throttle.** The primary keeps 50 timestamped slots per connection, each holding a checksum of the
+- **Throttle.** The primary keeps **10** timestamped slots per connection, each holding a checksum of the
   query bytes (the strings, XOR-folded into 32 bits). A search is **silently dropped** when no slot
   is older than 60 s, or when the same checksum already sits in 4 slots younger than 60 s. So: at
-  most 50 searches per minute in total and at most 4 identical queries per minute. Both `0x1771`
+  most 10 searches per minute in total and at most 4 identical queries per minute (VERIFIED against the
+  original primary's limiter; an earlier draft of this file said 50, which was wrong). Both `0x1771`
   and `0x1772` pass through this check.
 - **Active searches.** Only 8 searches per connection are tracked at a time (the table is keyed by
   the search ID you sent). When a 9th search arrives the whole table is emptied and restarted, so
@@ -374,8 +379,8 @@ vector `search-keyword-1771`: `02 00 00 00 | 00 00 00 00 | 6c 69 6e 75 78 00 | 0
 Reaction: the primary searches its own index, forwards the search to other primaries (see
 `04-primary.md`; in that forwarding the search is marked "secondary can accept connections" or not,
 depending on whether the `0x03E9` port was nonzero) and sends results as they arrive as `0x177A`
-(§8.5). The primary limits query rate per secondary (rate limiting seen in the original primary,
-exact limit **UNVERIFIED**); do not send more than a handful of searches per minute.
+(§8.5). The primary limits query rate per secondary (10 per 60 s, see the throttle rule above); a client MUST NOT send
+more than 10 searches in any 60 s window, or the excess is lost without notice.
 There is **no end-of-search message**: results simply stop; searches in the original client time out
 on the client side, in practice after about 15–20 s. Live: results arrived between 0.5 s and 7 s
 after the query. The primary discards queued remote queries older than 16 s.

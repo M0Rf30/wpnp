@@ -26,7 +26,11 @@ tokio-util = { workspace = true, features = ["codec"], optional = true }
 
 [dev-dependencies]
 hex.workspace = true
+proptest = "1.12.0"
 serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

@@ -22,7 +22,7 @@ use super::store::{hash_password, verify_password};
 use super::zlib::{ZlibReader, ZlibWriter};
 use super::{Shared, UserId};
 use crate::Error;
-use crate::proto::{ClientMsg, Frame, LinkMsg, NapCodec, Text, link_digest, ty};
+use crate::proto::{ClientMsg, LinkMsg, NapCodec, NapFrame, NapText, link_digest, ty};
 
 type Reader = FramedRead<OwnedReadHalf, NapCodec>;
 type Writer = FramedWrite<OwnedWriteHalf, NapCodec>;
@@ -43,14 +43,14 @@ impl Drop for Slot {
     }
 }
 
-fn error_frame(text: &str) -> Frame {
-    Frame::new(ty::ERROR, bytes::Bytes::copy_from_slice(text.as_bytes()))
+fn error_frame(text: &str) -> NapFrame {
+    NapFrame::new(ty::ERROR, bytes::Bytes::copy_from_slice(text.as_bytes()))
 }
 
 /// Write one frame; oversized frames are skipped, I/O failures end the connection.
 async fn write_frame<W: AsyncWrite + Unpin>(
     w: &mut FramedWrite<W, NapCodec>,
-    f: Frame,
+    f: NapFrame,
     limit: Duration,
 ) -> bool {
     matches!(
@@ -59,8 +59,50 @@ async fn write_frame<W: AsyncWrite + Unpin>(
     )
 }
 
-/// Password hashing needs a lot of memory each: only a few run at once.
+/// Password hashing needs a lot of memory each: only a few run at once, in the whole process.
 static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Run a password hash or check on a blocking thread, outside the state lock and under the
+/// process-wide [`HASHING`] limit. `None` when no slot came free within `wait` or the job
+/// panicked.
+async fn hashed<T: Send + 'static>(
+    wait: Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let _slot = timeout(wait, HASHING.acquire()).await.ok()?.ok()?;
+    tokio::task::spawn_blocking(job).await.ok()
+}
+
+/// The hash a `701`, `753` or `10200` of `id` needs, computed before the state lock is taken.
+async fn prehash(shared: &Arc<Shared>, id: UserId, f: &NapFrame) -> Option<String> {
+    let (password, wait) = {
+        let core = shared.lock();
+        (core.password_to_hash(id, f)?, core.cfg.login_timeout)
+    };
+    hashed(wait, move || hash_password(&password)).await
+}
+
+/// The check a link `LOGIN` needs, computed before the state lock is taken: the account hash
+/// it was checked against and the verdict.
+async fn link_verdict(shared: &Arc<Shared>, f: &NapFrame) -> Option<(String, bool)> {
+    let (password, hash, wait) = {
+        let core = shared.lock();
+        let (password, hash) = core.link_login_check(f)?;
+        (password, hash, core.cfg.login_timeout)
+    };
+    let stored = hash.clone();
+    let ok = hashed(wait, move || verify_password(&password, &stored)).await?;
+    Some((hash, ok))
+}
+
+/// The hash of a `701` flooded by a peer, computed before the state lock is taken.
+async fn link_prehash(shared: &Arc<Shared>, f: &NapFrame) -> Option<String> {
+    let (password, wait) = {
+        let core = shared.lock();
+        (core.link_password_to_hash(f)?, core.cfg.login_timeout)
+    };
+    hashed(wait, move || hash_password(&password)).await
+}
 
 fn nonce() -> String {
     let n: u64 = rand::rng().random();
@@ -71,7 +113,7 @@ fn nonce() -> String {
 pub(super) async fn run(
     shared: Arc<Shared>,
     listener: TcpListener,
-    mut dial_rx: mpsc::UnboundedReceiver<DialRequest>,
+    mut dial_rx: mpsc::Receiver<DialRequest>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut conns: JoinSet<()> = JoinSet::new();
@@ -144,6 +186,9 @@ fn accept(
         let per_ip = core.ips.get(&ip).map_or(0, |s| s.conns);
         if core.shutting_down {
             Err("server is shutting down".to_owned())
+        } else if ip.is_ipv6() {
+            // the protocol numbers addresses with 32 bits (07 §1.3)
+            Err("Only IPv4 clients are supported".to_owned())
         } else if let Some(b) = core.bans.ip_banned(&ip, now) {
             Err(if b.reason.is_empty() {
                 "You are banned from this server".to_owned()
@@ -238,7 +283,13 @@ async fn connection(
                 }
             }
             ty::VERSION_CHECK => {
-                if !write_frame(&mut writer, Frame::empty(ty::VERSION_CHECK), write_timeout).await {
+                if !write_frame(
+                    &mut writer,
+                    NapFrame::empty(ty::VERSION_CHECK),
+                    write_timeout,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -254,16 +305,16 @@ async fn connection(
 
 struct Session {
     id: UserId,
-    rx: mpsc::Receiver<Frame>,
+    rx: mpsc::Receiver<NapFrame>,
 }
 
 /// Run the two checks around the (slow) password hash outside the state lock.
 async fn login(
     shared: &Arc<Shared>,
-    f: &Frame,
+    f: &NapFrame,
     ip: IpAddr,
     src_port: u16,
-) -> Result<Session, Vec<Frame>> {
+) -> Result<Session, Vec<NapFrame>> {
     let (login, email) = match ClientMsg::decode(f.ty, &f.payload) {
         Ok(ClientMsg::Login(l)) => (l, None),
         Ok(ClientMsg::NewUser(n)) => (n.login, Some(n.email.to_string_lossy().into_owned())),
@@ -288,14 +339,17 @@ async fn login(
         peer: ip,
         src_port,
     };
-    let account = shared.lock().login_precheck(&req)?;
+    let (account, wait) = {
+        let mut core = shared.lock();
+        (core.login_precheck(&req)?, core.cfg.login_timeout)
+    };
+    let busy = || vec![error_frame("server busy, try again")];
     let settled = match account {
         Some(acc) => {
             let pw = req.password.clone();
-            let _slot = HASHING.acquire().await;
-            let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &acc.pass_hash))
+            let ok = hashed(wait, move || verify_password(&pw, &acc.pass_hash))
                 .await
-                .unwrap_or(false);
+                .ok_or_else(busy)?;
             if !ok {
                 shared.lock().note_bad_login(ip);
                 return Err(vec![error_frame("Invalid Password")]);
@@ -304,10 +358,9 @@ async fn login(
         }
         None if shared.lock().may_register(&req) => {
             let pw = req.password.clone();
-            let _slot = HASHING.acquire().await;
-            let hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+            let hash = hashed(wait, move || hash_password(&pw))
                 .await
-                .map_err(|_| vec![error_frame("internal error")])?;
+                .ok_or_else(busy)?;
             Settled::Register(hash)
         }
         None => Settled::Transient,
@@ -348,8 +401,12 @@ async fn session_loop(
             } => paused = None,
             inbound = reader.next(), if paused.is_none() => match inbound {
                 Some(Ok(f)) => {
+                    // argon2 runs off the lock: other users keep being served meanwhile
+                    let hash = prehash(&shared, s.id, &f).await;
                     let mut core = shared.lock();
+                    core.prehashed = hash;
                     core.client_frame(s.id, f);
+                    core.prehashed = None;
                     paused = core.take_flood_pause(s.id);
                 }
                 _ => break,
@@ -386,7 +443,7 @@ async fn resolve_matches(addr: &str, ip: IpAddr) -> bool {
     }
 }
 
-async fn read_frame(r: &mut Reader, limit: Duration) -> Option<Frame> {
+async fn read_frame(r: &mut Reader, limit: Duration) -> Option<NapFrame> {
     match timeout(limit, r.next()).await {
         Ok(Some(Ok(f))) => Some(f),
         _ => None,
@@ -408,7 +465,7 @@ async fn accept_link(
     shared: Arc<Shared>,
     mut reader: Reader,
     mut writer: Writer,
-    hello: Frame,
+    hello: NapFrame,
     ip: IpAddr,
     stop: watch::Receiver<bool>,
 ) {
@@ -447,12 +504,12 @@ async fn accept_link(
     );
     let out = [
         LinkMsg::Hello {
-            name: Text::from(my_name.as_str()),
-            nonce: Text::from(mine.as_str()),
+            name: NapText::from(my_name.as_str()),
+            nonce: NapText::from(mine.as_str()),
             compression: my_level,
         }
         .encode(),
-        LinkMsg::Digest(Text::from(digest)).encode(),
+        LinkMsg::Digest(NapText::from(digest)).encode(),
     ];
     for f in out {
         if !write_frame(&mut writer, f, limit).await {
@@ -506,8 +563,8 @@ async fn dial(shared: Arc<Shared>, peer: PeerConfig, stop: watch::Receiver<bool>
         (core.cfg.name.clone(), core.cfg.link_compression, nonce())
     };
     let hello = LinkMsg::Hello {
-        name: Text::from(my_name.as_str()),
-        nonce: Text::from(mine.as_str()),
+        name: NapText::from(my_name.as_str()),
+        nonce: NapText::from(mine.as_str()),
         compression: my_level,
     }
     .encode();
@@ -551,7 +608,7 @@ async fn dial(shared: Arc<Shared>, peer: PeerConfig, stop: watch::Receiver<bool>
     );
     if !write_frame(
         &mut writer,
-        LinkMsg::Digest(Text::from(digest)).encode(),
+        LinkMsg::Digest(NapText::from(digest)).encode(),
         limit,
     )
     .await
@@ -570,7 +627,7 @@ async fn dial(shared: Arc<Shared>, peer: PeerConfig, stop: watch::Receiver<bool>
     .await;
 }
 
-type Registered = (super::LinkId, mpsc::Receiver<Frame>, Duration);
+type Registered = (super::LinkId, mpsc::Receiver<NapFrame>, Duration);
 
 fn register_link(
     shared: &Arc<Shared>,
@@ -638,8 +695,14 @@ async fn run_link(
             },
             inbound = reader.next() => match inbound {
                 Some(Ok(f)) => {
+                    let verdict = link_verdict(&shared, &f).await;
+                    let hash = link_prehash(&shared, &f).await;
                     let mut core = shared.lock();
+                    core.link_verdict = verdict;
+                    core.prehashed = hash;
                     core.link_frame(id, f);
+                    core.link_verdict = None;
+                    core.prehashed = None;
                     core.flush_doomed();
                 }
                 Some(Err(_)) => {

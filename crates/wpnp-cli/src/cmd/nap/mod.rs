@@ -5,15 +5,16 @@ mod get;
 mod search;
 mod share;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use opennap::Error as NapError;
 use opennap::client::{
-    Client, ClientConfig, DataServer, Disconnect, Event, Events, TransferEvent, WhoisReply,
+    DataServer, NapClient, NapClientConfig, NapDisconnect, NapEvent, NapEvents, NapTransferEvent,
+    NapWhoisReply,
 };
-use opennap::proto::{LinkSpeed, ShareFile, Stats, Text};
+use opennap::proto::{LinkSpeed, NapShareFile, NapText, Stats};
 use rand::RngExt;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, lookup_host};
@@ -39,8 +40,8 @@ const MAX_REFUSALS: u32 = 5;
 /// Where and as whom to log in. Kept for reconnecting.
 pub struct Login {
     pub server: String,
-    pub addrs: Vec<SocketAddr>,
-    pub cfg: ClientConfig,
+    pub addrs: Vec<SocketAddrV4>,
+    pub cfg: NapClientConfig,
     /// The data side that outlives the sessions of a long run (`share`); otherwise each
     /// session owns its own.
     pub data: Option<DataServer>,
@@ -58,12 +59,17 @@ impl Login {
         share: Option<ShareIndex>,
     ) -> Result<Self> {
         let (host, port) = split_host_port(&a.server, DEFAULT_SERVER_PORT)?;
-        let addrs: Vec<SocketAddr> = lookup_host((host.as_str(), port))
+        // the protocol numbers addresses with 32 bits: IPv4 only
+        let addrs: Vec<SocketAddrV4> = lookup_host((host.as_str(), port))
             .await
             .with_context(|| format!("cannot resolve `{host}`"))?
+            .filter_map(|a| match a {
+                std::net::SocketAddr::V4(a) => Some(a),
+                std::net::SocketAddr::V6(_) => None,
+            })
             .collect();
         if addrs.is_empty() {
-            bail!("`{host}` has no address");
+            bail!("`{host}` has no IPv4 address");
         }
 
         let o = &a.opts;
@@ -83,11 +89,11 @@ impl Login {
                 })
                 .or_else(|| s.nap.password.clone()),
         };
-        let mut cfg = ClientConfig::new(Text::from(wire_text(&nick)));
+        let mut cfg = NapClientConfig::new(NapText::from(wire_text(&nick)));
         // Without a password the library invents one for every login, and a server that
         // registered the nick at the first login would refuse the next. One password for the
         // whole run keeps the reconnects of a long run working.
-        cfg.password = Text::from(match &password {
+        cfg.password = NapText::from(match &password {
             Some(p) => wire_text(p),
             None => rand::rng()
                 .sample_iter(rand::distr::Alphanumeric)
@@ -106,7 +112,7 @@ impl Login {
                 .clone()
                 .or_else(|| s.nap.email.clone())
                 .unwrap_or_else(|| format!("{nick}@wpnp.invalid"));
-            cfg.register_email = Some(Text::from(wire_text(&email)));
+            cfg.register_email = Some(NapText::from(wire_text(&email)));
         }
         let mut data_port = o.data_port.or(s.nap.data_port).unwrap_or(default_port);
         if probe && data_port != 0 && TcpListener::bind(("0.0.0.0", data_port)).await.is_err() {
@@ -114,7 +120,7 @@ impl Login {
             data_port = 0;
         }
         if data_port != 0 {
-            cfg.listen = Some(SocketAddr::from(([0, 0, 0, 0], data_port)));
+            cfg.listen = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, data_port));
         }
         cfg.share = share;
         Ok(Self {
@@ -139,31 +145,32 @@ impl Login {
 /// What the server said while the session came up.
 #[derive(Default)]
 pub struct Hello {
-    pub motd: Vec<Text>,
+    pub motd: Vec<NapText>,
     pub stats: Option<Stats>,
     /// Events that are none of the above (a private message can arrive this early).
-    pub pending: Vec<Event>,
+    pub pending: Vec<NapEvent>,
 }
 
 /// A logged-in session with what the server said at the start.
 pub struct Conn {
-    pub client: Client,
-    pub events: Events,
+    pub client: NapClient,
+    pub events: NapEvents,
     pub hello: Hello,
 }
 
 /// A sentence for the end of a session.
-pub fn lost_reason(d: &Disconnect) -> String {
+pub fn lost_reason(d: &NapDisconnect) -> String {
     match d {
-        Disconnect::Shutdown => "the session was closed".to_owned(),
-        Disconnect::PeerClosed => "the server closed the connection".to_owned(),
-        Disconnect::Error(e) => e.to_string(),
+        NapDisconnect::Shutdown => "the session was closed".to_owned(),
+        NapDisconnect::PeerClosed => "the server closed the connection".to_owned(),
+        NapDisconnect::Error(e) => e.to_string(),
+        _ => "the session ended".to_owned(),
     }
 }
 
 /// Read the events that follow a login: the MOTD and the first statistics (which mark the
 /// session as ready), then whatever comes in the next moment.
-async fn hello(events: &mut Events) -> Result<Hello> {
+async fn hello(events: &mut NapEvents) -> Result<Hello> {
     const SETTLE: Duration = Duration::from_millis(300);
     let mut h = Hello::default();
     let mut limit = Instant::now() + Duration::from_secs(5);
@@ -171,13 +178,13 @@ async fn hello(events: &mut Events) -> Result<Hello> {
     while let Ok(next) = timeout_at(limit, events.recv()).await {
         match next {
             None => bail!("the server closed the connection"),
-            Some(Event::Ready(st)) => {
+            Some(NapEvent::Ready(st)) => {
                 h.stats = Some(st);
                 ready = true;
             }
-            Some(Event::Motd(line)) => h.motd.push(line),
-            Some(Event::Stats(st)) => h.stats = Some(st),
-            Some(Event::Disconnected(d)) => bail!("{}", lost_reason(&d)),
+            Some(NapEvent::Motd(line)) => h.motd.push(line),
+            Some(NapEvent::Stats(st)) => h.stats = Some(st),
+            Some(NapEvent::Disconnected(d)) => bail!("{}", lost_reason(&d)),
             Some(other) => h.pending.push(other),
         }
         if ready {
@@ -188,12 +195,12 @@ async fn hello(events: &mut Events) -> Result<Hello> {
 }
 
 /// Log in at the first address that accepts.
-async fn login(l: &Login) -> Result<(Client, Events)> {
+async fn login(l: &Login) -> Result<(NapClient, NapEvents)> {
     let mut last = None;
     for &addr in &l.addrs {
         let attempt = match &l.data {
-            Some(data) => Client::connect_addr_with(addr, l.cfg.clone(), data).await,
-            None => Client::connect_addr(addr, l.cfg.clone()).await,
+            Some(data) => NapClient::connect_addr_with(addr, l.cfg.clone(), data).await,
+            None => NapClient::connect_addr(addr, l.cfg.clone()).await,
         };
         match attempt {
             Ok(v) => return Ok(v),
@@ -306,7 +313,7 @@ async fn stats(l: &Login) -> Result<()> {
         conn.client.request_stats()?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while let Ok(Some(ev)) = timeout_at(deadline, conn.events.recv()).await {
-            if let Event::Stats(st) = ev {
+            if let NapEvent::Stats(st) = ev {
                 stats = Some(st);
                 break;
             }
@@ -323,7 +330,7 @@ async fn stats(l: &Login) -> Result<()> {
 // ---- browse, whois ----
 
 /// A share line as JSON.
-pub fn file_json(f: &ShareFile) -> Value {
+pub fn file_json(f: &NapShareFile) -> Value {
     json!({
         "path": clean(&f.path),
         "hash": clean(&f.md5),
@@ -336,7 +343,7 @@ pub fn file_json(f: &ShareFile) -> Value {
 
 async fn browse(l: &Login, a: &crate::cli::NapBrowseArgs) -> Result<()> {
     let conn = open(l).await?;
-    let nick = Text::from(wire_text(&a.user));
+    let nick = NapText::from(wire_text(&a.user));
     let listing = if a.direct {
         conn.client.browse_direct(nick).await
     } else {
@@ -370,11 +377,11 @@ async fn whois(l: &Login, a: &NapWhoisArgs) -> Result<()> {
     let conn = open(l).await?;
     let reply = conn
         .client
-        .whois(Text::from(wire_text(&a.user)))
+        .whois(NapText::from(wire_text(&a.user)))
         .await
         .with_context(|| format!("whois {} failed", a.user))?;
     match reply {
-        WhoisReply::Online(w) => {
+        NapWhoisReply::Online(w) => {
             println!("nick:      {}", clean(&w.nick));
             println!("level:     {}", w.level);
             println!(
@@ -391,7 +398,7 @@ async fn whois(l: &Login, a: &NapWhoisArgs) -> Result<()> {
             let channels: Vec<String> = w.channels.iter().map(clean).collect();
             println!("channels:  {}", channels.join(" "));
         }
-        WhoisReply::Offline {
+        NapWhoisReply::Offline {
             nick,
             level,
             last_seen,
@@ -405,6 +412,7 @@ async fn whois(l: &Login, a: &NapWhoisArgs) -> Result<()> {
                 clean(&nick)
             );
         }
+        _ => println!("the server sent a reply this version does not know"),
     }
     conn.client.shutdown().await;
     Ok(())
@@ -420,16 +428,18 @@ async fn pm(s: &Settings, l: &Login, a: &NapPmArgs) -> Result<()> {
         bail!("a user and a text are required");
     };
     let mut conn = open(l).await?;
-    conn.client
-        .send_pm(Text::from(wire_text(user)), Text::from(wire_text(&text)))?;
+    conn.client.send_pm(
+        NapText::from(wire_text(user)),
+        NapText::from(wire_text(&text)),
+    )?;
     // A refusal (unknown user, ignored, muzzled) comes back as a notice.
     let deadline = Instant::now() + Duration::from_millis(800);
     while let Ok(Some(ev)) = timeout_at(deadline, conn.events.recv()).await {
         match ev {
-            Event::Notice(t) | Event::ServerError(t) => {
+            NapEvent::Notice(t) | NapEvent::ServerError(t) => {
                 bail!("message to {user} not delivered: {}", clean(&t));
             }
-            Event::Disconnected(d) => bail!("{}", lost_reason(&d)),
+            NapEvent::Disconnected(d) => bail!("{}", lost_reason(&d)),
             _ => {}
         }
     }
@@ -440,7 +450,7 @@ async fn pm(s: &Settings, l: &Login, a: &NapPmArgs) -> Result<()> {
     Ok(())
 }
 
-fn print_pm(from: &Text, text: &Text) {
+fn print_pm(from: &NapText, text: &NapText) {
     println!("{} <{}> {}", ts(), clean(from), clean(text));
 }
 
@@ -449,7 +459,7 @@ async fn listen(s: &Settings, l: &Login) -> Result<()> {
     let mut conn = open(l).await?;
     println!("{} listening as {}", ts(), clean(&conn.client.info().nick));
     for ev in std::mem::take(&mut conn.hello.pending) {
-        if let Event::PrivateMessage { from, text } = ev {
+        if let NapEvent::PrivateMessage { from, text } = ev {
             print_pm(&from, &text);
         }
     }
@@ -463,8 +473,8 @@ async fn listen(s: &Settings, l: &Login) -> Result<()> {
                     return Ok(());
                 }
                 ev = conn.events.recv() => match ev {
-                    Some(Event::PrivateMessage { from, text }) => print_pm(&from, &text),
-                    Some(Event::Disconnected(d)) => break lost_reason(&d),
+                    Some(NapEvent::PrivateMessage { from, text }) => print_pm(&from, &text),
+                    Some(NapEvent::Disconnected(d)) => break lost_reason(&d),
                     None => break "the session ended".to_owned(),
                     Some(_) => {}
                 },
@@ -477,7 +487,7 @@ async fn listen(s: &Settings, l: &Login) -> Result<()> {
                 println!("{} reconnected as {}", ts(), clean(&new.client.info().nick));
                 conn = new;
                 for ev in std::mem::take(&mut conn.hello.pending) {
-                    if let Event::PrivateMessage { from, text } = ev {
+                    if let NapEvent::PrivateMessage { from, text } = ev {
                         print_pm(&from, &text);
                     }
                 }
@@ -491,10 +501,10 @@ async fn listen(s: &Settings, l: &Login) -> Result<()> {
 // ---- shared output ----
 
 /// A transfer event as one timestamped line.
-pub fn print_transfer(ev: &TransferEvent) {
+pub fn print_transfer(ev: &NapTransferEvent) {
     let t = ts();
     match ev {
-        TransferEvent::DownloadStarted {
+        NapTransferEvent::DownloadStarted {
             id,
             nick,
             path,
@@ -507,7 +517,7 @@ pub fn print_transfer(ev: &TransferEvent) {
             human_size(*offset),
             human_size(*size)
         ),
-        TransferEvent::DownloadDone {
+        NapTransferEvent::DownloadDone {
             id,
             nick,
             path,
@@ -518,7 +528,7 @@ pub fn print_transfer(ev: &TransferEvent) {
             clean(path),
             dest.display()
         ),
-        TransferEvent::DownloadFailed {
+        NapTransferEvent::DownloadFailed {
             id,
             nick,
             path,
@@ -528,7 +538,7 @@ pub fn print_transfer(ev: &TransferEvent) {
             clean(nick),
             clean(path)
         ),
-        TransferEvent::UploadStarted {
+        NapTransferEvent::UploadStarted {
             id,
             nick,
             path,
@@ -541,7 +551,7 @@ pub fn print_transfer(ev: &TransferEvent) {
             human_size(*offset),
             human_size(*size)
         ),
-        TransferEvent::UploadDone {
+        NapTransferEvent::UploadDone {
             id,
             nick,
             path,
@@ -552,7 +562,7 @@ pub fn print_transfer(ev: &TransferEvent) {
             clean(path),
             human_size(*bytes)
         ),
-        TransferEvent::UploadFailed {
+        NapTransferEvent::UploadFailed {
             id,
             nick,
             path,
@@ -562,12 +572,12 @@ pub fn print_transfer(ev: &TransferEvent) {
             clean(nick),
             clean(path)
         ),
-        TransferEvent::UploadRefused { nick, path, reason } => println!(
+        NapTransferEvent::UploadRefused { nick, path, reason } => println!(
             "{t} upload {} {}: refused ({reason})",
             clean(nick),
             clean(path)
         ),
-        TransferEvent::QueueLimit { nick, path, limit } => println!(
+        NapTransferEvent::QueueLimit { nick, path, limit } => println!(
             "{t} download {} {}: the uploader allows {limit} at a time",
             clean(nick),
             clean(path)

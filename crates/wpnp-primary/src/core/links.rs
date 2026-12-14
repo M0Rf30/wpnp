@@ -9,7 +9,7 @@ use wpnp_proto::plink::{self, PBody, PFrame};
 
 use super::search::{hash_query, keyword_query};
 use super::{Admission, Core, LinkId, Msg};
-use crate::events::{Metrics, NodeEvent};
+use crate::events::{NodeEvent, NodeMetrics};
 use crate::net;
 use crate::queue::LinkQueue;
 use crate::session::WindowCounter;
@@ -100,7 +100,7 @@ impl Core {
                 new_origins: WindowCounter::default(),
             },
         );
-        tokio::spawn(net::connect_link(
+        self.tasks.spawn(net::connect_link(
             id,
             target,
             self.env.bound_ip,
@@ -186,7 +186,11 @@ impl Core {
                 } else {
                     l.started
                 });
-                if l.established && age > t.link_idle {
+                if l.established && now.saturating_duration_since(l.last_rx) > t.link_rx_silence {
+                    // Our own keepalives keep the write side busy: a peer that never answers
+                    // must still go.
+                    Some((l.id, "silent"))
+                } else if l.established && age > t.link_idle {
                     Some((l.id, "idle"))
                 } else if !l.established && age > t.link_connect {
                     Some((l.id, "connect timeout"))
@@ -240,7 +244,7 @@ impl Core {
             self.fetching = true;
             self.next_fetch = now + t.cache_refetch;
             let tx = self.tx.clone();
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let records = cache.fetch_nodes().await.unwrap_or_default();
                 let _ = tx.send(Msg::Nodes(records)).await;
             });
@@ -304,7 +308,7 @@ impl Core {
 
     pub(super) fn on_pframe(&mut self, id: LinkId, frame: &PFrame, now: Instant) {
         let m = self.metrics();
-        Metrics::inc(&m.frames_in);
+        NodeMetrics::inc(&m.frames_in);
         let Some(link) = self.links.get_mut(&id) else {
             return;
         };
@@ -314,7 +318,7 @@ impl Core {
 
         // 1. A node may only introduce frames it created; loops back to the origin end here.
         if (h.hop == 0 && h.origin != peer) || Some(h.origin) == self.own_ip {
-            Metrics::inc(&self.metrics().frames_dropped);
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
         // 1b. Origins that cannot be nodes, or are blocklisted, are forged or unwanted; and a link
@@ -333,12 +337,12 @@ impl Core {
                 }));
         if !admitted {
             debug!(origin = %h.origin, "frame from an unacceptable origin dropped");
-            Metrics::inc(&self.metrics().frames_dropped);
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
         // 2. The peer evidently has a frame we still hold for it.
         if queue.remove_waiting(&h.identity()) {
-            Metrics::inc(&self.metrics().frames_dropped);
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
         // 3./4. Duplicate and rate test.
@@ -354,7 +358,7 @@ impl Core {
             .dup_check(touch, h.sequence, frame.dup_checksum(), now)
         {
             trace!(origin = %h.origin, seq = h.sequence, "duplicate frame");
-            Metrics::inc(&self.metrics().frames_dropped);
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
         // 5. Refresh the origin's entry.
@@ -379,7 +383,7 @@ impl Core {
             sent |= l.send(index, relayed.clone());
         }
         if sent {
-            Metrics::inc(&self.metrics().frames_relayed);
+            NodeMetrics::inc(&self.metrics().frames_relayed);
         }
     }
 

@@ -17,7 +17,8 @@ use std::time::Duration;
 use common::{Fake, LIMIT, Shares, connect, connect_with, content, event, lo, t};
 use opennap::Error;
 use opennap::client::{
-    Client, ClientConfig, DataServer, DownloadRequest, Event, Events, TransferEvent,
+    DataServer, NapClient, NapClientConfig, NapDownloadRequest, NapEvent, NapEvents,
+    NapTransferEvent,
 };
 use opennap::proto::{ClientMsg, FileOffer, LinkSpeed, NickPath, ServerMsg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,14 +28,14 @@ use wpnp_share::names::part_path;
 const MD5: &str = "00000000000000000000000000000000";
 
 struct Peer {
-    client: Client,
-    events: Events,
+    client: NapClient,
+    events: NapEvents,
     srv: Fake,
 }
 
 /// A peer that shares `shares` and (when `listen`) accepts data connections.
 async fn peer(nick: &str, shares: Option<&Shares>, listen: bool) -> Peer {
-    let mut cfg = ClientConfig::new(nick).password("x");
+    let mut cfg = NapClientConfig::new(nick).password("x");
     if listen {
         cfg = cfg.listen(lo());
     }
@@ -54,7 +55,7 @@ async fn peer(nick: &str, shares: Option<&Shares>, listen: bool) -> Peer {
     }
 }
 
-fn offer(nick: &str, port: u16, path: &opennap::proto::Text) -> FileOffer {
+fn offer(nick: &str, port: u16, path: &opennap::proto::NapText) -> FileOffer {
     FileOffer {
         nick: t(nick),
         ip: Ipv4Addr::LOCALHOST,
@@ -65,14 +66,14 @@ fn offer(nick: &str, port: u16, path: &opennap::proto::Text) -> FileOffer {
     }
 }
 
-fn np(nick: &str, path: &opennap::proto::Text) -> NickPath {
+fn np(nick: &str, path: &opennap::proto::NapText) -> NickPath {
     NickPath {
         nick: t(nick),
         path: path.clone(),
     }
 }
 
-fn up(nick: &str, path: &opennap::proto::Text) -> ServerMsg {
+fn up(nick: &str, path: &opennap::proto::NapText) -> ServerMsg {
     ServerMsg::UploadRequest {
         nick: t(nick),
         path: path.clone(),
@@ -92,7 +93,7 @@ async fn get_download_between_two_clients() {
 
     let dl = alice
         .client
-        .download(DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
+        .download(NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
         .expect("download");
     assert_eq!(
         alice.srv.recv().await,
@@ -130,12 +131,12 @@ async fn get_download_between_two_clients() {
     assert_eq!(bob.srv.recv().await, ClientMsg::UploadEnd);
 
     event(&mut alice.events, |e| match e {
-        Event::Transfer(TransferEvent::DownloadDone { .. }) => Some(()),
+        NapEvent::Transfer(NapTransferEvent::DownloadDone { .. }) => Some(()),
         _ => None,
     })
     .await;
     let bytes = event(&mut bob.events, |e| match e {
-        Event::Transfer(TransferEvent::UploadDone { bytes, .. }) => Some(bytes),
+        NapEvent::Transfer(NapTransferEvent::UploadDone { bytes, .. }) => Some(bytes),
         _ => None,
     })
     .await;
@@ -153,7 +154,7 @@ async fn unknown_size_download_reads_the_size_greedily() {
     let dest = shares.scratch("blob.mp3");
     let dl = alice
         .client
-        .download(DownloadRequest::new("bob", path.clone(), &dest))
+        .download(NapDownloadRequest::new("bob", path.clone(), &dest))
         .expect("download");
     let _ = alice.srv.recv().await;
     bob.srv.send(up("alice", &path)).await;
@@ -187,7 +188,7 @@ async fn push_download_from_a_firewalled_uploader_resumes_a_partial_file() {
 
     let dl = alice
         .client
-        .download(DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
+        .download(NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
         .expect("download");
     assert_eq!(
         alice.srv.recv().await,
@@ -231,13 +232,63 @@ async fn push_download_from_a_firewalled_uploader_resumes_a_partial_file() {
 }
 
 #[tokio::test]
+async fn a_partial_file_that_does_not_match_the_uploaders_data_is_removed() {
+    let data = content(400_000, b"12345");
+    let shares = Shares::new(&[("pushed.mp3", &data)]).await;
+    let mut bob = peer("bob", Some(&shares), false).await;
+    let mut alice = peer("alice", None, true).await;
+    let path = Shares::wire("pushed.mp3");
+    let dest = shares.scratch("pushed.mp3");
+    // the part file came from another version of the file: the 4096 bytes before its end are not
+    // the ones the uploader sends again (07 §9.4)
+    std::fs::write(part_path(&dest), vec![0xAA; 150_000]).expect("partial file");
+
+    let dl = alice
+        .client
+        .download(NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
+        .expect("download");
+    assert_eq!(
+        alice.srv.recv().await,
+        ClientMsg::DownloadRequest(np("bob", &path))
+    );
+    bob.srv.send(up("alice", &path)).await;
+    assert_eq!(
+        bob.srv.recv().await,
+        ClientMsg::UploadAccept(np("alice", &path))
+    );
+    alice
+        .srv
+        .send(ServerMsg::DownloadAck(offer("bob", 0, &path)))
+        .await;
+    assert_eq!(
+        alice.srv.recv().await,
+        ClientMsg::PushRequest(np("bob", &path))
+    );
+    bob.srv
+        .send(ServerMsg::Push(offer(
+            "alice",
+            alice.client.info().port,
+            &path,
+        )))
+        .await;
+
+    let err = tokio::time::timeout(LIMIT, dl.wait())
+        .await
+        .expect("finishes")
+        .expect_err("the data does not continue the part file");
+    assert!(err.to_string().contains("differs"), "{err}");
+    assert!(!part_path(&dest).exists(), "the part file was kept");
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
 async fn upload_requests_are_refused_or_limited() {
     let shares = Shares::new(&[
         ("a.mp3", &content(1000, b"a")),
         ("b.mp3", &content(2000, b"b")),
     ])
     .await;
-    let mut cfg = ClientConfig::new("bob")
+    let mut cfg = NapClientConfig::new("bob")
         .password("x")
         .listen(lo())
         .share(shares.index.clone());
@@ -254,7 +305,7 @@ async fn upload_requests_are_refused_or_limited() {
         ClientMsg::AcceptFailed(np("alice", &missing))
     );
     let reason = event(&mut events, |e| match e {
-        Event::Transfer(TransferEvent::UploadRefused { reason, .. }) => Some(reason),
+        NapEvent::Transfer(NapTransferEvent::UploadRefused { reason, .. }) => Some(reason),
         _ => None,
     })
     .await;
@@ -491,12 +542,12 @@ async fn refused_direct_browse_is_an_error() {
 
 async fn request(
     alice: &mut Peer,
-    path: &opennap::proto::Text,
+    path: &opennap::proto::NapText,
     dest: std::path::PathBuf,
 ) -> opennap::client::Download {
     let dl = alice
         .client
-        .download(DownloadRequest::new("bob", path.clone(), dest))
+        .download(NapDownloadRequest::new("bob", path.clone(), dest))
         .expect("download");
     assert_eq!(
         alice.srv.recv().await,
@@ -520,7 +571,7 @@ async fn download_failures_are_reported() {
     let err = dl.wait().await.expect_err("unavailable");
     assert!(matches!(err, Error::Refused(_)), "{err:?}");
     event(&mut alice.events, |e| match e {
-        Event::Transfer(TransferEvent::DownloadFailed { .. }) => Some(()),
+        NapEvent::Transfer(NapTransferEvent::DownloadFailed { .. }) => Some(()),
         _ => None,
     })
     .await;
@@ -578,11 +629,11 @@ async fn download_failures_are_reported() {
 
 #[tokio::test]
 async fn download_without_a_server_answer_times_out() {
-    let mut cfg = ClientConfig::new("alice").password("x");
+    let mut cfg = NapClientConfig::new("alice").password("x");
     cfg.offer_timeout = Duration::from_millis(300);
     let (client, _events, mut srv, _) = connect(cfg).await;
     let dl = client
-        .download(DownloadRequest::new(
+        .download(NapDownloadRequest::new(
             "bob",
             "C:\\x.mp3",
             std::env::temp_dir().join("opennap-never"),
@@ -601,7 +652,7 @@ async fn an_upload_survives_its_session_and_finishes_through_the_next_one() {
     // far more than the socket buffers hold, so the upload is still running when the session ends
     let data = content(16 << 20, b"ID3 survive");
     let shares = Shares::new(&[("big.mp3", &data)]).await;
-    let mut cfg = ClientConfig::new("bob").password("x").listen(lo());
+    let mut cfg = NapClientConfig::new("bob").password("x").listen(lo());
     cfg.data_idle_timeout = Duration::from_secs(20);
     let cfg = cfg.share(shares.index.clone());
     let server = DataServer::bind(cfg.clone()).await.expect("data server");
@@ -648,7 +699,7 @@ async fn an_upload_survives_its_session_and_finishes_through_the_next_one() {
     assert_eq!(&got[size.len()..], &data[..], "byte-identical");
     // the transfer started on the old session reports to the current one
     let bytes = event(&mut ev2, |e| match e {
-        Event::Transfer(TransferEvent::UploadDone { bytes, .. }) => Some(bytes),
+        NapEvent::Transfer(NapTransferEvent::UploadDone { bytes, .. }) => Some(bytes),
         _ => None,
     })
     .await;
@@ -714,7 +765,7 @@ async fn a_part_file_that_is_already_complete_finishes_without_a_request() {
     std::fs::write(part_path(&dest), &data).expect("part file");
     let dl = alice
         .client
-        .download(DownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
+        .download(NapDownloadRequest::new("bob", path.clone(), &dest).size(data.len() as u64))
         .expect("download");
     assert_eq!(
         alice.srv.recv().await,
@@ -763,7 +814,7 @@ async fn addresses_that_cannot_be_peers_are_not_dialled() {
 
 #[tokio::test]
 async fn inbound_data_connections_are_capped() {
-    let mut cfg = ClientConfig::new("bob").password("x").listen(lo());
+    let mut cfg = NapClientConfig::new("bob").password("x").listen(lo());
     cfg.max_data_connections = 2;
     let server = DataServer::bind(cfg).await.expect("data server");
     let port = server.port();
@@ -826,7 +877,7 @@ async fn a_refusal_notice_ends_the_waiting_download_at_once() {
             "{err:?}"
         );
         event(&mut alice.events, |e| match e {
-            Event::Transfer(TransferEvent::DownloadFailed { reason, .. }) => Some(reason),
+            NapEvent::Transfer(NapTransferEvent::DownloadFailed { reason, .. }) => Some(reason),
             _ => None,
         })
         .await;

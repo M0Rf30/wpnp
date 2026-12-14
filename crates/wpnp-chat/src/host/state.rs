@@ -4,7 +4,9 @@
 //! the user's bounded queue, and a full queue marks the user for removal (06-chat §9.1).
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
@@ -15,8 +17,8 @@ use wpnp_proto::chat::{
 use wpnp_proto::frame::Frame;
 use wpnp_proto::types::{RawString, UserName};
 
-use super::config::{Account, HostConfig};
-use super::{BanInfo, HostEvent, RejectReason, UserInfo};
+use super::config::{ChatAccount, HostConfig};
+use super::{ChatBan, ChatUserInfo, HostEvent, RejectReason};
 use crate::raw;
 
 /// Colour escape of a default system line (`03 08`, 06-chat §7).
@@ -33,6 +35,8 @@ pub(super) struct User {
     pub(super) level: u8,
     pub(super) legacy: bool,
     pub(super) muzzled: bool,
+    /// Set by `/watchcmds`: other users' command lines are echoed to this user.
+    pub(super) watching: bool,
     pub(super) tx: mpsc::Sender<Frame>,
     pub(super) flood: VecDeque<Instant>,
 }
@@ -68,7 +72,9 @@ pub(super) struct State {
     pub(super) overflow: Vec<u64>,
     /// Failed `/login` attempts per peer address: count and start of the counting window.
     pub(super) login_fails: HashMap<IpAddr, (u32, Instant)>,
-    pub(super) events: mpsc::UnboundedSender<HostEvent>,
+    pub(super) events: mpsc::Sender<HostEvent>,
+    /// Events dropped because the queue was full, reported by `HostEvents` as `Lagged`.
+    pub(super) dropped: Arc<AtomicU64>,
 }
 
 /// Frames of one message in its two wire forms, encoded on first use.
@@ -115,7 +121,11 @@ pub(super) fn system_text(text: &[u8]) -> RawString {
 }
 
 impl State {
-    pub(super) fn new(cfg: HostConfig, events: mpsc::UnboundedSender<HostEvent>) -> Self {
+    pub(super) fn new(
+        cfg: HostConfig,
+        events: mpsc::Sender<HostEvent>,
+        dropped: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             cfg,
             users: Vec::new(),
@@ -124,20 +134,19 @@ impl State {
             overflow: Vec::new(),
             login_fails: HashMap::new(),
             events,
+            dropped,
         }
     }
 
     pub(super) fn emit(&self, e: HostEvent) {
-        // No receiver is fine: events are optional.
-        let _ = self.events.send(e);
+        // No receiver is fine: events are optional. A full queue loses the newest event.
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.events.try_send(e) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn channel_name(&self) -> ChannelName {
-        ChannelName::new(
-            self.cfg.base.clone(),
-            *self.cfg.public_addr.ip(),
-            self.cfg.public_addr.port(),
-        )
+        ChannelName::new(self.cfg.base.clone(), self.cfg.public_addr)
     }
 
     pub(super) fn has_free_slot(&self) -> bool {
@@ -190,12 +199,12 @@ impl State {
     }
 
     /// The active bans, expired ones dropped.
-    pub(super) fn ban_list(&mut self) -> Vec<BanInfo> {
+    pub(super) fn ban_list(&mut self) -> Vec<ChatBan> {
         let now = Instant::now();
         self.bans.retain(|b| b.expires.is_none_or(|e| e > now));
         self.bans
             .iter()
-            .map(|b| BanInfo {
+            .map(|b| ChatBan {
                 ip: b.ip,
                 remaining: b.expires.map(|e| e.saturating_duration_since(now)),
             })
@@ -230,7 +239,7 @@ impl State {
     }
 
     /// Add a login account or replace the one with the same name.
-    pub(super) fn set_account(&mut self, acct: Account) {
+    pub(super) fn set_account(&mut self, acct: ChatAccount) {
         self.cfg.accounts.retain(|a| a.name != acct.name);
         self.cfg.accounts.push(acct);
         self.emit(HostEvent::AccountsChanged);
@@ -299,6 +308,28 @@ impl State {
         self.broadcast(&HostMessage::System(system_text(text.as_ref())));
     }
 
+    /// A `0xD2` line to everybody exactly as given (cut to `max` bytes, NUL replaced).
+    pub(super) fn say_raw(&mut self, text: &[u8], max: usize) {
+        let text = &text[..text.len().min(max)];
+        self.broadcast(&HostMessage::System(raw(text)));
+    }
+
+    /// A `0xC9` chat line from `name` to everybody, as a sender at the flag level: recipients at
+    /// or above `flag_viewer_level` get the flag byte. Colour escapes in `text` are kept.
+    pub(super) fn chat_as(&mut self, name: &[u8], text: &[u8]) {
+        let sender = raw(&name[..name.len().min(MAX_SENDER)]);
+        let text = raw(&text[..text.len().min(MAX_CHAT_TEXT)]);
+        let viewer = self.cfg.flag_viewer_level;
+        for flag in [false, true] {
+            let msg = HostMessage::Chat(ChatLine {
+                sender: sender.clone(),
+                text: text.clone(),
+                flag: flag.then_some(true),
+            });
+            self.deliver(&msg, |u| (u.level >= viewer) == flag);
+        }
+    }
+
     /// "You don't have permission to do that." as a `0xD3` prompt line (06-chat §5.14).
     pub(super) fn deny(&mut self, id: u64) {
         self.send_to(
@@ -326,8 +357,8 @@ impl State {
         Some(user)
     }
 
-    pub(super) fn info(u: &User) -> UserInfo {
-        UserInfo {
+    pub(super) fn info(u: &User) -> ChatUserInfo {
+        ChatUserInfo {
             entry: u.entry.clone(),
             peer: u.peer,
             level: u.level,
@@ -366,6 +397,11 @@ impl State {
         if !self.has_free_slot() {
             return Err(Rejection::Close(R::Full));
         }
+        if !ip.is_loopback()
+            && self.users.iter().filter(|u| u.peer == ip).count() >= self.cfg.max_per_ip
+        {
+            return Err(Rejection::Close(R::TooManyFromAddress));
+        }
         let level = if owner {
             OWNER_LEVEL
         } else {
@@ -380,14 +416,13 @@ impl State {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::channel(self.cfg.send_queue);
-        let entry = UserEntry {
-            name: login.name.clone(),
-            ip: login.ip,
-            port: login.port,
-            line_type: login.line_type,
-            files: login.files,
-            flags: self.flags_for(level),
-        };
+        let mut entry = UserEntry::new(
+            login.name.clone(),
+            SocketAddrV4::new(login.ip, login.port),
+            login.line_type,
+            login.files,
+        );
+        entry.flags = self.flags_for(level);
 
         // §4: 0x66, 0x68, topic, user list, MOTD; then 0x71 to everybody including the joiner.
         let mut initial = Vec::with_capacity(self.users.len() + self.cfg.motd.len() + 3);
@@ -429,6 +464,7 @@ impl State {
             legacy,
             muzzled: false,
             tx,
+            watching: false,
             flood: VecDeque::new(),
         });
         self.announce_join(&entry, ip);
@@ -489,14 +525,14 @@ impl State {
         }
         let old = self.users[idx].entry.key();
         let flags = self.users[idx].entry.flags;
-        self.users[idx].entry = UserEntry {
-            name: upd.name.clone(),
-            ip: upd.ip,
-            port: upd.port,
-            line_type: upd.line_type,
-            files: upd.files,
-            flags,
-        };
+        let mut entry = UserEntry::new(
+            upd.name.clone(),
+            SocketAddrV4::new(upd.ip, upd.port),
+            upd.line_type,
+            upd.files,
+        );
+        entry.flags = flags;
+        self.users[idx].entry = entry;
         self.announce_update(idx, old);
         true
     }

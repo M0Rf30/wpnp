@@ -16,10 +16,9 @@ use wpnp_net::conn::{
 use wpnp_proto::frame::Frame;
 
 fn opts_with(block: Option<KeyBlock>) -> HandshakeOptions {
-    HandshakeOptions {
-        local_block: block,
-        ..HandshakeOptions::default()
-    }
+    let mut opts = HandshakeOptions::default();
+    opts.local_block = block;
+    opts
 }
 
 /// Every `session_stream` vector: both cipher directions, both roles, on raw bytes.
@@ -43,18 +42,13 @@ async fn session_stream_vectors_both_roles() {
 
         for role in [Role::Connector, Role::Acceptor] {
             let (ours, mut wire) = duplex(4096);
-            let conn = Connection::new(
-                ours,
-                ConnInfo {
-                    role,
-                    pair,
-                    acceptor_block,
-                },
-            );
+            let conn =
+                Connection::new(ours, ConnInfo::new(role, pair, acceptor_block)).expect("keys");
             let (_, mut reader, mut writer) = conn.into_split();
             let (send_plain, send_cipher, recv_plain, recv_cipher) = match role {
                 Role::Connector => (&c2a_plain, &c2a_cipher, &a2c_plain, &a2c_cipher),
                 Role::Acceptor => (&a2c_plain, &a2c_cipher, &c2a_plain, &c2a_cipher),
+                _ => unreachable!("only two roles"),
             };
 
             writer.get_mut().write_all(send_plain).await.expect("write");
@@ -185,7 +179,7 @@ async fn live_capture_acceptor_handshake() {
 async fn round_trip_every_pair() {
     for pair in [
         HandshakePair::Secondary,
-        HandshakePair::Alt,
+        HandshakePair::Chat,
         HandshakePair::Primary,
     ] {
         let (a, b) = duplex(1 << 16);

@@ -37,6 +37,7 @@ fn invalid(msg: &'static str, field: &'static str, reason: &'static str) -> Erro
 
 /// How the data is requested (§4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Mode {
     /// Decimal start offset: the uploader sends raw bytes from there to the end of the file.
     Offset(u64),
@@ -245,6 +246,29 @@ pub fn size_text(size: u64) -> String {
     size.to_string()
 }
 
+/// How many bytes D reads as U's size text when it expects a file of `expected` bytes: exactly the
+/// number of digits of `expected` (§4.2). Never 0.
+#[must_use]
+pub fn size_text_len(expected: u64) -> usize {
+    // ilog10 of a non-zero value is the digit count minus one.
+    expected.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+/// Check the size text `received` against the size D `expected` (§4.2): it must be the decimal of
+/// that size, byte for byte, with nothing before or after it. A mismatch means D drops the
+/// connection.
+pub fn verify_size_text(received: &[u8], expected: u64) -> Result<()> {
+    if received == size_text(expected).as_bytes() {
+        Ok(())
+    } else {
+        Err(invalid(
+            "SizeText",
+            "size",
+            "differs from the expected size",
+        ))
+    }
+}
+
 /// One 8-byte range record (§4.2): `start` (first byte) and `end` (one past the last byte), both
 /// `u32le`. The downloader sends them as requests; the uploader sends one as the header of every
 /// answer.
@@ -258,6 +282,7 @@ pub struct RangeRecord {
 
 /// What an uploader does with a request record (§4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum RangeAction {
     /// `(0xFFFFFFFE, 0xFFFFFFFE)`: ignored.
     Ignore,

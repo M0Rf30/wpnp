@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use wpnp_net::secondary::{SearchOptions, SearchStream, Secondary};
+use wpnp_net::secondary::{SearchOptions, Secondary, SecondarySearchStream};
 use wpnp_proto::search::MediaCode;
 use wpnp_proto::secondary::SearchResult;
 use wpnp_proto::types::{LineType, SharedFile};
@@ -24,12 +24,11 @@ pub fn start(
     media: MediaCode,
     min_line_type: LineType,
     timeout: Duration,
-) -> Result<SearchStream> {
-    let opts = SearchOptions {
-        min_line_type,
-        media,
-        timeout,
-    };
+) -> Result<SecondarySearchStream> {
+    let opts = SearchOptions::new()
+        .min_line_type(min_line_type)
+        .media(media)
+        .timeout(timeout);
     if let Some(digest) = hash {
         return Ok(sec.search_hash(digest, opts)?);
     }

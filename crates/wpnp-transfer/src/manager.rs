@@ -3,7 +3,7 @@
 //!
 //! Wiring:
 //!
-//! * Session events: pass every [`Event`] of the session to
+//! * Session events: pass every [`SecondaryEvent`](wpnp_net::secondary::SecondaryEvent) of the session to
 //!   [`TransferManager::handle_event`] (or let [`spawn_event_pump`](TransferManager::spawn_event_pump)
 //!   do it); transfer messages are consumed, the rest is handed back.
 //! * Listener: [`serve`](TransferManager::serve) runs the accept loop with the port-sharing
@@ -12,18 +12,23 @@
 //! * [`download`](TransferManager::download) starts a download; [`rescan`](TransferManager::rescan)
 //!   refreshes the share index and tells the primary what changed.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use wpnp_net::listener::{ClassifyOptions, Incoming, classify};
-use wpnp_net::secondary::{Event, Events, Secondary};
+use wpnp_net::secondary::{
+    Secondary, SecondaryEvent as SessionEvent, SecondaryEvents as SessionEvents,
+};
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::{IndexAddFile, PrimaryMessage as SecondaryReply};
+use wpnp_proto::secondary::IndexAddFile;
+use wpnp_proto::session::FromPrimary;
+use wpnp_proto::transfer;
 use wpnp_proto::transfer::direct::SendRequest;
-use wpnp_proto::transfer::{self, PrimaryMessage};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
 use wpnp_share::share::{ScanDiff, ShareIndex};
 use wpnp_share::stream::{Duplex, LineError, read_line};
@@ -31,7 +36,7 @@ use wpnp_share::stream::{Duplex, LineError, read_line};
 use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadRequest};
 use crate::error::Result;
 use crate::event::{Direction, EventSink, ScanSummary, TransferEvent, TransferEvents};
-use crate::upload::{UploadConfig, UploadHub, UploadInfo};
+use crate::upload::{UploadConfig, UploadHub, UploadInfo, UploadPolicy};
 
 /// What the transfer code needs from the primary session. Implemented for
 /// [`Secondary`]; tests implement it with an in-process fake.
@@ -95,6 +100,7 @@ impl Signal for SwitchSignal {
 
 /// Configuration of the manager.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct TransferConfig {
     /// The TCP port peers connect to for transfers (the one given at login); 0 when this host
     /// cannot accept connections. With 0, firewalled downloads need the uploader to be reachable.
@@ -109,6 +115,13 @@ pub struct TransferConfig {
     pub tick_interval: Duration,
     /// How connections to the listener are classified.
     pub classify: ClassifyOptions,
+    /// Size of the event queue of [`TransferEvents`]; see there for what happens when it is full.
+    pub event_capacity: usize,
+    /// Connections [`serve`](TransferManager::serve) handles at the same time (from accept until
+    /// the transfer ends); further ones are closed at once.
+    pub max_connections: usize,
+    /// The same for one remote address. Loopback addresses are exempt.
+    pub max_connections_per_ip: usize,
 }
 
 impl Default for TransferConfig {
@@ -120,6 +133,9 @@ impl Default for TransferConfig {
             rescan_interval: None,
             tick_interval: Duration::from_secs(1),
             classify: ClassifyOptions::default(),
+            event_capacity: 1024,
+            max_connections: 512,
+            max_connections_per_ip: 8,
         }
     }
 }
@@ -131,7 +147,71 @@ struct Inner {
     signal: Arc<SwitchSignal>,
     events: EventSink,
     classify: ClassifyOptions,
+    request_timeout: Duration,
+    event_capacity: usize,
+    limits: Arc<ConnLimits>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// The cap on connections [`TransferManager::serve`] handles at once, in total and per address.
+struct ConnLimits {
+    total: Arc<Semaphore>,
+    per_ip: usize,
+    by_ip: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// A connection's place under the caps; dropping it frees the place.
+struct ConnPermit {
+    _total: OwnedSemaphorePermit,
+    counted: Option<IpAddr>,
+    limits: Arc<ConnLimits>,
+}
+
+impl ConnLimits {
+    fn new(total: usize, per_ip: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total: Arc::new(Semaphore::new(total.min(Semaphore::MAX_PERMITS))),
+            per_ip,
+            by_ip: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<ConnPermit> {
+        let total = Arc::clone(&self.total).try_acquire_owned().ok()?;
+        let counted = if ip.is_loopback() {
+            None
+        } else {
+            let mut by_ip = self.by_ip.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = by_ip.entry(ip).or_insert(0);
+            if *n >= self.per_ip {
+                return None;
+            }
+            *n += 1;
+            Some(ip)
+        };
+        Some(ConnPermit {
+            _total: total,
+            counted,
+            limits: Arc::clone(self),
+        })
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let Some(ip) = self.counted else { return };
+        let mut by_ip = self
+            .limits
+            .by_ip
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = by_ip.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                by_ip.remove(&ip);
+            }
+        }
+    }
 }
 
 /// Uploads, downloads and the share index of one session. A cheap handle: clones share the state.
@@ -204,8 +284,12 @@ impl TransferManager {
             rescan_interval,
             tick_interval,
             classify,
+            event_capacity,
+            max_connections,
+            max_connections_per_ip,
         } = cfg;
-        let (sink, events) = EventSink::channel();
+        let request_timeout = upload.request_timeout;
+        let (sink, events) = EventSink::channel(event_capacity);
         let uploads = UploadHub::new(
             upload,
             Arc::clone(&signal) as Arc<dyn Signal>,
@@ -226,6 +310,9 @@ impl TransferManager {
             signal,
             events: sink,
             classify,
+            request_timeout,
+            event_capacity,
+            limits: ConnLimits::new(max_connections, max_connections_per_ip),
             tasks: Mutex::new(Vec::new()),
         });
         let mgr = Self { inner };
@@ -286,7 +373,7 @@ impl TransferManager {
     /// forgot them with the session) and the slot text is published again.
     ///
     /// `local_name` is the user name the new primary assigned. Handle the old session's
-    /// [`Disconnected`](Event::Disconnected) event (through its event pump) before this call: it
+    /// [`Disconnected`](wpnp_net::secondary::SecondaryEvent::Disconnected) event (through its event pump) before this call: it
     /// ends the downloads still waiting for the old primary, and one that arrives later would end
     /// the downloads of the new session as well. The share index is not sent to the new primary
     /// here; a login carries it ([`Snapshot::index_entries`](wpnp_share::share::Snapshot::index_entries)).
@@ -309,6 +396,12 @@ impl TransferManager {
         self.inner.signal.set(None);
         self.inner.downloads.on_disconnect();
         self.inner.uploads.reset_session();
+    }
+
+    /// Replace the upload policy of [`UploadConfig::policy`] (`None` serves every request for a
+    /// shared file by the scheduler's rules). It applies to requests that arrive from now on.
+    pub fn set_upload_policy(&self, policy: Option<Arc<dyn UploadPolicy>>) {
+        self.inner.uploads.set_policy(policy);
     }
 
     /// The share index.
@@ -444,7 +537,8 @@ impl TransferManager {
             added: diff.added.len(),
             changed: diff.changed.len(),
             removed: diff.removed.len(),
-            skipped: diff.skipped,
+            skipped: diff.skipped_count(),
+            failed_dirs: diff.failed_dirs.len(),
             cache_hits: diff.cache_hits,
             total: self.inner.share.snapshot().len(),
         }));
@@ -454,36 +548,45 @@ impl TransferManager {
     /// Handle a transfer frame of the primary. `Ok(false)` when the frame is not a transfer
     /// message; an error when it is one but malformed.
     pub fn handle_frame(&self, frame: &Frame) -> Result<bool> {
-        let Some(msg) = PrimaryMessage::from_frame(frame)? else {
+        if !transfer::id::is_transfer(frame.id) {
             return Ok(false);
-        };
-        match msg {
-            PrimaryMessage::Failure(f) => self.inner.downloads.on_failure(&f),
-            PrimaryMessage::QueuePosition(p) => self.inner.downloads.on_position(&p),
-            PrimaryMessage::StartDownload(s) => self.inner.downloads.on_start(&s),
-            PrimaryMessage::UploadRequest(r) => self.inner.uploads.on_request(&r),
-            PrimaryMessage::Cancelled(c) => self.inner.uploads.on_cancel(&c),
-            PrimaryMessage::StartUpload(s) => self.inner.uploads.on_start_upload(s),
         }
-        Ok(true)
+        Ok(self.dispatch(&FromPrimary::from_frame(frame)?))
+    }
+
+    /// Act on a decoded message of the primary; false when it is not a transfer message.
+    fn dispatch(&self, msg: &FromPrimary) -> bool {
+        match msg {
+            FromPrimary::TransferFailure(f) => self.inner.downloads.on_failure(f),
+            FromPrimary::QueuePosition(p) => self.inner.downloads.on_position(p),
+            FromPrimary::StartDownload(s) => self.inner.downloads.on_start(s),
+            FromPrimary::UploadRequest(r) => self.inner.uploads.on_request(r),
+            FromPrimary::UploadCancelled(c) => self.inner.uploads.on_cancel(c),
+            FromPrimary::StartUpload(s) => self.inner.uploads.on_start_upload(s.clone()),
+            _ => return false,
+        }
+        true
     }
 
     /// Consume an event of the session if it concerns transfers; hand every other event back.
     /// A malformed transfer message is logged and dropped. The end of the session fails the
     /// downloads that still wait for the primary.
-    pub fn handle_event(&self, ev: Event) -> Option<Event> {
+    pub fn handle_event(&self, ev: SessionEvent) -> Option<SessionEvent> {
         match ev {
-            Event::Message(SecondaryReply::Unknown(frame))
-                if transfer::id::is_transfer(frame.id) =>
-            {
-                if let Err(e) = self.handle_frame(&frame) {
-                    tracing::warn!(id = frame.id, error = %e, "malformed transfer message");
+            SessionEvent::Message(msg) => {
+                if self.dispatch(&msg) {
+                    None
+                } else {
+                    match msg {
+                        // An ID of the transfer range that this version does not define.
+                        FromPrimary::Unknown(f) if transfer::id::is_transfer(f.id) => None,
+                        other => Some(SessionEvent::Message(other)),
+                    }
                 }
-                None
             }
-            Event::Disconnected(d) => {
+            SessionEvent::Disconnected(d) => {
                 self.inner.downloads.on_disconnect();
-                Some(Event::Disconnected(d))
+                Some(SessionEvent::Disconnected(d))
             }
             other => Some(other),
         }
@@ -491,16 +594,21 @@ impl TransferManager {
 
     /// Run [`handle_event`](Self::handle_event) over a session's events in a task and forward
     /// the events that are not about transfers.
+    ///
+    /// The forwarding queue holds [`TransferConfig::event_capacity`] events. The pump never waits
+    /// for the consumer (that would hold up the transfer messages behind it): an event that
+    /// finds the queue full is dropped, and the drop is logged. Read the receiver promptly, or
+    /// call [`handle_event`](Self::handle_event) yourself, which loses nothing.
     #[must_use]
-    pub fn spawn_event_pump(&self, mut events: Events) -> mpsc::UnboundedReceiver<Event> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn spawn_event_pump(&self, mut events: SessionEvents) -> mpsc::Receiver<SessionEvent> {
+        let (tx, rx) = mpsc::channel(self.inner.event_capacity.max(4));
         let mgr = self.clone();
         let h = tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
                 if let Some(rest) = mgr.handle_event(ev)
-                    && tx.send(rest).is_err()
+                    && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(rest)
                 {
-                    // Nobody listens to the remaining events; keep consuming transfer ones.
+                    tracing::warn!("event pump: the consumer is too slow, an event was dropped");
                 }
             }
         });
@@ -520,7 +628,7 @@ impl TransferManager {
                 None
             }
             Incoming::Send { mut stream, .. } => {
-                match read_line(&mut stream, Duration::from_secs(30), SendRequest::parse).await {
+                match read_line(&mut stream, self.inner.request_timeout, SendRequest::parse).await {
                     Ok(req) => self.inner.downloads.on_send(stream, &req),
                     Err(LineError::Invalid) => tracing::debug!("malformed SEND line"),
                     Err(LineError::Io(e)) => tracing::debug!(error = %e, "SEND: no request line"),
@@ -532,8 +640,13 @@ impl TransferManager {
     }
 
     /// Accept connections on `listener` until the manager is shut down. Connections that are
-    /// neither `GET` nor `SEND` are sent to `other`.
-    pub fn serve(&self, listener: TcpListener, other: mpsc::UnboundedSender<Incoming<TcpStream>>) {
+    /// neither `GET` nor `SEND` are sent to `other`; when that queue is full or closed the
+    /// connection is dropped.
+    ///
+    /// At most [`TransferConfig::max_connections`] connections are handled at once, and
+    /// [`TransferConfig::max_connections_per_ip`] per remote address (loopback exempt); the
+    /// excess is closed without a word.
+    pub fn serve(&self, listener: TcpListener, other: mpsc::Sender<Incoming<TcpStream>>) {
         let weak = Arc::downgrade(&self.inner);
         let opts = self.inner.classify;
         let h = tokio::spawn(async move {
@@ -547,14 +660,21 @@ impl TransferManager {
                     }
                 };
                 let Some(inner) = weak.upgrade() else { return };
+                let Some(permit) = inner.limits.admit(peer.ip()) else {
+                    tracing::debug!(%peer, "too many connections, closing");
+                    continue;
+                };
                 let mgr = Self { inner };
                 let other = other.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = sock.set_nodelay(true);
                     match classify(sock, &opts).await {
                         Ok(incoming) => {
-                            if let Some(rest) = mgr.handle_incoming(incoming).await {
-                                let _ = other.send(rest);
+                            if let Some(rest) = mgr.handle_incoming(incoming).await
+                                && other.try_send(rest).is_err()
+                            {
+                                tracing::debug!(%peer, "forwarding queue full or closed, connection dropped");
                             }
                         }
                         Err(e) => tracing::debug!(%peer, error = %e, "connection not classified"),
@@ -578,5 +698,39 @@ impl TransferManager {
         for t in tasks {
             t.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    const A: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    const B: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
+    #[test]
+    fn one_address_cannot_use_more_than_its_share_of_the_connections() {
+        let limits = ConnLimits::new(10, 2);
+        let a1 = limits.admit(A).expect("first");
+        let _a2 = limits.admit(A).expect("second");
+        assert!(limits.admit(A).is_none(), "third from the same address");
+        assert!(limits.admit(B).is_some(), "another address is not affected");
+        drop(a1);
+        assert!(
+            limits.admit(A).is_some(),
+            "a closed connection frees its place"
+        );
+    }
+
+    #[test]
+    fn the_total_cap_holds_and_loopback_is_exempt_from_the_per_address_one() {
+        let limits = ConnLimits::new(3, 1);
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let _a = limits.admit(lo).expect("loopback 1");
+        let _b = limits.admit(lo).expect("loopback 2: no per-address cap");
+        let _c = limits.admit(A).expect("remote");
+        assert!(limits.admit(B).is_none(), "total of 3 reached");
     }
 }

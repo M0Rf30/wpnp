@@ -7,7 +7,7 @@
 
 use std::net::Ipv4Addr;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::limits;
 use crate::Payload;
@@ -61,7 +61,7 @@ pub struct RequestFile {
 }
 
 impl Payload for RequestFile {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("RequestFile", payload);
         let (node, user, path) = read_triple(&mut r)?;
         let queue = r.u8("option")? != 0;
@@ -97,7 +97,7 @@ macro_rules! triple_message {
         }
 
         impl Payload for $name {
-            fn decode(payload: &[u8]) -> Result<Self> {
+            fn decode_bytes(payload: &Bytes) -> Result<Self> {
                 let mut r = Reader::new($label, payload);
                 let (node, user, path) = read_triple(&mut r)?;
                 let m = Self { node, user, path };
@@ -211,10 +211,11 @@ pub struct UploadRefused {
 }
 
 impl Payload for UploadRefused {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("UploadRefused", payload);
         let (node, user, path) = read_triple(&mut r)?;
-        let status = RefusalStatus(r.u32("status")?);
+        // Bits 24–31 are zero on the wire (§2.3); the encoder clears them, so the decoder does too.
+        let status = RefusalStatus(r.u32("status")? & 0x00FF_FFFF);
         let m = Self {
             node,
             user,
@@ -247,7 +248,7 @@ pub struct UploadQueued {
 }
 
 impl Payload for UploadQueued {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("UploadQueued", payload);
         let (node, user, path) = read_triple(&mut r)?;
         let position = r.u32("position")?;
@@ -271,6 +272,7 @@ impl Payload for UploadQueued {
 
 /// How D reads the status text of a [`TransferFailure`] (05-transfer §2.5).
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum FailureKind {
     /// The text starts with `Busy (`; `queue` is the integer after it, when there is one.
     Busy {
@@ -311,7 +313,7 @@ impl TransferFailure {
 }
 
 impl Payload for TransferFailure {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("TransferFailure", payload);
         let (node, user, path) = read_triple(&mut r)?;
         let status = r.cstr("status")?;
@@ -356,7 +358,7 @@ pub struct UploadRequest {
 }
 
 impl Payload for UploadRequest {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("UploadRequest", payload);
         let (node, user, path) = read_triple(&mut r)?;
         let line_type = LineType::from_u16(r.u16("line type")?);
@@ -408,7 +410,7 @@ impl StartTransfer {
 }
 
 impl Payload for StartTransfer {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("StartTransfer", payload);
         let local = UserName(r.cstr("local name")?);
         let (node, user, path) = read_triple(&mut r)?;
@@ -450,7 +452,7 @@ pub struct QueuePosition {
 }
 
 impl Payload for QueuePosition {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("QueuePosition", payload);
         let (node, user, path) = read_triple(&mut r)?;
         let position = r.u32("position")?;

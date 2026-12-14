@@ -32,13 +32,10 @@ pub struct ChannelName {
 }
 
 impl ChannelName {
-    /// A channel hosted at `ip:port`.
+    /// A channel hosted at `addr`.
     #[must_use]
-    pub fn new(base: RawString, ip: Ipv4Addr, port: u16) -> Self {
-        Self {
-            base,
-            addr: SocketAddrV4::new(ip, port),
-        }
+    pub fn new(base: RawString, addr: SocketAddrV4) -> Self {
+        Self { base, addr }
     }
 
     /// The full name `base_IIIIIIIIPPPP` (uppercase hex, 06-chat §1).
@@ -46,14 +43,18 @@ impl ChannelName {
     pub fn to_raw(&self) -> RawString {
         let mut v = Vec::with_capacity(self.base.len() + SUFFIX_LEN);
         v.extend_from_slice(self.base.as_bytes());
-        v.extend_from_slice(Self::suffix(*self.addr.ip(), self.addr.port()).as_bytes());
+        v.extend_from_slice(Self::suffix(self.addr).as_bytes());
         RawString::from_wire(&v)
     }
 
-    /// The `_IIIIIIIIPPPP` suffix for an address.
+    /// The `_IIIIIIIIPPPP` suffix for a host address.
     #[must_use]
-    pub fn suffix(ip: Ipv4Addr, port: u16) -> String {
-        format!("_{:08X}{:04X}", u32::from_le_bytes(ip.octets()), port)
+    pub fn suffix(addr: SocketAddrV4) -> String {
+        format!(
+            "_{:08X}{:04X}",
+            u32::from_le_bytes(addr.ip().octets()),
+            addr.port()
+        )
     }
 
     /// Split a full name into base and host address: the last 12 bytes are hex digits (either
@@ -80,8 +81,7 @@ impl ChannelName {
         let port = u16::from_str_radix(&s[8..], 16).map_err(|_| bad("bad port digits"))?;
         Ok(Self::new(
             RawString::new(&full[..split])?,
-            Ipv4Addr::from(ip.to_le_bytes()),
-            port,
+            SocketAddrV4::new(Ipv4Addr::from(ip.to_le_bytes()), port),
         ))
     }
 

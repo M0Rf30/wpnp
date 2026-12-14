@@ -286,8 +286,10 @@ carries the payload length.
 | 15 | 2 | u16le | payload length | n |
 | 17 | n | bytes | payload | first byte = **type letter** (ASCII `A`..`Z`, upper case) |
 
-The counter starts at 1000, increments per frame created, and when it would exceed 0x0F42400 it wraps
-back to 1000. Payload length is limited by buffer sizes; frames of ≥ 12 bytes total are processed, the
+The counter starts at 1000. A new frame takes the current counter value as its sequence (the top byte is then
+replaced by the random byte described above), after which the counter is incremented and, if it has become larger
+than 0x0F42400 (16 000 000), reset to 1000. So **0x0F42400 itself is a valid sequence and is sent**; the frame after it
+carries 1000 (VERIFIED against the original builder). Payload length is limited by buffer sizes; frames of ≥ 12 bytes total are processed, the
 original never built payloads above 0x400 bytes. Spare counts are the origin's current values (§2.2).
 
 Example (vector `pframe-heartbeat-n`): origin 5.6.7.8, UDP 6257, TCP 6699, counter 1000 with random
@@ -523,10 +525,17 @@ for interoperability, since A–E already bootstrap a node.
   | `'T'` | node → seed | `'T'` + the 12 token bytes of the `'S'` (echo ‖ token₂) + up to 1200 bytes of the node's own 12-byte records (§3.2, filter `any`) |
 
   A node sends `'Q'` to a seed or cache at most once per 15 minutes, and only with a random probability
-  per check. The reply must echo the sent token and carry a valid token₂ and is dropped otherwise. The
-  u32le at offset 13 is stored as the divisor of that probability only if it is at least 1801; smaller
-  values are ignored (unit and exact use **UNVERIFIED**: read from the node's code, never seen on the
-  wire). On `'R'` the exchange ends; on `'S'` the node answers with `'T'`, i.e. **the node uploads its list
+  per check: the node draws a random number on each periodic check and sends only when the draw modulo the
+  current **divisor** equals a fixed small value, so the chance per check is 1 / divisor. The initial
+  divisor is **36000** (VERIFIED in the original client; it is also reset to 36000 on some state resets, which
+  ones is UNVERIFIED, reason: several call sites not traced). The reply must echo the sent token and carry a
+  valid token₂ and is dropped otherwise. The u32le at offset 13 *replaces* the divisor only if it is at least
+  1801; a smaller value is ignored and the previous divisor stays in force (it does not become 1801). How often
+  the periodic check runs, and so the real time unit of the divisor, is **UNVERIFIED** (reason: the caller's timer was not
+  traced). The records in `'T'` are the node's **table** records only (the same serialiser as the node list
+  of §7.1: oldest-first table order, at most 100 records so that the payload stays within 1200 bytes, filter
+  `any`); the builder never adds a record describing the sending node, and a seed learns the sender from the UDP
+  source address (own record: MAY be omitted, VERIFIED omitted in the original). On `'R'` the exchange ends; on `'S'` the node answers with `'T'`, i.e. **the node uploads its list
   to the seed**; nothing in the original client answers `'T'` or `'Q'`. This is the only mechanism by
   which the original client gives addresses to a cache (`02-peer-cache.md` §1, §7).
 - **`'y'`** (3 bytes): `'y'` + u16le TCP port: tells R the sender's TCP port; R records it with spare
@@ -680,6 +689,15 @@ A secondary sends `0x1771` (keyword) or `0x1772` (hash) (`03-secondary.md` §8).
 5. Floods to all links (queue index 1).
 6. Also queues the same search against the primary's own file index (§10.2).
 
+Because an empty string is simply left out, a keyword frame whose payload carries a single string is
+indistinguishable on the wire from a query with keywords only: a receiver reads the first NUL-terminated string
+as the query. A request with an empty first string and a non-empty second string therefore reaches the other
+nodes as a keyword-only query whose keywords are the second string. The original receiver's use of an actual
+second string is **UNVERIFIED** (reason: the matcher entry was only followed for the first string; `03-secondary.md`
+§8.4 says the primary does not use the second string for ordinary searches). A sender SHOULD put the query text in
+the first string and leave the second empty; an encoder MAY refuse an empty first string; a decoder MUST accept
+frames with one or two strings.
+
 Vectors `pframe-keyword-search-s`, `pframe-hash-search-u`.
 
 ### 10.2 Receiving a search; the local search
@@ -702,7 +720,9 @@ match it against every local secondary's file index and the node's own shared fi
 Per-secondary limiting (applied when the secondary submits a search): the session keeps 10 slots
 `{time, key}`; the search is refused (dropped silently) if no slot is free (a slot is free if its time is
 older than 60 s) or if 4 or more slots with the same key were used in the last 60 s. The key is a
-checksum of the search text (**UNVERIFIED** exactly which value).
+checksum of the search text (**UNVERIFIED** exactly which value; reason: the folding routine was not isolated, only that the same text gives the same key).
+The slot count of 10 is VERIFIED (original primary code) and is the same limit as `03-secondary.md` §8.1; the secondary-facing
+text of that file used to say 50 and was corrected.
 
 ### 10.3 Result datagram (UDP `'N'`, R→origin)
 
@@ -836,6 +856,15 @@ datagram itself comes from the peer ID string in the secondary's `0x13EC` (§3.3
 chosen by R; (the original's choice was not recoverable from the wire; any 12 bytes work.) The sender's peer ID
 string in `0x13F6` is built by R from the *source address of the UDP datagram* (§3.3 format).
 
+**Timing of the acknowledgement.** R keeps its record of the transaction for about 30 s (VERIFIED: the
+original drops responder entries older than 30 000 ms when it sweeps; the age counts from the record's creation,
+which is not later than the `C` step); the recipient's `0x144F` must reach R inside that window to be turned
+into a `J`,`D`. So an acknowledgement MAY be delayed (for instance until the user has seen the message) but
+SHOULD be sent within a few seconds and MUST NOT take more than about 30 s; a later one finds no record and is
+dropped, and the sender then sees no `0x13ED` at all (**UNVERIFIED** whether the original sender shows a timeout of
+its own, reason: only the responder's sweep was followed). Whether the original recipient answers instantly or
+waits for its user is **UNVERIFIED** (reason: the client's ack path was not traced).
+
 When the recipient secondary acknowledges with `0x144F` (`03-secondary.md` §10.3: sender peer ID,
 sender user name, 12-byte message ID, status text), R sends the packet `J`,`D` with at least 15
 bytes and the status string (`SENT` …) NUL-terminated at offset 14; I turns it into `0x13ED`
@@ -907,7 +936,14 @@ dropped silently.
   secondaries announced (`03-secondary.md` §12), the originals use an in-memory ring of queued queries
   and a worker thread.
 - **Own user**: a primary also behaves like a secondary user for itself (name, line type, shares);
-  rename announces `0x039D` to its secondaries (`03-secondary.md` §7.5).
+  rename announces `0x039D` to its secondaries (`03-secondary.md` §7.5). The model is **exactly one** local user
+  per node, the node's own client: it has a full name of the same shape as every other user (`<name>_<number>`,
+  `05-transfer.md` §1), it is matched before the sessions of secondaries in every by-name lookup (PM, whois,
+  browse, `M` transfers: §11), and its files are searched with the others (§10.2). An implementation SHOULD admit it outside the secondary
+slot count and any per-address limit (a design choice, not a wire rule). VERIFIED that lookups try the own user
+first and that there is one such user (original client); how the original chooses the number in its own name is
+  **UNVERIFIED** (reason: not traced; a number outside the 10000–64999 range handed out to secondaries
+  avoids any clash).
 - **Free-slot reporting**: the spare counts in frame headers, 'A' packets and node records are the
   only load signal. Recompute at each use.
 

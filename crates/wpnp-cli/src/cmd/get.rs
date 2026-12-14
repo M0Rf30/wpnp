@@ -35,14 +35,13 @@ pub struct Pick {
 
 impl Pick {
     pub fn request(&self, dest: PathBuf) -> DownloadRequest {
-        DownloadRequest {
-            peer: self.peer.clone(),
-            user: self.user.clone(),
-            path: self.path.clone(),
-            hash: self.hash,
+        DownloadRequest::new(
+            self.peer.clone(),
+            self.user.clone(),
+            self.path.clone(),
+            self.hash,
             dest,
-            queue: true,
-        }
+        )
     }
 }
 
@@ -137,17 +136,13 @@ pub async fn run(s: &Settings, a: GetArgs) -> Result<()> {
     let (listener, port) = bind_optional(s.port_or(Settings::DEFAULT_PORT)).await;
     let cfg = net::secondary_config(s, port)?;
     let (sec, events) = net::connect(s, &cfg).await?;
-    let (mgr, mut tevents) = TransferManager::attach(
-        TransferConfig {
-            port,
-            ..TransferConfig::default()
-        },
-        &sec,
-        ShareIndex::new(ShareConfig::default())?,
-    );
+    let mut transfer = TransferConfig::default();
+    transfer.port = port;
+    let (mgr, mut tevents) =
+        TransferManager::attach(transfer, &sec, ShareIndex::new(ShareConfig::default())?);
     let _session_events = mgr.spawn_event_pump(events);
     if let Some(l) = listener {
-        let (other, _) = mpsc::unbounded_channel();
+        let (other, _) = mpsc::channel(16);
         mgr.serve(l, other);
     }
 
@@ -244,7 +239,7 @@ async fn from_search(sec: &Secondary, terms: &str, a: &GetArgs) -> Result<Pick> 
         found += 1;
         if found == nth {
             return Ok(Pick {
-                peer: PeerId::new(r.primary_ip, r.primary_udp_port),
+                peer: PeerId::new(r.primary_addr()),
                 user: r.user.clone(),
                 path: r.file.path.clone(),
                 hash: r.file.hash,
@@ -326,7 +321,7 @@ impl Progress {
                     }
                 }
             }
-            DownloadEvent::Completed { .. } | DownloadEvent::Failed(_) => {}
+            _ => {}
         }
     }
 

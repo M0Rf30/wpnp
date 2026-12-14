@@ -1,6 +1,6 @@
 //! Cache client (02-peer-cache §3, §8.4).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use rand::seq::SliceRandom;
@@ -13,6 +13,9 @@ use wpnp_proto::cache::NodeRecord;
 use super::{CACHE_PORTS, CACHE_TIMEOUT, NodePool, PRIMARY_CACHE_HOST, fallback_hosts};
 use crate::conn::read_exact;
 use crate::error::{Error, Result};
+
+/// Default total time of one [`CacheClient::fetch_nodes`].
+const FETCH_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Upper bound on the bytes read after the IV; live caches send 120, a WinMX primary 240.
 const MAX_LIST_BYTES: usize = 12 * 1024;
@@ -62,7 +65,7 @@ where
 
 /// One cache session against `addr`: connect (limited to `step_timeout`), then read the digit,
 /// the `0x54` block and the node list, all together within one further `step_timeout`.
-pub async fn query_cache(addr: SocketAddr, step_timeout: Duration) -> Result<Vec<NodeRecord>> {
+pub async fn query_cache(addr: SocketAddrV4, step_timeout: Duration) -> Result<Vec<NodeRecord>> {
     let mut stream = timeout(step_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| Error::Timeout("cache connect"))??;
@@ -96,6 +99,7 @@ pub struct CacheClient {
     hosts: Vec<String>,
     ports: Vec<u16>,
     timeout: Duration,
+    deadline: Duration,
     min_nodes: usize,
     max_attempts: usize,
 }
@@ -108,7 +112,7 @@ impl Default for CacheClient {
 
 impl CacheClient {
     /// The community configuration: spec host order, ports 7950–7952, 5 s timeouts, stop at 10
-    /// distinct nodes, give up after 8 connection attempts.
+    /// distinct nodes, give up after 12 lookup or connection attempts, 30 s in all.
     #[must_use]
     pub fn community() -> Self {
         let mut fallback = fallback_hosts();
@@ -125,8 +129,9 @@ impl CacheClient {
             hosts,
             ports,
             timeout: CACHE_TIMEOUT,
+            deadline: FETCH_DEADLINE,
             min_nodes: 10,
-            max_attempts: 8,
+            max_attempts: 12,
         }
     }
 
@@ -137,6 +142,14 @@ impl CacheClient {
         self
     }
 
+    /// Total time [`fetch_nodes`](Self::fetch_nodes) may take, lookups included (default 30 s).
+    /// Whatever arrived by then is returned.
+    #[must_use]
+    pub fn deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
     /// Stop querying once this many distinct usable nodes are known (default 10).
     #[must_use]
     pub fn min_nodes(mut self, n: usize) -> Self {
@@ -144,7 +157,7 @@ impl CacheClient {
         self
     }
 
-    /// Give up after this many connection attempts (default 8).
+    /// Give up after this many host lookups plus connection attempts (default 12).
     #[must_use]
     pub fn max_attempts(mut self, n: usize) -> Self {
         self.max_attempts = n;
@@ -165,6 +178,10 @@ impl CacheClient {
 
     pub(super) fn step_timeout(&self) -> Duration {
         self.timeout
+    }
+
+    pub(super) fn total_deadline(&self) -> Duration {
+        self.deadline
     }
 
     pub(super) fn attempts(&self) -> usize {
@@ -191,17 +208,29 @@ impl CacheClient {
     /// Ask caches for nodes until [`min_nodes`](Self::min_nodes) distinct usable ones are known
     /// or the attempts are used up. Returns the merged candidates, best first
     /// ([`rank_nodes`](super::rank_nodes)); fails when no cache delivered a usable node.
+    ///
+    /// The whole call is bounded by [`deadline`](Self::deadline); a host lookup counts as one of
+    /// the [`max_attempts`](Self::max_attempts), so a list of dead names ends quickly.
     pub async fn fetch_nodes(&self) -> Result<Vec<NodeRecord>> {
+        let end = Instant::now() + self.deadline;
         let mut pool = NodePool::default();
         let mut attempts = 0;
         let mut last: Option<Error> = None;
         'hosts: for host in &self.hosts {
-            let ips = match self.resolve(host).await {
-                Ok(ips) => ips,
-                Err(e) => {
+            if attempts >= self.max_attempts {
+                break;
+            }
+            attempts += 1;
+            let ips = match timeout_at(end, self.resolve(host)).await {
+                Ok(Ok(ips)) => ips,
+                Ok(Err(e)) => {
                     tracing::debug!(%host, error = %e, "cache host lookup failed");
                     last = Some(e);
                     continue;
+                }
+                Err(_) => {
+                    last = Some(Error::Timeout("cache fetch"));
+                    break;
                 }
             };
             for ip in ips {
@@ -210,8 +239,12 @@ impl CacheClient {
                         break 'hosts;
                     }
                     attempts += 1;
-                    let addr = SocketAddr::new(ip.into(), port);
-                    match query_cache(addr, self.timeout).await {
+                    let addr = SocketAddrV4::new(ip, port);
+                    let Ok(answer) = timeout_at(end, query_cache(addr, self.timeout)).await else {
+                        last = Some(Error::Timeout("cache fetch"));
+                        break 'hosts;
+                    };
+                    match answer {
                         Ok(records) => {
                             tracing::debug!(%addr, records = records.len(), "cache answered");
                             pool.extend(records);

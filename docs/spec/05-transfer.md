@@ -432,6 +432,22 @@ set of ranges (the same effect). There is no hash check on the wire; whether the
 the request-record stream (range mode) – the original downloader never sends them early, so the original behaviour for early bytes is
 UNVERIFIED; a downloader must not rely on early records being accepted.
 
+There is **no rule that any byte follows a plain offset request line**: in offset mode the line ends with the
+decimal offset and the downloader sends nothing else until the transfer is over. In range mode (`M`) the only
+bytes that ever follow are the 8-byte records, and the original sends the first one only after it has read the size
+text (about 1 s later in the capture). The line has no terminator, so the uploader cannot see its end from the stream;
+how the original delimits it when line and records share a segment is **UNVERIFIED** (reason: the uploader's
+line splitter was not traced for that case; the capture only shows the line alone in its segment). A tolerant
+uploader (what `wpnp-transfer` does) may read `M` followed by at least 8 bytes as "records follow"; a downloader
+MUST NOT send records before it has the size text.
+
+**Overlap mismatch.** If bytes of an overlapping range differ from bytes already received, the original ends the
+transfer with an error (VERIFIED: the error exists in the original's code). Whether it also deletes its partial
+file is **UNVERIFIED** (reason: the cleanup after that error was not followed). The partial file is local state
+and not part of the wire contract: an implementation MAY keep it and report an interrupted download, or
+delete it; keeping it when the mismatch is against bytes of the *same* connection and discarding it when the
+mismatch is against an earlier session's tail (resume compare) is acceptable.
+
 Idle limits (U side): no progress for 150 s in an active state → close; a waiting record that nobody connected to for 720 s is dropped.
 Finished/failed records are cleared after a configurable delay (default 300 s each for completed and incomplete uploads).
 
@@ -482,6 +498,12 @@ If both sides have port 0 the transfer cannot happen: D fails with "cannot conne
   that requester and the sequence continues as in §2.
 * Free slots: U immediately creates the upload, answers 0x1F68 and waits for D's TCP connection (up to 720 s), or – if its transfer port is 0 – waits for the 0x1FD6 push request (§4.3).
 * Status text sent for a remote queue: `Busy (%d in queue)`.
+* **Refusal reasons on the wire.** There are exactly two: `Busy (N in queue)` and `File not shared` (§2.3: the
+  status word of `0x1F54` has only these two meanings; any code other than 2 becomes `File not shared`). No
+  other text can reach the downloader from the uploader, and on the TCP connection the only refusal is the bare
+  `INVALID REQUEST` of §4.2. A policy that denies a request ("not allowed", banned, over a per-user cap) therefore
+  answers `File not shared`, or `Busy` when it wants the downloader to retry later (VERIFIED for the two status meanings; no "not
+  allowed" string exists among the original's strings). The downloader's own failure texts (`Request timed out.`) are generated locally (§3.7).
 
 0x0384 / 0x038E (03) report the client's slot state to the network; the numbers they carry follow the same counters but are
 not needed for transfers to work.

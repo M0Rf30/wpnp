@@ -23,6 +23,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A complete transfer between two managers over loopback, with a few lines standing in for the primary, is in `examples/download.rs` (`cargo run -p wpnp-transfer --example download`).
+
+- **Events are bounded** (`TransferConfig::event_capacity`): a slow consumer sees `TransferEvent::Lagged` with the number of events lost; progress and rate events are shed first.
+- **Upload policy**: `UploadConfig::policy` (or `TransferManager::set_upload_policy`) decides per request whether a shared file is served, queued or refused.
+- **Limits**: `max_connections` and `max_connections_per_ip` bound the incoming connections; `DownloadConfig::queue_timeout` ends a download that waits too long in a queue.
+
 Spec: `05-transfer.md` in the specification.
 
 ## Status

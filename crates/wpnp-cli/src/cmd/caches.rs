@@ -1,6 +1,6 @@
 //! `wpnp caches`.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -23,8 +23,8 @@ pub async fn run(s: &Settings, a: CachesArgs) -> Result<()> {
                     "ip": n.ip.to_string(),
                     "tcp_port": n.tcp_port,
                     "udp_port": n.udp_port,
-                    "c1": n.c1,
-                    "c2": n.c2,
+                    "spare_primary": n.spare_primary,
+                    "spare_secondary": n.spare_secondary,
                     "age_s": n.age_s,
                 })
             );
@@ -32,15 +32,15 @@ pub async fn run(s: &Settings, a: CachesArgs) -> Result<()> {
     } else {
         println!(
             "{:<22} {:>5} {:>3} {:>3} {:>6}",
-            "ADDRESS", "UDP", "C1", "C2", "AGE"
+            "ADDRESS", "UDP", "PRI", "SEC", "AGE"
         );
         for n in &nodes {
             println!(
                 "{:<22} {:>5} {:>3} {:>3} {:>5}s",
                 format!("{}:{}", n.ip, n.tcp_port),
                 n.udp_port,
-                n.c1,
-                n.c2,
+                n.spare_primary,
+                n.spare_secondary,
                 n.age_s
             );
         }
@@ -73,10 +73,13 @@ async fn fetch_blocklist(s: &Settings) -> Result<Blocklist> {
         Some(spec) => split_host_port(spec, 0)?.0,
         None => PRIMARY_CACHE_HOST.to_owned(),
     };
-    let addrs: Vec<SocketAddr> = lookup_host((host.as_str(), BLOCKLIST_PORT))
+    let addrs: Vec<SocketAddrV4> = lookup_host((host.as_str(), BLOCKLIST_PORT))
         .await
         .with_context(|| format!("cannot resolve `{host}`"))?
-        .filter(SocketAddr::is_ipv4)
+        .filter_map(|a| match a {
+            SocketAddr::V4(a) => Some(a),
+            SocketAddr::V6(_) => None,
+        })
         .collect();
     let mut failure = None;
     for addr in addrs {

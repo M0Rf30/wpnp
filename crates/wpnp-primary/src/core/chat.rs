@@ -9,7 +9,7 @@ use wpnp_proto::chat::{Announce, ListEntry};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::udp::UdpMessage;
 
-use super::{Core, SessionId, lossy};
+use super::{Core, SessionId};
 use crate::events::NodeEvent;
 
 /// Query tokens remembered (06-chat §11 step 1).
@@ -70,7 +70,7 @@ impl Core {
             self.send_list_entry(id, &entry);
         }
         self.emit(NodeEvent::ChannelSeen {
-            name: lossy(a.base.as_bytes()),
+            name: a.base.clone(),
             from: *from.ip(),
         });
     }

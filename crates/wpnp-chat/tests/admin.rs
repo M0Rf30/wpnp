@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use common::{client_cfg, join, raw, start_host, system, until, user};
-use wpnp_chat::{Account, BanInfo, Client, Error, Event, HostEvent, HostEvents};
+use wpnp_chat::{ChatAccount, ChatBan, ChatClient, ChatEvent, Error, HostEvent, HostEvents};
 
 const ALICE: &str = "alice123_10001";
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -17,12 +17,8 @@ fn drain(hev: &mut HostEvents) -> Vec<HostEvent> {
     std::iter::from_fn(|| hev.try_recv()).collect()
 }
 
-fn account(name: &str, password: &str, level: u8) -> Account {
-    Account {
-        name: raw(name),
-        password: raw(password),
-        level,
-    }
+fn account(name: &str, password: &str, level: u8) -> ChatAccount {
+    ChatAccount::new(raw(name), raw(password), level)
 }
 
 #[tokio::test]
@@ -100,7 +96,7 @@ async fn bans_are_listed_reported_and_lifted_at_runtime() {
         left > Duration::from_secs(290) && left <= Duration::from_secs(300),
         "{left:?}"
     );
-    let err = Client::connect(channel.to_raw().as_bytes(), &client_cfg(ALICE))
+    let err = ChatClient::connect(channel.to_raw().as_bytes(), client_cfg(ALICE))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LoginRejected), "{err}");
@@ -108,13 +104,9 @@ async fn bans_are_listed_reported_and_lifted_at_runtime() {
 
     // A ban of 0 minutes is permanent and replaces the timed one.
     host.ban_ip(LOOPBACK, 0);
-    assert_eq!(
-        host.bans(),
-        [BanInfo {
-            ip: LOOPBACK,
-            remaining: None
-        }]
-    );
+    let bans: Vec<ChatBan> = host.bans();
+    assert_eq!(bans.len(), 1);
+    assert_eq!((bans[0].ip, bans[0].remaining), (LOOPBACK, None));
     drain(&mut hev);
 
     assert!(host.unban_ip(LOOPBACK));
@@ -222,7 +214,7 @@ async fn the_snapshot_follows_settings_and_users() {
 
     alice.send_text("/setchannelname Den").unwrap();
     until(&mut aev, |e| {
-        matches!(e, Event::Renamed { .. }).then_some(())
+        matches!(e, ChatEvent::Renamed { .. }).then_some(())
     })
     .await;
     assert!(drain(&mut hev).contains(&HostEvent::SettingsChanged));

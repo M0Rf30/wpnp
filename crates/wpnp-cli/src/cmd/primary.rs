@@ -8,7 +8,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{MissedTickBehavior, interval};
 use wpnp_net::cache::{CACHE_PORTS, CacheClient};
 use wpnp_net::listener::Incoming;
-use wpnp_primary::{NodeConfig, NodeEvent, NodeHandle, PrimaryNode, SlotLimits};
+use wpnp_primary::{NodeConfig, NodeEvent, NodeHandle, PrimaryNode};
 
 use crate::cli::PrimaryArgs;
 use crate::cmd::chat::print_host_event;
@@ -37,8 +37,8 @@ fn cache_client(caches: &[String]) -> Result<CacheClient> {
     Ok(CacheClient::with_hosts(hosts, ports))
 }
 
-fn node_config(s: &Settings, a: &PrimaryArgs, tcp_port: u16) -> NodeConfig {
-    let mut cfg = NodeConfig::new(s.name.clone());
+fn node_config(s: &Settings, a: &PrimaryArgs, tcp_port: u16) -> Result<NodeConfig> {
+    let mut cfg = NodeConfig::new(raw(&s.name)?);
     cfg.line_type = s.line_type;
     cfg.tcp_bind = SocketAddrV4::new(a.bind, tcp_port);
     cfg.udp_bind = SocketAddrV4::new(a.bind, s.udp_port_or_default());
@@ -48,14 +48,12 @@ fn node_config(s: &Settings, a: &PrimaryArgs, tcp_port: u16) -> NodeConfig {
     cfg.allow_private_own_ip = private(a.bind) || a.advertise.is_some_and(private);
     cfg.bandwidth = a.bandwidth;
     if let Some(max) = a.max_secondaries {
-        let base = cfg.slot_limits();
-        cfg.limits = Some(SlotLimits {
-            sec_adv: base.sec_adv.min(max),
-            sec_max: max,
-            ..base
-        });
+        let mut limits = cfg.slot_limits();
+        limits.sec_adv = limits.sec_adv.min(max);
+        limits.sec_max = max;
+        cfg.limits = Some(limits);
     }
-    cfg
+    Ok(cfg)
 }
 
 pub async fn run(s: &Settings, a: PrimaryArgs) -> Result<()> {
@@ -67,7 +65,7 @@ pub async fn run(s: &Settings, a: PrimaryArgs) -> Result<()> {
             .context("cannot pick a free TCP port")?
             .port();
     }
-    let mut cfg = node_config(s, &a, tcp_port);
+    let mut cfg = node_config(s, &a, tcp_port)?;
     if let Some(spec) = &s.primary {
         cfg.peers.push(net::primary_record(s, spec).await?);
     }
@@ -91,23 +89,25 @@ pub async fn run(s: &Settings, a: PrimaryArgs) -> Result<()> {
         let for_handler = host.clone();
         builder = builder
             .channel_announcer(Arc::new(host.clone()))
-            .connection_handler(move |incoming: Incoming<tokio::net::TcpStream>, peer| {
-                if let Incoming::KeyBlock {
-                    stream,
-                    block,
-                    id: 0x57,
-                    ..
-                } = incoming
-                    && for_handler.wants_connection()
-                {
-                    let host = for_handler.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = host.serve_block(stream, block, peer).await {
-                            tracing::debug!(%peer, error = %e, "chat session ended");
-                        }
-                    });
-                }
-            });
+            .connection_handler(
+                move |incoming: Incoming<tokio::net::TcpStream>, peer: SocketAddrV4| {
+                    if let Incoming::KeyBlock {
+                        stream,
+                        block,
+                        id: 0x57,
+                        ..
+                    } = incoming
+                        && for_handler.wants_connection()
+                    {
+                        let host = for_handler.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = host.serve_block(stream, block, peer.into()).await {
+                                tracing::debug!(%peer, error = %e, "chat session ended");
+                            }
+                        });
+                    }
+                },
+            );
         room = Some((host, events));
     }
 
@@ -143,7 +143,7 @@ pub async fn run(s: &Settings, a: PrimaryArgs) -> Result<()> {
 async fn follow_own_ip(handle: NodeHandle, host: Host) {
     let mut last = None;
     loop {
-        let Some(status) = handle
+        let Ok(status) = handle
             .wait_status(
                 |st| st.own_ip.is_some() && st.own_ip != last,
                 std::time::Duration::from_secs(3600),
@@ -225,13 +225,6 @@ fn print_event(ev: &NodeEvent) {
             println!("{t} secondary {} logged in from {addr}", clean(name));
         }
         NodeEvent::SecondaryGone { name } => println!("{t} secondary {} left", clean(name)),
-        NodeEvent::PrivateMessage { from, text } => {
-            println!(
-                "{t} message for this node from {}: {}",
-                clean(from),
-                clean(wpnp_share::names::decode_cp1252(text))
-            );
-        }
         NodeEvent::ChannelSeen { name, from } => {
             println!("{t} channel {} announced by {from}", clean(name));
         }

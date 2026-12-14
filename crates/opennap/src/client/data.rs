@@ -1,19 +1,19 @@
 //! The data side of a client, with a lifetime of its own.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
 
-use super::config::ClientConfig;
-use super::events::{Event, TransferEvent};
+use super::config::NapClientConfig;
+use super::events::{NapEvent, NapTransferEvent};
 use super::shared::Data;
-use super::transfer::{Cancelled, UploadInfo, accept_loop};
+use super::transfer::{Cancelled, NapUploadInfo, accept_loop};
 use crate::error::Result;
 
 struct Inner {
     data: Arc<Data>,
-    local_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddrV4>,
 }
 
 impl Drop for Inner {
@@ -24,9 +24,9 @@ impl Drop for Inner {
 
 /// The data listener and the transfers it serves and starts (07 §9).
 ///
-/// A [`Client`](super::Client) made with [`Client::connect_addr`](super::Client::connect_addr)
+/// A [`NapClient`](super::NapClient) made with [`NapClient::connect_addr`](super::NapClient::connect_addr)
 /// creates one and ends it with the session. A `DataServer` made with [`DataServer::bind`] and
-/// given to [`Client::connect_addr_with`](super::Client::connect_addr_with) (or the `_stream` /
+/// given to [`NapClient::connect_addr_with`](super::NapClient::connect_addr_with) (or the `_stream` /
 /// `_retry` forms) outlives the sessions that use it: when a session ends the listener keeps
 /// accepting and running uploads and downloads continue; the next session that is connected
 /// with the same `DataServer` adopts them. Messages and events of a transfer go to the session
@@ -54,12 +54,15 @@ impl DataServer {
     /// `cfg` supplies what the data side runs with: the share index, upload limits, the
     /// reservation and data timeouts, and the nick of list greetings. The port announced at login
     /// is `cfg.advertise_port` or the bound port; 0 (no `listen`) means firewalled.
-    pub async fn bind(cfg: ClientConfig) -> Result<Self> {
+    pub async fn bind(cfg: NapClientConfig) -> Result<Self> {
         let listener = match cfg.listen {
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
         };
-        let local_addr = listener.as_ref().map(TcpListener::local_addr).transpose()?;
+        let local_addr = match listener.as_ref().map(TcpListener::local_addr).transpose()? {
+            Some(SocketAddr::V4(a)) => Some(a),
+            _ => None,
+        };
         let port = cfg
             .advertise_port
             .unwrap_or_else(|| local_addr.map_or(0, |a| a.port()));
@@ -78,7 +81,7 @@ impl DataServer {
 
     /// The address the listener is bound to.
     #[must_use]
-    pub fn local_addr(&self) -> Option<SocketAddr> {
+    pub fn local_addr(&self) -> Option<SocketAddrV4> {
         self.inner.local_addr
     }
 
@@ -91,20 +94,20 @@ impl DataServer {
     /// The uploads that hold a slot: reserved ones (accepted, the downloader has not connected
     /// yet) and running ones with their progress. There is no waiting line in the protocol.
     #[must_use]
-    pub fn uploads(&self) -> Vec<UploadInfo> {
+    pub fn uploads(&self) -> Vec<NapUploadInfo> {
         self.inner.data.transfers.uploads()
     }
 
     /// Withdraw the reservation or stop the running upload `id` (the ID of
-    /// [`TransferEvent::UploadAccepted`] and [`TransferEvent::UploadStarted`]). A running upload
-    /// reports [`TransferEvent::UploadFailed`] with the reason `cancelled` and releases its slot
+    /// [`NapTransferEvent::UploadAccepted`] and [`NapTransferEvent::UploadStarted`]). A running upload
+    /// reports [`NapTransferEvent::UploadFailed`] with the reason `cancelled` and releases its slot
     /// at the server; a reservation reports the same at once. `false` for an unknown ID.
     #[allow(clippy::must_use_candidate)]
     pub fn cancel_upload(&self, id: u64) -> bool {
         let d = &self.inner.data;
         match d.transfers.cancel(id) {
             Some(Cancelled::Reserved { nick, path }) => {
-                d.emit(Event::Transfer(TransferEvent::UploadFailed {
+                d.emit(NapEvent::Transfer(NapTransferEvent::UploadFailed {
                     id,
                     nick,
                     path,

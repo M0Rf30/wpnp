@@ -1,10 +1,10 @@
 //! The OpenNap client (07): login, search, browse, whois, messages, channels, and direct
 //! transfers, with the same shape as the WPN secondary client (`wpnp_net::secondary`): a
-//! [`Client`] handle that issues requests, an [`Events`] stream for everything unsolicited, and a
+//! [`NapClient`] handle that issues requests, an [`NapEvents`] stream for everything unsolicited, and a
 //! session task that owns the connection.
 //!
-//! [`Client::connect_addr`] connects and logs in (`2`, or `6` with a registration e-mail); the
-//! returned [`Client`] is usable at once and [`Event::Ready`] marks the first `214`. Shares of the
+//! [`NapClient::connect_addr`] connects and logs in (`2`, or `6` with a registration e-mail); the
+//! returned [`NapClient`] is usable at once and [`NapEvent::Ready`] marks the first `214`. Shares of the
 //! configured [`ShareIndex`](wpnp_share::share::ShareIndex) are announced WinMX style
 //! (`100 "C:\<path>" <hash>-<size> …`) and served on the data port. Searches are a stream of
 //! [`SearchHit`](crate::proto::SearchHit)s that ends at `202`. Downloads follow `203` → `204`
@@ -12,6 +12,7 @@
 //! automatically from the share (`607` → `608`/`609`/`619`).
 
 mod config;
+mod control;
 mod data;
 mod events;
 mod search;
@@ -20,7 +21,7 @@ mod share;
 mod shared;
 mod transfer;
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,16 +32,21 @@ use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 use wpnp_share::rate::Flow;
 
-pub use config::{ClientConfig, DEFAULT_CLIENT_INFO, ReconnectPolicy, ShareStyle};
+pub use config::{
+    DEFAULT_CLIENT_INFO, NapClientConfig, ReconnectPolicy, ShareStyle, WINMX_CLIENT_INFO,
+};
+pub use control::NickStatus;
 pub use data::DataServer;
 pub use events::{
-    Browse, BrowseStream, BrowseSummary, ChannelEvent, ChannelJoin, Disconnect, Event, Events,
-    TransferEvent, WhoisReply,
+    Browse, BrowseSummary, ChannelEvent, ChannelJoin, NapBrowseStream, NapDisconnect, NapEvent,
+    NapEvents, NapTransferEvent, NapWhoisReply,
 };
-pub use search::SearchStream;
+pub use search::NapSearchStream;
 pub use share::{announce_frames, diff_frames, proto_file, virtual_path, wire_path};
 pub use shared::ServerInfo;
-pub use transfer::{Download, DownloadOutcome, DownloadRequest, Progress, UploadInfo, UploadState};
+pub use transfer::{
+    Download, DownloadOutcome, NapDownloadRequest, NapProgress, NapUploadInfo, NapUploadState,
+};
 
 use self::events::EventTx;
 use self::session::{Cmd, Session, check_frame};
@@ -48,21 +54,42 @@ use self::shared::Shared;
 use self::transfer::{PendingDownload, dial, read_list, read_list_into};
 use crate::error::{Error, Result};
 use crate::proto::{
-    ChannelInfo, ChannelInfoExt, ChannelMember, ClientMsg, Frame, LinkSpeed, NapCodec,
-    SearchRequest, ShareFile, Text,
+    ChannelInfo, ChannelInfoExt, ChannelMember, ClientMsg, LinkSpeed, NapCodec, NapFrame,
+    NapShareFile, NapText, SearchRequest,
 };
 
 /// Facts about the session fixed at login.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionInfo {
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NapSessionInfo {
     /// The nick logged in with.
-    pub nick: Text,
+    pub nick: NapText,
     /// The e-mail address of the server's `3` answer.
-    pub email: Text,
+    pub email: NapText,
     /// The data port announced at login; 0 when firewalled.
     pub port: u16,
     /// The address the data port is bound to, when the client listens.
-    pub local_addr: Option<SocketAddr>,
+    pub local_addr: Option<SocketAddrV4>,
+    /// The password the client invented because the configuration had none (07 §14.2): the
+    /// server registered the nick with it, so keep it to log in again. `None` when
+    /// [`NapClientConfig::password`] was set.
+    pub generated_password: Option<NapText>,
+}
+
+impl std::fmt::Debug for NapSessionInfo {
+    /// The generated password is not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NapSessionInfo")
+            .field("nick", &self.nick)
+            .field("email", &self.email)
+            .field("port", &self.port)
+            .field("local_addr", &self.local_addr)
+            .field(
+                "generated_password",
+                &self.generated_password.as_ref().map(|_| ".."),
+            )
+            .finish()
+    }
 }
 
 struct Handle {
@@ -79,25 +106,38 @@ impl Drop for Handle {
 
 /// A logged-in session. Cheap to clone; the session ends when the last clone is dropped or after
 /// [`shutdown`](Self::shutdown).
+///
+/// # Queues
+///
+/// Events: a bounded queue of [`NapClientConfig::event_buffer`] entries; while the consumer
+/// lags, new events are dropped and the next one delivered is preceded by
+/// [`NapEvent::Lagged`]. Search results: a bounded queue per stream of
+/// [`NapClientConfig::search_buffer`]; surplus results are dropped. Commands to the session
+/// task: an unbounded queue, because transfer tasks report into it and must never block or lose
+/// a report; it holds at most what this API's callers and the running transfers issue, each
+/// entry a small message. A caller that issues commands in a loop faster than the connection
+/// sends them should await a request method (for example [`NapClient::ping`]) now and then.
+///
+/// The client speaks IPv4 only: the protocol numbers addresses with 32 bits (07 §1.3).
 #[derive(Clone)]
-pub struct Client {
+pub struct NapClient {
     h: Arc<Handle>,
 }
 
-impl std::fmt::Debug for Client {
+impl std::fmt::Debug for NapClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client")
+        f.debug_struct("NapClient")
             .field("nick", &self.h.sh.nick)
             .field("closed", &self.is_closed())
             .finish()
     }
 }
 
-impl Client {
+impl NapClient {
     /// Log in over an established stream (the TCP connection, or a test double) and start the
     /// session. Binds the data port first when the configuration asks for one; the data side
     /// (listener and transfers) ends with the session.
-    pub async fn connect_stream<S>(stream: S, cfg: ClientConfig) -> Result<(Self, Events)>
+    pub async fn connect_stream<S>(stream: S, cfg: NapClientConfig) -> Result<(Self, NapEvents)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -105,15 +145,15 @@ impl Client {
         Self::start(stream, cfg, data, true).await
     }
 
-    /// Like [`Client::connect_stream`] on a [`DataServer`] that outlives the session: the session
+    /// Like [`NapClient::connect_stream`] on a [`DataServer`] that outlives the session: the session
     /// announces its port and adopts its running transfers; the listener and the transfers are
     /// not stopped when the session ends. `cfg.listen` is ignored; the share index is the
     /// `DataServer`'s.
     pub async fn connect_stream_with<S>(
         stream: S,
-        cfg: ClientConfig,
+        cfg: NapClientConfig,
         data: &DataServer,
-    ) -> Result<(Self, Events)>
+    ) -> Result<(Self, NapEvents)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -122,18 +162,24 @@ impl Client {
 
     async fn start<S>(
         stream: S,
-        mut cfg: ClientConfig,
+        mut cfg: NapClientConfig,
         data: DataServer,
         owns_data: bool,
-    ) -> Result<(Self, Events)>
+    ) -> Result<(Self, NapEvents)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // what is announced is what is served
         cfg.share.clone_from(&data.data().cfg.share);
         let port = data.port();
-        let mut io = Framed::new(stream, NapCodec::default());
-        let (email, early) = session::login(&mut io, &cfg, port).await?;
+        // The server caps what it receives at 2048 bytes, but a server may send up to the
+        // 16-bit limit of the length field (07 §1): accept all of it.
+        let mut io = Framed::new(stream, NapCodec::with_max_payload(usize::from(u16::MAX)));
+        let session::LoggedIn {
+            email,
+            early,
+            generated_password,
+        } = session::login(&mut io, &cfg, port).await?;
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, events) = EventTx::channel(cfg.event_buffer);
@@ -141,6 +187,7 @@ impl Client {
         let generation = data.data().attach(cmd_tx.clone(), ev_tx.clone());
         let sh = Arc::new(Shared {
             nick: cfg.nick.clone(),
+            generated_password,
             info: std::sync::Mutex::new(ServerInfo {
                 email,
                 ..ServerInfo::default()
@@ -165,18 +212,21 @@ impl Client {
     }
 
     /// Connect to `addr` and log in.
-    pub async fn connect_addr(addr: SocketAddr, cfg: ClientConfig) -> Result<(Self, Events)> {
+    pub async fn connect_addr(
+        addr: SocketAddrV4,
+        cfg: NapClientConfig,
+    ) -> Result<(Self, NapEvents)> {
         let stream = tcp(addr, &cfg).await?;
         Self::connect_stream(stream, cfg).await
     }
 
-    /// [`Client::connect_addr`] on a [`DataServer`] that outlives the session (see
-    /// [`Client::connect_stream_with`]).
+    /// [`NapClient::connect_addr`] on a [`DataServer`] that outlives the session (see
+    /// [`NapClient::connect_stream_with`]).
     pub async fn connect_addr_with(
-        addr: SocketAddr,
-        cfg: ClientConfig,
+        addr: SocketAddrV4,
+        cfg: NapClientConfig,
         data: &DataServer,
-    ) -> Result<(Self, Events)> {
+    ) -> Result<(Self, NapEvents)> {
         let stream = tcp(addr, &cfg).await?;
         Self::connect_stream_with(stream, cfg, data).await
     }
@@ -185,23 +235,23 @@ impl Client {
     ///
     /// Retried: connection failures, timeouts and refusals whose text says the server is full or
     /// busy (07 §14.2). Any other refusal (bad password, banned, invalid nick) is returned at
-    /// once. After [`Event::Disconnected`] this is the way to reconnect.
+    /// once. After [`NapEvent::Disconnected`] this is the way to reconnect.
     pub async fn connect_retry(
-        addrs: &[SocketAddr],
-        cfg: &ClientConfig,
+        addrs: &[SocketAddrV4],
+        cfg: &NapClientConfig,
         policy: ReconnectPolicy,
-    ) -> Result<(Self, Events)> {
+    ) -> Result<(Self, NapEvents)> {
         Self::retry(addrs, policy, |addr| Self::connect_addr(addr, cfg.clone())).await
     }
 
-    /// [`Client::connect_retry`] on a [`DataServer`] that outlives the session: the way to
+    /// [`NapClient::connect_retry`] on a [`DataServer`] that outlives the session: the way to
     /// reconnect while the transfers go on.
     pub async fn connect_retry_with(
-        addrs: &[SocketAddr],
-        cfg: &ClientConfig,
+        addrs: &[SocketAddrV4],
+        cfg: &NapClientConfig,
         policy: ReconnectPolicy,
         data: &DataServer,
-    ) -> Result<(Self, Events)> {
+    ) -> Result<(Self, NapEvents)> {
         Self::retry(addrs, policy, |addr| {
             Self::connect_addr_with(addr, cfg.clone(), data)
         })
@@ -209,12 +259,12 @@ impl Client {
     }
 
     async fn retry<F>(
-        addrs: &[SocketAddr],
+        addrs: &[SocketAddrV4],
         policy: ReconnectPolicy,
-        mut connect: impl FnMut(SocketAddr) -> F,
-    ) -> Result<(Self, Events)>
+        mut connect: impl FnMut(SocketAddrV4) -> F,
+    ) -> Result<(Self, NapEvents)>
     where
-        F: Future<Output = Result<(Self, Events)>>,
+        F: Future<Output = Result<(Self, NapEvents)>>,
     {
         let mut delay = policy.delay;
         let mut last = Error::Invalid("no server address");
@@ -246,12 +296,13 @@ impl Client {
 
     /// Facts fixed at login.
     #[must_use]
-    pub fn info(&self) -> SessionInfo {
-        SessionInfo {
+    pub fn info(&self) -> NapSessionInfo {
+        NapSessionInfo {
             nick: self.h.sh.nick.clone(),
             email: self.h.sh.lock_info().email.clone(),
             port: self.h.sh.port,
             local_addr: self.h.data.local_addr(),
+            generated_password: self.h.sh.generated_password.clone(),
         }
     }
 
@@ -292,7 +343,7 @@ impl Client {
     }
 
     /// Send a raw frame (message types this crate has no type for).
-    pub fn send_frame(&self, frame: Frame) -> Result<()> {
+    pub fn send_frame(&self, frame: NapFrame) -> Result<()> {
         check_frame(&frame)?;
         self.cmd(Cmd::Frame(frame))
     }
@@ -318,21 +369,21 @@ impl Client {
     // ---- search ----
 
     /// Start a search (`200`). Searches run one after the other.
-    pub fn search(&self, request: SearchRequest) -> Result<SearchStream> {
+    pub fn search(&self, request: SearchRequest) -> Result<NapSearchStream> {
         let (tx, rx) = mpsc::channel(self.h.sh.cfg.search_buffer.max(1));
         self.cmd(Cmd::Search { request, tx })?;
-        Ok(SearchStream::new(rx))
+        Ok(NapSearchStream::new(rx))
     }
 
     /// WinMX's search: one `FILENAME CONTAINS` clause per word.
-    pub fn search_words(&self, words: &str) -> Result<SearchStream> {
+    pub fn search_words(&self, words: &str) -> Result<NapSearchStream> {
         self.search(SearchRequest::words(words))
     }
 
     // ---- browse ----
 
     /// Browse a user through the server (`211` → `212` … `213`).
-    pub async fn browse(&self, nick: impl Into<Text>) -> Result<Browse> {
+    pub async fn browse(&self, nick: impl Into<NapText>) -> Result<Browse> {
         let nick = nick.into();
         self.request(
             |reply| Cmd::Browse {
@@ -347,8 +398,8 @@ impl Client {
     }
 
     /// Browse a user through the server and receive the files as they arrive (`211` → `212` …
-    /// `213`). See [`BrowseStream`].
-    pub fn browse_stream(&self, nick: impl Into<Text>) -> Result<BrowseStream> {
+    /// `213`). See [`NapBrowseStream`].
+    pub fn browse_stream(&self, nick: impl Into<NapText>) -> Result<NapBrowseStream> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (end, end_rx) = oneshot::channel();
         self.cmd(Cmd::BrowseStream {
@@ -357,11 +408,11 @@ impl Client {
             tx,
             end,
         })?;
-        Ok(BrowseStream::new(rx, end_rx))
+        Ok(NapBrowseStream::new(rx, end_rx))
     }
 
     /// Browse a user directly (`640`/`641`, then `GETLIST` or the target's `SENDLIST`).
-    pub async fn browse_direct(&self, nick: impl Into<Text>) -> Result<Browse> {
+    pub async fn browse_direct(&self, nick: impl Into<NapText>) -> Result<Browse> {
         let nick = nick.into();
         let cfg = &self.h.sh.cfg;
         let conn = self.open_direct(&nick).await?;
@@ -375,8 +426,8 @@ impl Client {
 
     /// Browse a user directly and receive the files as they arrive. The connection is set up
     /// first (an error here is returned); read errors and the browse timeout end the stream
-    /// without a [`summary`](BrowseStream::summary). See [`BrowseStream`].
-    pub async fn browse_direct_stream(&self, nick: impl Into<Text>) -> Result<BrowseStream> {
+    /// without a [`summary`](NapBrowseStream::summary). See [`NapBrowseStream`].
+    pub async fn browse_direct_stream(&self, nick: impl Into<NapText>) -> Result<NapBrowseStream> {
         let nick = nick.into();
         let conn = self.open_direct(&nick).await?;
         let sh = Arc::clone(&self.h.sh);
@@ -408,11 +459,11 @@ impl Client {
                 () = sh.token.cancelled() => {}
             }
         });
-        Ok(BrowseStream::new(rx, end_rx))
+        Ok(NapBrowseStream::new(rx, end_rx))
     }
 
     /// The data connection of a direct browse, ready to read the list from.
-    async fn open_direct(&self, nick: &Text) -> Result<transfer::Conn> {
+    async fn open_direct(&self, nick: &NapText) -> Result<transfer::Conn> {
         let cfg = &self.h.sh.cfg;
         let mut wait = self.h.sh.transfers.expect_list(nick);
         let (ip, port) = self
@@ -438,7 +489,7 @@ impl Client {
                 .map_err(|_| Error::Closed)
         } else {
             let lim = cfg.data_connect_timeout;
-            let stream = dial(SocketAddr::new(ip.into(), port), lim).await?;
+            let stream = dial(SocketAddrV4::new(ip, port).into(), lim).await?;
             let mut conn = BufReader::new(stream);
             conn.write_all(b"GETLIST").await?;
             conn.flush().await?;
@@ -449,14 +500,14 @@ impl Client {
     // ---- users ----
 
     /// Who is `nick` (`603` → `604`/`605`).
-    pub async fn whois(&self, nick: impl Into<Text>) -> Result<WhoisReply> {
+    pub async fn whois(&self, nick: impl Into<NapText>) -> Result<NapWhoisReply> {
         let nick = nick.into();
         self.request(|reply| Cmd::Whois { nick, reply }, self.limit(), "whois")
             .await
     }
 
-    /// Send a private message (`205`). Refusals arrive as [`Event::Notice`].
-    pub fn send_pm(&self, nick: impl Into<Text>, text: impl Into<Text>) -> Result<()> {
+    /// Send a private message (`205`). Refusals arrive as [`NapEvent::Notice`].
+    pub fn send_pm(&self, nick: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::PrivateMsg {
             nick: nick.into(),
             text: text.into(),
@@ -464,7 +515,7 @@ impl Client {
     }
 
     /// Ping a user (`751` → `752`) and measure the round trip.
-    pub async fn ping(&self, nick: impl Into<Text>) -> Result<Duration> {
+    pub async fn ping(&self, nick: impl Into<NapText>) -> Result<Duration> {
         let nick = nick.into();
         self.request(|reply| Cmd::Ping { nick, reply }, self.limit(), "ping")
             .await
@@ -476,22 +527,22 @@ impl Client {
     }
 
     /// Add a user to the hotlist (`207`); `209`/`210` events follow.
-    pub fn hotlist_add(&self, nick: impl Into<Text>) -> Result<()> {
+    pub fn hotlist_add(&self, nick: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::HotlistAdd(nick.into()))
     }
 
     /// Remove a user from the hotlist (`303`).
-    pub fn hotlist_remove(&self, nick: impl Into<Text>) -> Result<()> {
+    pub fn hotlist_remove(&self, nick: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::HotlistRemove(nick.into()))
     }
 
     /// Ignore a user (`322`).
-    pub fn ignore(&self, nick: impl Into<Text>) -> Result<()> {
+    pub fn ignore(&self, nick: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::IgnoreAdd(nick.into()))
     }
 
     /// Stop ignoring a user (`323`).
-    pub fn unignore(&self, nick: impl Into<Text>) -> Result<()> {
+    pub fn unignore(&self, nick: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::IgnoreRemove(nick.into()))
     }
 
@@ -501,7 +552,7 @@ impl Client {
     }
 
     /// The ignore list (`320` → `321` … `320`).
-    pub async fn ignore_list(&self) -> Result<Vec<Text>> {
+    pub async fn ignore_list(&self) -> Result<Vec<NapText>> {
         self.request(
             |reply| Cmd::IgnoreList { reply },
             self.limit(),
@@ -529,19 +580,19 @@ impl Client {
 
     /// Join a channel (`400`); returns the member list when `409` arrives. A refusal
     /// (`404 "channel join failed: …"`) is an [`Error::Refused`].
-    pub async fn join(&self, channel: impl Into<Text>) -> Result<ChannelJoin> {
+    pub async fn join(&self, channel: impl Into<NapText>) -> Result<ChannelJoin> {
         let channel = channel.into();
         self.request(|reply| Cmd::Join { channel, reply }, self.limit(), "join")
             .await
     }
 
     /// Leave a channel (`401`); [`ChannelEvent::Parted`] follows.
-    pub fn part(&self, channel: impl Into<Text>) -> Result<()> {
+    pub fn part(&self, channel: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::Part(channel.into()))
     }
 
     /// Say something in a channel (`402`).
-    pub fn say(&self, channel: impl Into<Text>, text: impl Into<Text>) -> Result<()> {
+    pub fn say(&self, channel: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::Public {
             channel: channel.into(),
             text: text.into(),
@@ -549,7 +600,7 @@ impl Client {
     }
 
     /// Emote in a channel (`824`).
-    pub fn emote(&self, channel: impl Into<Text>, text: impl Into<Text>) -> Result<()> {
+    pub fn emote(&self, channel: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::Emote {
             channel: channel.into(),
             text: text.into(),
@@ -557,7 +608,7 @@ impl Client {
     }
 
     /// Set a channel's topic (`410`).
-    pub fn set_topic(&self, channel: impl Into<Text>, topic: impl Into<Text>) -> Result<()> {
+    pub fn set_topic(&self, channel: impl Into<NapText>, topic: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::SetTopic {
             channel: channel.into(),
             topic: topic.into(),
@@ -585,7 +636,7 @@ impl Client {
     }
 
     /// The members of a channel (`830` → `825` … `830`).
-    pub async fn channel_users(&self, channel: impl Into<Text>) -> Result<Vec<ChannelMember>> {
+    pub async fn channel_users(&self, channel: impl Into<NapText>) -> Result<Vec<ChannelMember>> {
         let channel = channel.into();
         self.request(
             |reply| Cmd::ChannelUsers { channel, reply },
@@ -605,12 +656,12 @@ impl Client {
     }
 
     /// Announce one file with an explicit share line (`100`).
-    pub fn share_file(&self, file: ShareFile) -> Result<()> {
+    pub fn share_file(&self, file: NapShareFile) -> Result<()> {
         self.send(ClientMsg::ShareAdd(file))
     }
 
     /// Stop sharing one path (`102`); the path in announced form (`C:\…`).
-    pub fn unshare_file(&self, path: impl Into<Text>) -> Result<()> {
+    pub fn unshare_file(&self, path: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::ShareRemove(path.into()))
     }
 
@@ -623,7 +674,7 @@ impl Client {
 
     /// The uploads that hold a slot; see [`DataServer::uploads`].
     #[must_use]
-    pub fn uploads(&self) -> Vec<UploadInfo> {
+    pub fn uploads(&self) -> Vec<NapUploadInfo> {
         self.h.data.uploads()
     }
 
@@ -637,10 +688,10 @@ impl Client {
 
     /// Request a file (`203`) and download it when the server answers. Several downloads can
     /// run at once.
-    pub fn download(&self, req: DownloadRequest) -> Result<Download> {
+    pub fn download(&self, req: NapDownloadRequest) -> Result<Download> {
         let sh = &self.h.sh;
         let (tx, rx) = oneshot::channel();
-        let (ptx, prx) = watch::channel(Progress::default());
+        let (ptx, prx) = watch::channel(NapProgress::default());
         let cancel = CancellationToken::new();
         let flow = Arc::new(Flow::new(Arc::clone(&sh.transfers.download_limit)));
         let id = sh.id();
@@ -663,7 +714,7 @@ impl Client {
     }
 }
 
-async fn tcp(addr: SocketAddr, cfg: &ClientConfig) -> Result<TcpStream> {
+async fn tcp(addr: SocketAddrV4, cfg: &NapClientConfig) -> Result<TcpStream> {
     let stream = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| Error::Timeout("connect"))??;
@@ -671,7 +722,7 @@ async fn tcp(addr: SocketAddr, cfg: &ClientConfig) -> Result<TcpStream> {
     Ok(stream)
 }
 
-fn is_busy(t: &Text) -> bool {
+fn is_busy(t: &NapText) -> bool {
     let l = t.to_lowercase();
     let b = l.as_bytes();
     [&b"full"[..], b"busy"]

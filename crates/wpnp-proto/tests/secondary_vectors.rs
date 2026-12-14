@@ -1,12 +1,12 @@
 //! Drives every case of `docs/spec/vectors/secondary.json`.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::BytesMut;
 use serde_json::Value;
 use wpnp_proto::Payload;
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::{PrimaryMessage, SecondaryMessage};
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::types::{LineType, PeerId};
 
 fn vectors() -> Vec<Value> {
@@ -47,25 +47,25 @@ fn session_stream_login_plaintext() {
     assert_eq!(reencode(&fs), c2s);
     let msgs: Vec<_> = fs
         .iter()
-        .map(|f| SecondaryMessage::from_frame(f).unwrap())
+        .map(|f| ToPrimary::from_frame(f).unwrap())
         .collect();
     assert_eq!(msgs.len(), 3);
-    let SecondaryMessage::Login(login) = &msgs[0] else {
+    let ToPrimary::Login(login) = &msgs[0] else {
         panic!("{:?}", msgs[0])
     };
     assert_eq!(login.name.as_bytes(), b"SpecProbe");
     assert_eq!(login.line_type, LineType::Cable);
     assert_eq!(login.port, 0);
-    let SecondaryMessage::QueueStatus(q) = &msgs[1] else {
+    let ToPrimary::QueueStatus(q) = &msgs[1] else {
         panic!("{:?}", msgs[1])
     };
     assert_eq!(q.status.as_bytes(), b"9001 1 of 1 available");
-    assert!(matches!(msgs[2], SecondaryMessage::Keepalive(_)));
+    assert!(matches!(msgs[2], ToPrimary::Keepalive(_)));
 
     let s2c = hex(&v, "s2c_plain");
     let fs = frames(BytesMut::from(&s2c[..]));
     assert_eq!(reencode(&fs), s2c);
-    let PrimaryMessage::ClientId(c) = PrimaryMessage::from_frame(&fs[0]).unwrap() else {
+    let FromPrimary::ClientId(c) = FromPrimary::from_frame(&fs[0]).unwrap() else {
         panic!()
     };
     assert_eq!(c.client_id, 0x91C7);
@@ -95,18 +95,15 @@ fn every_message_vector() {
         // Dispatch by direction; never Unknown; byte-exact round trip.
         let reencoded = match v["direction"].as_str().unwrap() {
             "S->P" => {
-                let m = SecondaryMessage::from_frame(&frame).unwrap();
-                assert!(
-                    !matches!(m, SecondaryMessage::Unknown(_)),
-                    "{name} unhandled"
-                );
+                let m = ToPrimary::from_frame(&frame).unwrap();
+                assert!(!matches!(m, ToPrimary::Unknown(_)), "{name} unhandled");
                 check_s2p(name, &m);
                 assert_eq!(m.id(), frame.id);
                 m.to_frame().unwrap()
             }
             "P->S" => {
-                let m = PrimaryMessage::from_frame(&frame).unwrap();
-                assert!(!matches!(m, PrimaryMessage::Unknown(_)), "{name} unhandled");
+                let m = FromPrimary::from_frame(&frame).unwrap();
+                assert!(!matches!(m, FromPrimary::Unknown(_)), "{name} unhandled");
                 check_p2s(name, &m);
                 assert_eq!(m.id(), frame.id);
                 m.to_frame().unwrap()
@@ -125,8 +122,8 @@ fn every_message_vector() {
 const USER_RAW: &[u8] = b"\xab\xa4\xa3\xefzard-\xa3ix\xa4\xbb666_19222";
 const PEER: &[u8] = b"WinMX 4a7519adb170";
 
-fn check_s2p(name: &str, m: &SecondaryMessage) {
-    use SecondaryMessage as M;
+fn check_s2p(name: &str, m: &ToPrimary) {
+    use ToPrimary as M;
     match (name, m) {
         ("login-3e9", M::Login(l)) => {
             assert_eq!(l.name.as_bytes(), b"SpecProbe");
@@ -160,7 +157,7 @@ fn check_s2p(name: &str, m: &SecondaryMessage) {
             assert_eq!(w.user.client_id(), Some(19222));
             assert_eq!(
                 w.peer.addr(),
-                Some((Ipv4Addr::new(173, 25, 117, 74), 0xB170))
+                Some(SocketAddrV4::new(Ipv4Addr::new(173, 25, 117, 74), 0xB170))
             );
         }
         ("whois-unknown-user-1389", M::Whois(w)) => {
@@ -192,8 +189,8 @@ fn check_s2p(name: &str, m: &SecondaryMessage) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn check_p2s(name: &str, m: &PrimaryMessage) {
-    use PrimaryMessage as M;
+fn check_p2s(name: &str, m: &FromPrimary) {
+    use FromPrimary as M;
     match (name, m) {
         ("client-id-460", M::ClientId(c)) => assert_eq!(c.client_id, 18759),
         ("search-result-177a-1" | "search-result-177a-hash", M::SearchResult(r)) => {
@@ -223,10 +220,7 @@ fn check_p2s(name: &str, m: &PrimaryMessage) {
                 assert_eq!(r.relay_tag, [0x4e, 0xe0, 0x04, 0x00, 0x45]);
             }
             // The PM/whois address of this user is derivable from the result.
-            assert_eq!(
-                PeerId::new(r.primary_ip, r.primary_udp_port).as_bytes(),
-                PEER
-            );
+            assert_eq!(PeerId::new(r.primary_addr()).as_bytes(), PEER);
         }
         ("search-result-177a-2", M::SearchResult(r)) => {
             assert_eq!(r.primary_ip, Ipv4Addr::new(68, 50, 192, 119));
@@ -267,13 +261,22 @@ fn check_p2s(name: &str, m: &PrimaryMessage) {
             let n = a.nodes[0];
             assert_eq!(n.ip, Ipv4Addr::new(71, 172, 163, 53));
             assert_eq!(
-                (n.udp_port, n.tcp_port, n.c1, n.c2, n.age_s),
+                (
+                    n.udp_port,
+                    n.tcp_port,
+                    n.spare_primary,
+                    n.spare_secondary,
+                    n.age_s
+                ),
                 (6699, 6699, 0, 4, 0)
             );
             assert_eq!(a.nodes[1].ip, Ipv4Addr::new(66, 11, 183, 148));
             assert_eq!(a.nodes[2].udp_port, 6257);
             assert_eq!(a.nodes[4].udp_port, 6211);
-            assert_eq!((a.nodes[5].c1, a.nodes[5].c2), (2, 3));
+            assert_eq!(
+                (a.nodes[5].spare_primary, a.nodes[5].spare_secondary),
+                (2, 3)
+            );
         }
         ("pm-browse-13f6", M::PmDelivery(d)) => {
             assert_eq!(hex::encode(d.message_id), "72aaee474a77cb5132dd56c9");

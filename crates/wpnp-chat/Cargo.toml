@@ -12,7 +12,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
+include = ["src/**", "tests/**", "examples/**", "README.md", "LICENSE-*"]
 
 [dependencies]
 wpnp-cipher.workspace = true

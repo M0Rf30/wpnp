@@ -4,19 +4,29 @@
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Everything that can go wrong while framing, decoding or encoding.
+///
+/// Decoding errors describe the first problem found; the receiver of a stream decides whether it
+/// drops the message or the connection (the module of each message says which). Only
+/// [`Error::Io`] has a [`source`](std::error::Error::source).
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    /// A frame header announced `len >= 4000` (03-secondary §3). The receiver drops the connection.
-    #[error("frame payload length {len} exceeds the limit of {max}", max = crate::frame::MAX_PAYLOAD)]
+    /// A frame header announced a payload above the protocol's receive limit (03-secondary §3:
+    /// `len >= 4000`; 04-primary §3: above 4096 for a P-frame). The receiver drops the connection.
+    #[error("frame payload length {len} exceeds the limit of {max}")]
     FrameTooLong {
         /// Announced payload length.
         len: usize,
+        /// Largest payload this framing accepts.
+        max: usize,
     },
-    /// A payload to be sent is longer than 3999 bytes (03-secondary §3).
-    #[error("payload of {len} bytes does not fit in a frame (max {max})", max = crate::frame::MAX_PAYLOAD)]
+    /// A payload to be sent is longer than the framing allows.
+    #[error("payload of {len} bytes does not fit in a frame (max {max})")]
     PayloadTooLong {
         /// Payload length.
         len: usize,
+        /// Largest payload this framing allows a sender.
+        max: usize,
     },
     /// The payload ended before the field was complete (or a string had no NUL terminator).
     #[error("{msg}: payload truncated in `{field}`")]
@@ -69,8 +79,8 @@ pub enum Error {
         /// Why the value is rejected.
         reason: &'static str,
     },
-    /// I/O error surfaced through the `tokio-util` codec traits.
-    #[cfg(feature = "codec")]
-    #[error(transparent)]
+    /// I/O error surfaced through the `tokio-util` codec traits (always present, so the variant
+    /// set does not depend on features).
+    #[error("I/O error")]
     Io(#[from] std::io::Error),
 }

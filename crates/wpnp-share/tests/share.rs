@@ -4,20 +4,17 @@ use std::path::PathBuf;
 
 use wpnp_proto::search::MediaCode;
 use wpnp_proto::types::{FileHash, MediaInfo};
-use wpnp_share::share::{Query, ShareConfig, ShareFile, ShareIndex, ShareRoot, Snapshot, eligible};
+use wpnp_share::share::{
+    ShareConfig, ShareFile, ShareIndex, ShareQuery, ShareRoot, SkipReason, Snapshot, eligible,
+};
 
 mod common;
 use common::{TempDir, pattern, raw};
 
 fn config(dir: &TempDir, cache: Option<PathBuf>) -> ShareConfig {
-    ShareConfig {
-        roots: vec![ShareRoot {
-            name: "Share".into(),
-            dir: dir.path().to_owned(),
-        }],
-        cache_file: cache,
-        include_hidden: false,
-    }
+    let mut cfg = ShareConfig::new(vec![ShareRoot::new("Share", dir.path())]);
+    cfg.cache_file = cache;
+    cfg
 }
 
 fn paths(snap: &Snapshot) -> Vec<String> {
@@ -50,7 +47,19 @@ async fn scan_builds_virtual_paths_and_skips_unshareable_files() {
         ["Share\\caf\u{e9}.txt", "Share\\music\\live\\a.txt"]
     );
     assert_eq!(diff.added.len(), 2);
-    assert!(diff.skipped >= 3);
+    assert!(diff.skipped_count() >= 3);
+    let reason = |name: &str| {
+        diff.skipped
+            .iter()
+            .find(|s| s.path.file_name().is_some_and(|n| n == name))
+            .map(|s| s.reason)
+    };
+    assert_eq!(reason("empty.txt"), Some(SkipReason::Empty));
+    assert_eq!(reason("quote\"d.txt"), Some(SkipReason::NameReserved));
+    assert_eq!(
+        reason("\u{65e5}\u{672c}.txt"),
+        Some(SkipReason::NameNotEncodable)
+    );
     // The café file is announced with a single Windows-1252 byte.
     assert!(snap.get(b"Share\\caf\xe9.txt").is_some());
     // Entries carry digest + size and the default media fields for non-MP3 files.
@@ -161,7 +170,7 @@ fn file(path: &str, bitrate: u16) -> ShareFile {
 
 fn hits(files: &[ShareFile], q: &str, media: MediaCode) -> Vec<String> {
     let snap = Snapshot::from_files(files.iter().cloned());
-    match Query::new(q.as_bytes(), media) {
+    match ShareQuery::new(q.as_bytes(), media) {
         None => vec!["<not run>".into()],
         Some(q) => snap
             .search(&q, 40)
@@ -246,4 +255,89 @@ fn local_search_lower_cases_query_and_path_alike() {
     let files = [file("Share\\\u{c9}AB.txt", 24)];
     assert_eq!(hits(&files, "~\u{c9}AB", MediaCode::Any).len(), 1);
     assert_eq!(hits(&files, "~\u{c9}ab", MediaCode::Any).len(), 0);
+}
+
+#[tokio::test]
+async fn unreadable_root_keeps_its_previous_entries() {
+    let keep = TempDir::new("keep");
+    let gone = TempDir::new("gone");
+    std::fs::write(keep.join("a.txt"), pattern(100, 1)).unwrap();
+    std::fs::create_dir_all(gone.join("sub")).unwrap();
+    std::fs::write(gone.join("sub/b.txt"), pattern(100, 2)).unwrap();
+    let cache = TempDir::new("keepcache");
+    let mut cfg = ShareConfig::new(vec![
+        ShareRoot::new("Keep", keep.path()),
+        ShareRoot::new("Gone", gone.path()),
+    ]);
+    cfg.cache_file = Some(cache.join("hashes"));
+    let idx = ShareIndex::new(cfg).unwrap();
+    assert_eq!(idx.rescan().await.unwrap().added.len(), 2);
+
+    // The drive of one folder goes away.
+    let parked = std::path::PathBuf::from(format!("{}.parked", gone.path().display()));
+    std::fs::rename(gone.path(), &parked).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    assert!(diff.is_empty(), "nothing is un-shared: {:?}", diff.removed);
+    assert_eq!(diff.failed_dirs.len(), 1);
+    assert_eq!(diff.failed_dirs[0].dir, gone.path());
+    assert_eq!(diff.failed_dirs[0].kind, std::io::ErrorKind::NotFound);
+    assert_eq!(paths(&idx.snapshot()), ["Gone\\sub\\b.txt", "Keep\\a.txt"]);
+
+    // It comes back: still no change, and the hash came from the cache that was carried over.
+    std::fs::rename(&parked, gone.path()).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    assert!(diff.is_empty() && diff.failed_dirs.is_empty());
+    assert_eq!(diff.cache_hits, 2);
+
+    // A folder that really lost its files is not "unreadable".
+    std::fs::remove_file(gone.join("sub/b.txt")).unwrap();
+    let diff = idx.rescan().await.unwrap();
+    assert_eq!(diff.removed, [raw("Gone\\sub\\b.txt")]);
+}
+
+#[tokio::test]
+async fn the_hash_cache_file_is_never_shared() {
+    let d = TempDir::new("cachein");
+    std::fs::write(d.join("a.txt"), pattern(100, 1)).unwrap();
+    let mut cfg = config(&d, Some(d.join("hashes.idx")));
+    cfg.include_hidden = true;
+    let idx = ShareIndex::new(cfg).unwrap();
+    idx.rescan().await.unwrap();
+    assert!(d.join("hashes.idx").exists());
+    // The second scan sees the cache file on disk next to the shared files.
+    let diff = idx.rescan().await.unwrap();
+    assert_eq!(paths(&idx.snapshot()), ["Share\\a.txt"]);
+    assert!(diff.is_empty());
+    assert_eq!(diff.skipped_count(), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_rescan_stops_and_the_next_one_runs_alone() {
+    let d = TempDir::new("dropped");
+    for i in 0..300 {
+        std::fs::write(d.join(&format!("f{i:03}.bin")), pattern(2000, i)).unwrap();
+    }
+    let idx = ShareIndex::new(config(&d, Some(d.join("../hashes-dropped.idx")))).unwrap();
+    let task = tokio::spawn({
+        let idx = idx.clone();
+        async move { idx.rescan().await }
+    });
+    tokio::task::yield_now().await;
+    task.abort();
+    let _ = task.await;
+    // Whatever the aborted scan had done, it published nothing.
+    assert!(idx.snapshot().is_empty());
+    let diff = idx.rescan().await.unwrap();
+    assert_eq!(diff.added.len(), 300);
+    assert_eq!(idx.snapshot().len(), 300);
+    let _ = std::fs::remove_file(d.join("../hashes-dropped.idx"));
+}
+
+#[tokio::test]
+async fn cancel_scan_without_a_scan_does_nothing() {
+    let d = TempDir::new("nocancel");
+    std::fs::write(d.join("a.txt"), pattern(100, 1)).unwrap();
+    let idx = ShareIndex::new(config(&d, None)).unwrap();
+    idx.cancel_scan();
+    assert_eq!(idx.rescan().await.unwrap().added.len(), 1);
 }

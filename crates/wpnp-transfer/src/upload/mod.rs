@@ -2,16 +2,20 @@
 //! connections of GET and push.
 
 mod hub;
+mod policy;
 mod sched;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use wpnp_proto::types::{PeerId, RawString, UserName};
 
 pub(crate) use hub::UploadHub;
+pub use policy::{Admission, UploadPolicy};
 
 /// Where an upload stands in the scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UploadState {
     /// Waiting for a slot at this 1-based position.
     Queued {
@@ -27,6 +31,7 @@ pub enum UploadState {
 /// One upload of the scheduler, as returned by
 /// [`TransferManager::uploads`](crate::TransferManager::uploads).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UploadInfo {
     /// The id used in the events of this upload.
     pub id: u64,
@@ -47,6 +52,7 @@ pub struct UploadInfo {
 
 /// Limits and timers of the upload server.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct UploadConfig {
     /// Simultaneous uploads (also the slot count announced in the queue status text).
     pub slots: usize,
@@ -74,6 +80,10 @@ pub struct UploadConfig {
     pub connect_timeout: Duration,
     /// Time to wait for the greeting digit of a push connection.
     pub greeting_timeout: Duration,
+    /// Decides which requests are served; `None` serves every request for a shared file by the
+    /// scheduler's rules. Replaceable later with
+    /// [`TransferManager::set_upload_policy`](crate::TransferManager::set_upload_policy).
+    pub policy: Option<Arc<dyn UploadPolicy>>,
 }
 
 impl Default for UploadConfig {
@@ -91,6 +101,7 @@ impl Default for UploadConfig {
             request_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(5),
             greeting_timeout: Duration::from_secs(8),
+            policy: None,
         }
     }
 }

@@ -44,6 +44,19 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
+## Fuzzing
+
+[`fuzz/`](fuzz) holds [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) targets for every
+decoder of `wpnp-proto` and `wpnp-cipher` and for the `opennap::proto` messages. It is not a workspace
+member, is never published, and needs a nightly toolchain:
+
+```sh
+cargo install cargo-fuzz
+cd fuzz
+cargo +nightly fuzz list
+cargo +nightly fuzz run session_to_primary -- -max_total_time=60
+```
+
 ## Using `wpnp`
 
 The manual of the command-line client is in [`crates/wpnp-cli/README.md`](crates/wpnp-cli/README.md).

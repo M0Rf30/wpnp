@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,17 +16,18 @@ use tokio::time::{Instant, sleep, timeout};
 use wpnp_net::Error;
 use wpnp_net::cache::answer_cache_mode;
 use wpnp_net::secondary::{
-    Disconnect, Event, Events, SearchEnd, SearchOptions, Secondary, SecondaryConfig, ShareEntry,
-    UserRef,
+    SearchEnd, SearchOptions, Secondary, SecondaryConfig, SecondaryDisconnect, SecondaryEvent,
+    SecondaryEvents, ShareEntry, UserRef,
 };
 use wpnp_proto::Payload;
 use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::chat::ListEntry;
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::{
-    AltPrimaries, BrowseDone, BrowseEntry, PmDelivery, PmStatus, PrimaryMessage, PrimaryRenamed,
-    SearchResult, SecondaryMessage, WhoisFailed, WhoisReply,
+    AltPrimaries, BrowseDone, BrowseEntry, PmDelivery, PmStatus, PrimaryRenamed, SearchResult,
+    SecondaryWhoisReply, WhoisFailed,
 };
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::types::{
     FileHash, FileInfo, LineType, MediaInfo, PeerId, QueueStatus, RawString, SharedFile, UserName,
 };
@@ -41,43 +42,41 @@ fn cfg(name: &str) -> SecondaryConfig {
     SecondaryConfig::new(rs(name))
 }
 
-async fn session_with(cfg: SecondaryConfig) -> (Secondary, Events, FakePrimary) {
+async fn session_with(cfg: SecondaryConfig) -> (Secondary, SecondaryEvents, FakePrimary) {
     let (a, b) = duplex(1 << 20);
     let announce = cfg.announce_name;
     let fake = tokio::spawn(async move {
         let mut p = FakePrimary::accept(b).await;
         p.login(CLIENT_ID).await;
-        assert!(matches!(p.recv().await, SecondaryMessage::QueueStatus(_)));
+        assert!(matches!(p.recv().await, ToPrimary::QueueStatus(_)));
         if announce {
-            assert!(matches!(p.recv().await, SecondaryMessage::AnnounceName(_)));
+            assert!(matches!(p.recv().await, ToPrimary::AnnounceName(_)));
         }
         p
     });
-    let (sec, events) = Secondary::connect_stream(a, &cfg, None)
+    let (sec, events) = Secondary::connect_stream(a, cfg.clone(), None)
         .await
         .expect("login");
     (sec, events, fake.await.expect("fake primary"))
 }
 
-async fn session() -> (Secondary, Events, FakePrimary) {
+async fn session() -> (Secondary, SecondaryEvents, FakePrimary) {
     session_with(cfg("Prober")).await
 }
 
 fn peer() -> PeerId {
-    PeerId::new(Ipv4Addr::new(5, 6, 7, 8), 6257)
+    PeerId::new(SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 6257))
 }
 
 fn target(name: &str) -> UserRef {
     UserRef::new(peer(), UserName(rs(name)))
 }
 
-fn result(search_id: u32, user: &str, path: &str) -> PrimaryMessage {
-    PrimaryMessage::SearchResult(SearchResult {
+fn result(search_id: u32, user: &str, path: &str) -> FromPrimary {
+    let mut r = SearchResult::new(
         search_id,
-        primary_ip: Ipv4Addr::new(5, 6, 7, 8),
-        primary_udp_port: 6257,
-        relay_tag: *b"N\0\0\0\0",
-        file: SharedFile {
+        SocketAddrV4::new(Ipv4Addr::new(5, 6, 7, 8), 6257),
+        SharedFile {
             path: rs(path),
             hash: FileHash {
                 digest: [7; 16],
@@ -86,12 +85,13 @@ fn result(search_id: u32, user: &str, path: &str) -> PrimaryMessage {
             size: 1234,
             media: None,
         },
-        line_type: LineType::from_u8(6),
-        line_flags: 0,
-        owner_ip: Ipv4Addr::new(9, 9, 9, 9),
-        user: UserName(rs(user)),
-        queue_status: QueueStatus::available(1, 1),
-    })
+        Ipv4Addr::new(9, 9, 9, 9),
+        UserName(rs(user)),
+        QueueStatus::available(1, 1),
+    );
+    r.relay_tag = *b"N\0\0\0\0";
+    r.line_type = LineType::from_u8(6);
+    FromPrimary::SearchResult(r)
 }
 
 fn entry(path: &str) -> ShareEntry {
@@ -110,7 +110,7 @@ fn entry(path: &str) -> ShareEntry {
 
 async fn expect_stop(p: &mut FakePrimary) -> u32 {
     match p.recv().await {
-        SecondaryMessage::StopSearch(s) => s.search_id,
+        ToPrimary::StopSearch(s) => s.search_id,
         other => panic!("expected a stop, got {other:?}"),
     }
 }
@@ -126,15 +126,15 @@ async fn login_sequence_and_names() {
     let fake = tokio::spawn(async move {
         let mut p = FakePrimary::accept(b).await;
         let login = p.login(CLIENT_ID).await;
-        let SecondaryMessage::QueueStatus(q) = p.recv().await else {
+        let ToPrimary::QueueStatus(q) = p.recv().await else {
             panic!("queue status")
         };
-        let SecondaryMessage::AnnounceName(n) = p.recv().await else {
+        let ToPrimary::AnnounceName(n) = p.recv().await else {
             panic!("announce")
         };
         (login, q, n)
     });
-    let (sec, _events) = Secondary::connect_stream(a, &config, None)
+    let (sec, _events) = Secondary::connect_stream(a, config.clone(), None)
         .await
         .expect("login");
     let (login, q, announce) = fake.await.expect("fake");
@@ -182,7 +182,7 @@ async fn name_announcement_is_off_by_default_and_feeds_the_rename_notice() {
     let (sec, _e, mut p) = session().await; // the helper expects no `0x038D`
     sec.set_queue_status(QueueStatus::available(3, 4))
         .expect("status");
-    let SecondaryMessage::QueueStatus(q) = p.recv().await else {
+    let ToPrimary::QueueStatus(q) = p.recv().await else {
         panic!("queue status")
     };
     assert_eq!(q.status, QueueStatus::available(3, 4));
@@ -191,7 +191,7 @@ async fn name_announcement_is_off_by_default_and_feeds_the_rename_notice() {
     // `0x038E` carries the previous full name, which needs `_<client ID>`.
     sec.rename_queued(rs("OldNick123_20001"), Ipv4Addr::new(5, 6, 7, 8), 6257)
         .expect("rename");
-    let SecondaryMessage::RenameQueued(r) = p.recv().await else {
+    let ToPrimary::RenameQueued(r) = p.recv().await else {
         panic!("rename")
     };
     assert_eq!(r.previous_name, rs("OldNick123_20001"));
@@ -216,14 +216,14 @@ async fn share_upload_is_throttled_and_skips_invalid_entries() {
         let start = Instant::now();
         let mut paths = Vec::new();
         for _ in 0..150 {
-            let SecondaryMessage::IndexAddFile(f) = p.recv().await else {
+            let ToPrimary::IndexAddFile(f) = p.recv().await else {
                 panic!("index add")
             };
             paths.push(f.path.to_string());
         }
         (paths, start.elapsed(), p)
     });
-    let (sec, _e) = Secondary::connect_stream(a, &config, None)
+    let (sec, _e) = Secondary::connect_stream(a, config.clone(), None)
         .await
         .expect("login");
     assert_eq!(sec.info().skipped_index_entries, 1);
@@ -242,11 +242,11 @@ async fn later_index_changes_use_the_same_queue() {
     let (sec, _e, mut p) = session().await;
     sec.index_add(&entry("C:\\new.mp3")).expect("add");
     sec.index_remove(rs("C:\\old.mp3")).expect("remove");
-    let SecondaryMessage::IndexAddFile(f) = p.recv().await else {
+    let ToPrimary::IndexAddFile(f) = p.recv().await else {
         panic!("add")
     };
     assert_eq!(f.path, rs("C:\\new.mp3"));
-    let SecondaryMessage::IndexRemoveFile(f) = p.recv().await else {
+    let ToPrimary::IndexRemoveFile(f) = p.recv().await else {
         panic!("remove")
     };
     assert_eq!(f.path, rs("C:\\old.mp3"));
@@ -260,7 +260,7 @@ async fn login_failures() {
         let mut p = FakePrimary::accept(b).await;
         p.recv().await;
     });
-    let err = Secondary::connect_stream(a, &cfg("Nobody"), None)
+    let err = Secondary::connect_stream(a, cfg("Nobody"), None)
         .await
         .expect_err("closed");
     assert!(matches!(err, Error::LoginFailed(_)), "{err:?}");
@@ -274,7 +274,7 @@ async fn login_failures() {
         sleep(Duration::from_secs(3600)).await;
     });
     let start = Instant::now();
-    let err = Secondary::connect_stream(a, &cfg("Nobody"), None)
+    let err = Secondary::connect_stream(a, cfg("Nobody"), None)
         .await
         .expect_err("timeout");
     assert!(matches!(err, Error::LoginFailed(_)), "{err:?}");
@@ -285,14 +285,7 @@ async fn login_failures() {
 #[tokio::test(start_paused = true)]
 async fn a_node_without_a_slot_answers_as_a_cache() {
     let nodes: Vec<NodeRecord> = (1..=4)
-        .map(|i| NodeRecord {
-            ip: Ipv4Addr::new(10, 1, 1, i),
-            udp_port: 6257,
-            tcp_port: 6699,
-            c1: 1,
-            c2: 1,
-            age_s: 3,
-        })
+        .map(|i| common::record(Ipv4Addr::new(10, 1, 1, i), 6257, 6699, 1, 1, 3))
         .collect();
     let (a, mut b) = duplex(1 << 16);
     let served = nodes.clone();
@@ -304,7 +297,7 @@ async fn a_node_without_a_slot_answers_as_a_cache() {
         answer_cache_mode(&mut b, &served).await.expect("answer");
         b.shutdown().await.expect("close");
     });
-    let err = Secondary::connect_stream(a, &cfg("Nobody"), None)
+    let err = Secondary::connect_stream(a, cfg("Nobody"), None)
         .await
         .expect_err("cache");
     let Error::CacheMode(list) = err else {
@@ -318,20 +311,17 @@ async fn a_node_without_a_slot_answers_as_a_cache() {
 #[tokio::test(start_paused = true)]
 async fn keyword_search_routes_results_and_times_out() {
     let (sec, mut events, mut p) = session().await;
-    let opts = SearchOptions {
-        min_line_type: LineType::from_u8(6),
-        ..SearchOptions::default()
-    };
+    let opts = SearchOptions::new().min_line_type(LineType::from_u8(6));
     let s1 = sec.search("love song", opts).expect("search 1");
     let s2 = sec
         .search("blue", SearchOptions::default())
         .expect("search 2");
     assert_ne!(s1.id(), s2.id());
 
-    let SecondaryMessage::KeywordSearch(k1) = p.recv().await else {
+    let ToPrimary::KeywordSearch(k1) = p.recv().await else {
         panic!("search 1")
     };
-    let SecondaryMessage::KeywordSearch(k2) = p.recv().await else {
+    let ToPrimary::KeywordSearch(k2) = p.recv().await else {
         panic!("search 2")
     };
     assert_eq!(
@@ -378,7 +368,7 @@ async fn halting_a_search_stops_it_and_ignores_late_results() {
     let (sec, mut events, mut p) = session().await;
     let s = sec.search("zzz", SearchOptions::default()).expect("search");
     let id = s.id();
-    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(_)));
     s.halt();
     assert_eq!(expect_stop(&mut p).await, id);
     p.send(result(id, "late_1", "late.mp3")).await;
@@ -386,8 +376,8 @@ async fn halting_a_search_stops_it_and_ignores_late_results() {
     // The session is still fine; the late result vanished.
     let user = target("bob_1");
     let (reply, ()) = tokio::join!(sec.whois(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
-        p.send(PrimaryMessage::WhoisFailed(WhoisFailed {
+        assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
+        p.send(FromPrimary::WhoisFailed(WhoisFailed {
             peer: peer(),
             user: user.user.clone(),
             message: rs("User not online"),
@@ -403,7 +393,7 @@ async fn dropping_a_search_stream_halts_it() {
     let (sec, _e, mut p) = session().await;
     let s = sec.search("zzz", SearchOptions::default()).expect("search");
     let id = s.id();
-    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(_)));
     drop(s);
     assert_eq!(expect_stop(&mut p).await, id);
 }
@@ -417,7 +407,7 @@ async fn hash_queries_become_hash_searches() {
             SearchOptions::default(),
         )
         .expect("search");
-    let SecondaryMessage::HashSearch(h) = p.recv().await else {
+    let ToPrimary::HashSearch(h) = p.recv().await else {
         panic!("hash search")
     };
     assert_eq!(
@@ -430,16 +420,16 @@ async fn hash_queries_become_hash_searches() {
     let s2 = sec
         .search_hash([5; 16], SearchOptions::default())
         .expect("search");
-    let SecondaryMessage::HashSearch(h) = p.recv().await else {
+    let ToPrimary::HashSearch(h) = p.recv().await else {
         panic!("hash search")
     };
     assert_eq!((h.digest, h.search_id), ([5; 16], s2.id()));
 }
 
 #[tokio::test(start_paused = true)]
-async fn search_rate_limit_is_fifty_per_minute() {
+async fn search_rate_limit_is_ten_per_minute() {
     let (sec, _e, _p) = session().await;
-    for i in 0..50 {
+    for i in 0..10 {
         sec.search(format!("word{i}"), SearchOptions::default())
             .expect("within limit");
     }
@@ -465,13 +455,9 @@ async fn identical_queries_are_limited_to_four_per_minute() {
     // A different query or different filter is a different search.
     let _other = sec.search("other", opts).expect("other query");
     for _ in 0..4 {
-        assert!(
-            matches!(p.recv().await, SecondaryMessage::KeywordSearch(k) if k.keywords == rs("same"))
-        );
+        assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(k) if k.keywords == rs("same")));
     }
-    assert!(
-        matches!(p.recv().await, SecondaryMessage::KeywordSearch(k) if k.keywords == rs("other"))
-    );
+    assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(k) if k.keywords == rs("other")));
     // The rejected one never reached the wire.
     assert!(timeout(Duration::from_secs(1), p.recv()).await.is_err());
     sleep(Duration::from_secs(61)).await;
@@ -489,19 +475,20 @@ async fn a_ninth_search_halts_the_oldest() {
         );
     }
     for _ in 0..8 {
-        assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+        assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(_)));
     }
     let oldest = streams[0].id();
     let ninth = sec.search("w8", SearchOptions::default()).expect("ninth");
     // The primary is told to stop the oldest before it sees the ninth.
     assert_eq!(expect_stop(&mut p).await, oldest);
-    let SecondaryMessage::KeywordSearch(k) = p.recv().await else {
+    let ToPrimary::KeywordSearch(k) = p.recv().await else {
         panic!("ninth search")
     };
     assert_eq!(k.search_id, ninth.id());
     // The displaced stream ends; the others keep receiving.
     let mut first = streams.remove(0);
     assert!(first.next().await.is_none());
+    assert_eq!(first.end(), Some(SearchEnd::Displaced));
     p.send(result(streams[0].id(), "bob_1", "still.mp3")).await;
     assert!(streams[0].next().await.is_some());
     p.send(result(oldest, "bob_1", "late.mp3")).await;
@@ -517,11 +504,11 @@ async fn whois_success_failure_and_timeout() {
     let user = target("bob123_10005");
 
     let (reply, ()) = tokio::join!(sec.whois(&user), async {
-        let SecondaryMessage::Whois(w) = p.recv().await else {
+        let ToPrimary::Whois(w) = p.recv().await else {
             panic!("whois")
         };
         assert_eq!((&w.peer, &w.user), (&user.peer, &user.user));
-        p.send(PrimaryMessage::WhoisReply(WhoisReply {
+        p.send(FromPrimary::WhoisReply(SecondaryWhoisReply {
             peer: user.peer.clone(),
             user: user.user.clone(),
             line_type: LineType::from_u8(6),
@@ -535,8 +522,8 @@ async fn whois_success_failure_and_timeout() {
     assert_eq!((reply.online_secs, reply.file_count), (4242, 17));
 
     let (reply, ()) = tokio::join!(sec.whois(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
-        p.send(PrimaryMessage::WhoisFailed(WhoisFailed {
+        assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
+        p.send(FromPrimary::WhoisFailed(WhoisFailed {
             peer: user.peer.clone(),
             user: user.user.clone(),
             message: rs("gone"),
@@ -558,14 +545,14 @@ async fn concurrent_whois_replies_are_routed_by_user() {
     let (r1, r2, ()) = tokio::join!(sec.whois(&u1), sec.whois(&u2), async {
         let mut asked = Vec::new();
         for _ in 0..2 {
-            let SecondaryMessage::Whois(w) = p.recv().await else {
+            let ToPrimary::Whois(w) = p.recv().await else {
                 panic!("whois")
             };
             asked.push(w.user);
         }
         // Answer in reverse order.
         for (n, user) in asked.into_iter().rev().enumerate() {
-            p.send(PrimaryMessage::WhoisReply(WhoisReply {
+            p.send(FromPrimary::WhoisReply(SecondaryWhoisReply {
                 peer: peer(),
                 file_count: n as u16 + 1,
                 user,
@@ -588,14 +575,14 @@ async fn private_messages_out_and_in() {
     let user = target("bob_1");
 
     let (sent, ()) = tokio::join!(sec.send_pm(&user, "hello there"), async {
-        let SecondaryMessage::SendPm(m) = p.recv().await else {
+        let ToPrimary::SendPm(m) = p.recv().await else {
             panic!("pm")
         };
         assert_eq!(
             (m.user.clone(), m.text.as_bytes()),
             (user.user.clone(), &b"hello there"[..])
         );
-        p.send(PrimaryMessage::PmStatus(PmStatus {
+        p.send(FromPrimary::PmStatus(PmStatus {
             peer: user.peer.clone(),
             user: user.user.clone(),
             status: rs("SENT"),
@@ -605,8 +592,8 @@ async fn private_messages_out_and_in() {
     sent.expect("delivered");
 
     let (sent, ()) = tokio::join!(sec.send_pm(&user, "again"), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::SendPm(_)));
-        p.send(PrimaryMessage::PmStatus(PmStatus {
+        assert!(matches!(p.recv().await, ToPrimary::SendPm(_)));
+        p.send(FromPrimary::PmStatus(PmStatus {
             peer: user.peer.clone(),
             user: user.user.clone(),
             status: rs("OFFLINE"),
@@ -616,31 +603,34 @@ async fn private_messages_out_and_in() {
     assert!(matches!(sent, Err(Error::PmRejected(s)) if s == rs("OFFLINE")));
 
     // An unsolicited status is an event.
-    p.send(PrimaryMessage::PmStatus(PmStatus {
+    p.send(FromPrimary::PmStatus(PmStatus {
         peer: user.peer.clone(),
         user: user.user.clone(),
         status: rs("SENT"),
     }))
     .await;
-    assert!(matches!(events.recv().await, Some(Event::PmStatus(_))));
+    assert!(matches!(
+        events.recv().await,
+        Some(SecondaryEvent::PmStatus(_))
+    ));
 
     // Incoming message: event plus automatic acknowledgement with the same message ID.
     let id = *b"abcdefghijkl";
-    p.send(PrimaryMessage::PmDelivery(PmDelivery {
+    p.send(FromPrimary::PmDelivery(PmDelivery {
         message_id: id,
         peer: user.peer.clone(),
         user: user.user.clone(),
         text: rs("psst"),
     }))
     .await;
-    let Some(Event::PrivateMessage(pm)) = events.recv().await else {
+    let Some(SecondaryEvent::PrivateMessage(pm)) = events.recv().await else {
         panic!("pm event")
     };
     assert_eq!(
         (pm.text, pm.message_id, pm.from.user),
         (rs("psst"), id, user.user.clone())
     );
-    let SecondaryMessage::PmAck(ack) = p.recv().await else {
+    let ToPrimary::PmAck(ack) = p.recv().await else {
         panic!("ack")
     };
     assert_eq!(
@@ -654,9 +644,9 @@ async fn browse_collects_entries_until_finished() {
     let (sec, _e, mut p) = session().await;
     let user = target("bob_1");
     let (files, ()) = tokio::join!(sec.browse(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+        assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
         for name in ["a.mp3", "b.mp3", "c.mp3"] {
-            p.send(PrimaryMessage::BrowseEntry(BrowseEntry {
+            p.send(FromPrimary::BrowseEntry(BrowseEntry {
                 peer: user.peer.clone(),
                 user: user.user.clone(),
                 file: SharedFile {
@@ -671,7 +661,7 @@ async fn browse_collects_entries_until_finished() {
             }))
             .await;
         }
-        p.send(PrimaryMessage::BrowseFinishedAlt(BrowseDone {
+        p.send(FromPrimary::BrowseFinishedAlt(BrowseDone {
             peer: user.peer.clone(),
             user: user.user.clone(),
             trailer: Bytes::new(),
@@ -685,7 +675,7 @@ async fn browse_collects_entries_until_finished() {
         .collect();
     assert_eq!(names, ["a.mp3", "b.mp3", "c.mp3"]);
     assert!(
-        matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)),
+        matches!(p.recv().await, ToPrimary::BrowseEnd(_)),
         "the client closes the browse"
     );
 }
@@ -698,15 +688,15 @@ async fn browse_gives_up_when_the_primary_goes_quiet() {
     let user = target("bob_1");
     let start = Instant::now();
     let (res, ()) = tokio::join!(sec.browse(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+        assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     });
     assert!(matches!(res, Err(Error::Timeout(_))));
     assert_eq!(start.elapsed(), Duration::from_secs(30));
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 }
 
-fn browse_entry(user: &UserRef, name: &str) -> PrimaryMessage {
-    PrimaryMessage::BrowseEntry(BrowseEntry {
+fn browse_entry(user: &UserRef, name: &str) -> FromPrimary {
+    FromPrimary::BrowseEntry(BrowseEntry {
         peer: user.peer.clone(),
         user: user.user.clone(),
         file: SharedFile {
@@ -735,7 +725,7 @@ async fn browse_deadline_is_overall_not_per_message() {
             (r, start.elapsed())
         },
         async {
-            assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+            assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
             for i in 0..20 {
                 p.send(browse_entry(&user, &format!("f{i}.mp3"))).await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -745,7 +735,7 @@ async fn browse_deadline_is_overall_not_per_message() {
     let (res, elapsed) = res;
     assert!(matches!(res, Err(Error::Timeout(_))), "{res:?}");
     assert_eq!(elapsed, Duration::from_secs(30));
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -755,7 +745,7 @@ async fn browse_caps_the_number_of_entries() {
     let (sec, _e, mut p) = session_with(c).await;
     let user = target("bob_1");
     let (res, ()) = tokio::join!(sec.browse(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+        assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
         for i in 0..10 {
             p.send(browse_entry(&user, &format!("f{i}.mp3"))).await;
         }
@@ -765,7 +755,7 @@ async fn browse_caps_the_number_of_entries() {
         "{res:?}"
     );
     assert!(
-        matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)),
+        matches!(p.recv().await, ToPrimary::BrowseEnd(_)),
         "the client tells the primary to stop"
     );
 }
@@ -773,38 +763,29 @@ async fn browse_caps_the_number_of_entries() {
 #[tokio::test(start_paused = true)]
 async fn unsolicited_primary_messages_become_events() {
     let (sec, mut events, mut p) = session().await;
-    let alt = NodeRecord {
-        ip: Ipv4Addr::new(10, 2, 3, 4),
-        udp_port: 6257,
-        tcp_port: 6699,
-        c1: 2,
-        c2: 2,
-        age_s: 5,
-    };
-    p.send(PrimaryMessage::AltPrimaries(AltPrimaries {
-        nodes: vec![alt],
-    }))
-    .await;
-    p.send(PrimaryMessage::PrimaryRenamed(PrimaryRenamed {
+    let alt = common::record(Ipv4Addr::new(10, 2, 3, 4), 6257, 6699, 2, 2, 5);
+    p.send(FromPrimary::AltPrimaries(AltPrimaries { nodes: vec![alt] }))
+        .await;
+    p.send(FromPrimary::PrimaryRenamed(PrimaryRenamed {
         old_name: rs("old"),
         new_name: rs("new"),
         ip: Ipv4Addr::new(1, 1, 1, 1),
         udp_port: 6257,
     }))
     .await;
-    // A transfer-family frame this crate does not decode is forwarded untouched.
-    let raw = Frame::new(0x1FA4, vec![1, 2, 3, 4, 5]);
+    // A frame with an ID nobody defines is forwarded untouched.
+    let raw = Frame::new(0x7E57, vec![1, 2, 3, 4, 5]);
     p.conn.send(raw.clone()).await.expect("raw send");
 
-    let Some(Event::AltPrimaries(nodes)) = events.recv().await else {
+    let Some(SecondaryEvent::AltPrimaries(nodes)) = events.recv().await else {
         panic!("alt primaries")
     };
     assert_eq!(nodes, [alt]);
-    let Some(Event::PrimaryRenamed(r)) = events.recv().await else {
+    let Some(SecondaryEvent::PrimaryRenamed(r)) = events.recv().await else {
         panic!("rename")
     };
     assert_eq!(r.new_name, rs("new"));
-    let Some(Event::Message(PrimaryMessage::Unknown(f))) = events.recv().await else {
+    let Some(SecondaryEvent::Message(FromPrimary::Unknown(f))) = events.recv().await else {
         panic!("raw message")
     };
     assert_eq!(f, raw);
@@ -812,7 +793,7 @@ async fn unsolicited_primary_messages_become_events() {
     // And raw frames go out the same way.
     let out = Frame::new(0x1FA5, vec![9, 9]);
     sec.send_frame(out.clone()).expect("send");
-    let SecondaryMessage::Unknown(f) = p.recv().await else {
+    let ToPrimary::Unknown(f) = p.recv().await else {
         panic!("raw out")
     };
     assert_eq!(f, out);
@@ -825,7 +806,7 @@ async fn keepalive_after_a_minute_of_silence() {
     let msg = timeout(Duration::from_secs(120), p.recv())
         .await
         .expect("a keepalive");
-    assert!(matches!(msg, SecondaryMessage::Keepalive(_)));
+    assert!(matches!(msg, ToPrimary::Keepalive(_)));
     assert_eq!(t0.elapsed(), Duration::from_secs(60));
 
     // Sending anything restarts the countdown.
@@ -833,11 +814,11 @@ async fn keepalive_after_a_minute_of_silence() {
     let t1 = Instant::now();
     sec.set_queue_status(QueueStatus::available(1, 1))
         .expect("status");
-    assert!(matches!(p.recv().await, SecondaryMessage::QueueStatus(_)));
+    assert!(matches!(p.recv().await, ToPrimary::QueueStatus(_)));
     let msg = timeout(Duration::from_secs(120), p.recv())
         .await
         .expect("a keepalive");
-    assert!(matches!(msg, SecondaryMessage::Keepalive(_)));
+    assert!(matches!(msg, ToPrimary::Keepalive(_)));
     assert_eq!(t1.elapsed(), Duration::from_secs(60));
 }
 
@@ -846,10 +827,11 @@ async fn a_silent_primary_is_dropped_after_six_minutes() {
     let (_sec, mut events, mut p) = session().await;
     let t0 = Instant::now();
     sleep(Duration::from_secs(300)).await;
-    p.send(PrimaryMessage::Keepalive(wpnp_proto::secondary::Keepalive))
+    p.send(FromPrimary::Keepalive(wpnp_proto::secondary::Keepalive))
         .await;
     // The primary's keepalive restarts the idle clock and is not an event.
-    let Some(Event::Disconnected(Disconnect::Error(Error::IdleTimeout(d)))) = events.recv().await
+    let Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Error(Error::IdleTimeout(d)))) =
+        events.recv().await
     else {
         panic!("idle disconnect")
     };
@@ -869,7 +851,7 @@ async fn shutdown_closes_the_connection_cleanly() {
     assert!(p.try_recv().await.is_none(), "primary sees end of stream");
     assert!(matches!(
         events.recv().await,
-        Some(Event::Disconnected(Disconnect::Shutdown))
+        Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Shutdown))
     ));
     assert!(other.is_closed());
     assert!(matches!(
@@ -896,13 +878,15 @@ async fn peer_close_fails_pending_requests_and_is_reported() {
     let (sec, mut events, mut p) = session().await;
     let user = target("bob_1");
     let (res, ()) = tokio::join!(sec.whois(&user), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
+        assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
         drop(p);
     });
     assert!(matches!(res, Err(Error::SessionClosed)), "{res:?}");
     assert!(matches!(
         events.recv().await,
-        Some(Event::Disconnected(Disconnect::PeerClosed))
+        Some(SecondaryEvent::Disconnected(
+            SecondaryDisconnect::PeerClosed
+        ))
     ));
 }
 
@@ -911,7 +895,7 @@ async fn whois_replies_match_the_canonical_peer_id() {
     let (sec, _e, mut p) = session().await;
     let ip = Ipv4Addr::new(10, 11, 12, 13);
     // Queried with a non-canonical (upper case) peer ID; the primary answers with its own text.
-    let canonical = PeerId::new(ip, 6257);
+    let canonical = PeerId::new(SocketAddrV4::new(ip, 6257));
     let shouted = PeerId(rs(&canonical
         .to_string()
         .to_uppercase()
@@ -919,11 +903,11 @@ async fn whois_replies_match_the_canonical_peer_id() {
     assert_ne!(shouted, canonical);
     let user = UserRef::new(shouted.clone(), UserName(rs("bob_1")));
     let (reply, ()) = tokio::join!(sec.whois(&user), async {
-        let SecondaryMessage::Whois(w) = p.recv().await else {
+        let ToPrimary::Whois(w) = p.recv().await else {
             panic!("whois")
         };
         assert_eq!(w.peer, shouted, "sent as given");
-        p.send(PrimaryMessage::WhoisReply(WhoisReply {
+        p.send(FromPrimary::WhoisReply(SecondaryWhoisReply {
             peer: canonical.clone(),
             user: user.user.clone(),
             line_type: LineType::from_u8(6),
@@ -941,8 +925,8 @@ async fn equal_names_on_different_primaries_are_told_apart() {
     let (sec, _e, mut p) = session().await;
     let name = UserName(rs("same_10001"));
     let (pa, pb) = (
-        PeerId::new(Ipv4Addr::new(1, 1, 1, 1), 6257),
-        PeerId::new(Ipv4Addr::new(2, 2, 2, 2), 6257),
+        PeerId::new(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 6257)),
+        PeerId::new(SocketAddrV4::new(Ipv4Addr::new(2, 2, 2, 2), 6257)),
     );
     let (ua, ub) = (
         UserRef::new(pa.clone(), name.clone()),
@@ -950,10 +934,10 @@ async fn equal_names_on_different_primaries_are_told_apart() {
     );
     let (ra, rb, ()) = tokio::join!(sec.whois(&ua), sec.whois(&ub), async {
         for _ in 0..2 {
-            assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
+            assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
         }
         for (peer, files) in [(pb.clone(), 22), (pa.clone(), 11)] {
-            p.send(PrimaryMessage::WhoisReply(WhoisReply {
+            p.send(FromPrimary::WhoisReply(SecondaryWhoisReply {
                 peer,
                 user: name.clone(),
                 line_type: LineType::from_u8(6),
@@ -980,7 +964,7 @@ async fn whois_enforces_the_primary_limits() {
     let max_name = UserRef::new(peer(), UserName(rs(&"n".repeat(61))));
     let sec2 = sec.clone();
     let first = tokio::spawn(async move { sec2.whois(&max_name).await });
-    assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
+    assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
     first.abort();
 
     // 128 outstanding requests fill the table; the 129th is refused locally.
@@ -992,7 +976,7 @@ async fn whois_enforces_the_primary_limits() {
         }));
     }
     for _ in 0..128 {
-        assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
+        assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
     }
     let err = sec
         .whois(&target("one_too_many_1"))
@@ -1006,7 +990,7 @@ async fn whois_enforces_the_primary_limits() {
     }
     let again = target("again_1");
     let (reply, ()) = tokio::join!(sec.whois(&again), async {
-        assert!(matches!(p.recv().await, SecondaryMessage::Whois(_)));
+        assert!(matches!(p.recv().await, ToPrimary::Whois(_)));
     });
     assert!(matches!(reply, Err(Error::Timeout(_))));
 }
@@ -1020,14 +1004,7 @@ async fn connect_nodes_falls_back_and_follows_cache_answers() {
         (l, port)
     }
     fn record(ip: Ipv4Addr, port: u16) -> NodeRecord {
-        NodeRecord {
-            ip,
-            udp_port: 6257,
-            tcp_port: port,
-            c1: 1,
-            c2: 1,
-            age_s: 1,
-        }
+        common::record(ip, 6257, port, 1, 1, 1)
     }
     let (dead, dead_port) = listener("127.0.0.3").await;
     drop(dead);
@@ -1059,7 +1036,7 @@ async fn connect_nodes_falls_back_and_follows_cache_answers() {
         record(Ipv4Addr::new(127, 0, 0, 3), dead_port),
         record(Ipv4Addr::LOCALHOST, cache_port),
     ];
-    let (sec, mut events) = Secondary::connect_nodes(nodes, &cfg("Walker123"))
+    let (sec, mut events) = Secondary::connect_nodes(nodes, cfg("Walker123"))
         .await
         .expect("connected");
     assert_eq!(sec.info().primary.map(|n| n.ip), Some(primary_ip));
@@ -1067,11 +1044,14 @@ async fn connect_nodes_falls_back_and_follows_cache_answers() {
         sec.info().primary_addr.map(|a| a.port()),
         Some(primary_port)
     );
-    assert_eq!(sec.info().primary_peer, Some(PeerId::new(primary_ip, 6257)));
+    assert_eq!(
+        sec.info().primary_peer,
+        Some(PeerId::new(SocketAddrV4::new(primary_ip, 6257)))
+    );
     sec.shutdown().await;
     assert!(matches!(
         events.recv().await,
-        Some(Event::Disconnected(Disconnect::Shutdown))
+        Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Shutdown))
     ));
     primary.await.expect("primary task");
 
@@ -1080,12 +1060,12 @@ async fn connect_nodes_falls_back_and_follows_cache_answers() {
     drop(dead);
     let err = Secondary::connect_nodes(
         vec![record(Ipv4Addr::new(127, 0, 0, 4), dead_port)],
-        &cfg("Walker123"),
+        cfg("Walker123"),
     )
     .await
     .expect_err("unreachable");
     assert!(matches!(err, Error::NoPrimary { tried: 1, .. }), "{err:?}");
-    let err = Secondary::connect_nodes(Vec::new(), &cfg("Walker123"))
+    let err = Secondary::connect_nodes(Vec::new(), cfg("Walker123"))
         .await
         .expect_err("no nodes");
     assert!(matches!(err, Error::NoPrimary { tried: 0, .. }), "{err:?}");
@@ -1097,7 +1077,7 @@ async fn a_search_reports_why_it_ended() {
     let mut s = sec
         .search("blue", SearchOptions::default())
         .expect("search");
-    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(_)));
     assert_eq!(s.end(), None);
     p.send(result(s.id(), "bob_1", "b1.mp3")).await;
     assert!(s.next().await.is_some());
@@ -1108,7 +1088,7 @@ async fn a_search_reports_why_it_ended() {
 
     // a lost session is not mistaken for a finished search
     let mut s = sec.search("red", SearchOptions::default()).expect("search");
-    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    assert!(matches!(p.recv().await, ToPrimary::KeywordSearch(_)));
     drop(p);
     assert!(s.next().await.is_none());
     assert_eq!(s.end(), Some(SearchEnd::SessionEnded));
@@ -1119,13 +1099,13 @@ async fn browse_stream_yields_entries_before_the_list_is_complete() {
     let (sec, _e, mut p) = session().await;
     let user = target("bob_1");
     let mut s = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     p.send(browse_entry(&user, "a.mp3")).await;
     let first = s.next().await.expect("item").expect("file");
     assert_eq!(first.path.to_string(), "a.mp3");
     assert_eq!(s.received(), 1);
     p.send(browse_entry(&user, "b.mp3")).await;
-    p.send(PrimaryMessage::BrowseFinished(BrowseDone {
+    p.send(FromPrimary::BrowseFinished(BrowseDone {
         peer: user.peer.clone(),
         user: user.user.clone(),
         trailer: Bytes::new(),
@@ -1142,13 +1122,13 @@ async fn browse_stream_yields_entries_before_the_list_is_complete() {
     );
     assert!(s.next().await.is_none());
     assert!(s.next().await.is_none(), "stays ended");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
     // a finished stream sends nothing more when dropped; the next browse works
     drop(s);
     let again = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     drop(again);
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1160,7 +1140,7 @@ async fn browse_stream_errors_arrive_as_the_last_item() {
 
     // past the cap
     let mut s = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     for n in 0..3 {
         p.send(browse_entry(&user, &format!("{n}.mp3"))).await;
     }
@@ -1171,11 +1151,11 @@ async fn browse_stream_errors_arrive_as_the_last_item() {
         Some(Err(Error::TooLarge { len: 3, max: 2 }))
     ));
     assert!(s.next().await.is_none());
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 
     // the same user twice
     let first = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     let mut second = sec.browse_stream(&user).expect("stream");
     assert!(matches!(
         second.next().await,
@@ -1184,11 +1164,11 @@ async fn browse_stream_errors_arrive_as_the_last_item() {
     assert!(second.next().await.is_none());
     drop(second);
     drop(first);
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 
     // a lost session
     let mut s = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     drop(p);
     assert!(matches!(s.next().await, Some(Err(Error::SessionClosed))));
 }
@@ -1200,12 +1180,12 @@ async fn browse_stream_times_out_with_an_error_item() {
     let (sec, _e, mut p) = session_with(c).await;
     let user = target("bob_1");
     let mut s = sec.browse_stream(&user).expect("stream");
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
     let start = Instant::now();
     assert!(matches!(s.next().await, Some(Err(Error::Timeout(_)))));
     assert_eq!(start.elapsed(), Duration::from_secs(30));
     assert!(s.next().await.is_none());
-    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    assert!(matches!(p.recv().await, ToPrimary::BrowseEnd(_)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1229,16 +1209,135 @@ async fn channel_list_entries_are_recognised_in_the_event_stream() {
         .await
         .expect("send");
     p.conn
-        .send(Frame::new(0x1FA4, vec![1, 2, 3]))
+        .send(Frame::new(0x7E57, vec![1, 2, 3]))
         .await
         .expect("send");
     let ev = events.recv().await.expect("entry");
     assert_eq!(ev.channel_entry(), Some(entry));
-    let bad = events.recv().await.expect("malformed");
-    assert_eq!(bad.channel_entry(), None, "malformed entries are skipped");
+    // The malformed entry produced no event at all.
     let other = events.recv().await.expect("other");
     assert_eq!(other.channel_entry(), None);
 }
 
 #[allow(dead_code)]
 fn _types(_: DuplexStream) {}
+
+#[tokio::test(start_paused = true)]
+async fn pm_is_not_acked_automatically_when_the_application_decides() {
+    let mut c = cfg("Prober");
+    c.auto_ack_pm = false;
+    let (sec, mut events, mut p) = session_with(c).await;
+    let user = target("bob_1");
+    let id = *b"abcdefghijkl";
+    p.send(FromPrimary::PmDelivery(PmDelivery {
+        message_id: id,
+        peer: user.peer.clone(),
+        user: user.user.clone(),
+        text: rs("psst"),
+    }))
+    .await;
+    let Some(SecondaryEvent::PrivateMessage(pm)) = events.recv().await else {
+        panic!("pm event")
+    };
+    assert!(!pm.auto_acked);
+    assert!(timeout(Duration::from_secs(1), p.recv()).await.is_err());
+    sec.ack_pm(&pm, rs("Message not allowed due to privacy settings."))
+        .expect("ack");
+    let ToPrimary::PmAck(ack) = p.recv().await else {
+        panic!("ack")
+    };
+    assert_eq!(
+        (ack.message_id, ack.status),
+        (id, rs("Message not allowed due to privacy settings."))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_consumer_loses_events_not_the_session() {
+    let mut c = cfg("Prober");
+    c.event_queue = 4;
+    let (sec, mut events, mut p) = session_with(c).await;
+    let user = target("bob_1");
+    for n in 0..20u8 {
+        let mut id = *b"abcdefghijkl";
+        id[0] = b'a' + n;
+        p.send(FromPrimary::PmDelivery(PmDelivery {
+            message_id: id,
+            peer: user.peer.clone(),
+            user: user.user.clone(),
+            text: rs("x"),
+        }))
+        .await;
+    }
+    // Let the actor read everything while nobody drains the queue.
+    sleep(Duration::from_secs(1)).await;
+    assert!(!sec.is_closed(), "overflow must not end the session");
+    let mut got = 0u64;
+    let mut lagged = 0u64;
+    while let Ok(Some(e)) = timeout(Duration::from_millis(100), events.recv()).await {
+        match e {
+            SecondaryEvent::PrivateMessage(_) => got += 1,
+            SecondaryEvent::Lagged(n) => lagged += n,
+            _ => {}
+        }
+    }
+    assert_eq!(got + lagged, 20, "got {got}, lagged {lagged}");
+    assert!(lagged > 0);
+}
+
+#[tokio::test]
+async fn the_cache_pair_has_no_stream_cipher() {
+    let (a, _b) = duplex(64);
+    let err = wpnp_net::conn::Connection::new(
+        a,
+        wpnp_net::conn::ConnInfo::new(
+            wpnp_net::conn::Role::Connector,
+            wpnp_cipher::HandshakePair::Cache,
+            wpnp_net::conn::random_block(0x54),
+        ),
+    )
+    .expect_err("no stream cipher");
+    assert!(matches!(err, Error::NoStreamCipher(_)), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn ack_pm_is_refused_after_the_primary_dropped_the_transaction() {
+    let mut c = cfg("Prober");
+    c.auto_ack_pm = false;
+    let (sec, mut events, mut p) = session_with(c).await;
+    let user = target("bob_1");
+    for n in 0..2u8 {
+        let mut id = *b"abcdefghijkl";
+        id[0] = b'a' + n;
+        p.send(FromPrimary::PmDelivery(PmDelivery {
+            message_id: id,
+            peer: user.peer.clone(),
+            user: user.user.clone(),
+            text: rs("x"),
+        }))
+        .await;
+    }
+    let Some(SecondaryEvent::PrivateMessage(first)) = events.recv().await else {
+        panic!("first pm")
+    };
+    let Some(SecondaryEvent::PrivateMessage(second)) = events.recv().await else {
+        panic!("second pm")
+    };
+    sleep(Duration::from_secs(24)).await;
+    sec.ack_pm(&first, rs("SENT")).expect("within the deadline");
+    assert!(matches!(p.recv().await, ToPrimary::PmAck(_)));
+    sleep(Duration::from_secs(2)).await;
+    let err = sec.ack_pm(&second, rs("SENT")).expect_err("too late");
+    assert!(matches!(err, Error::AckExpired), "{err:?}");
+    assert!(
+        timeout(Duration::from_secs(1), p.recv()).await.is_err(),
+        "nothing went out"
+    );
+}
+
+#[test]
+fn client_search_limits_match_the_primary() {
+    let cfg = cfg("Prober");
+    assert_eq!(cfg.max_searches_per_minute, 10);
+    assert_eq!(cfg.max_identical_searches_per_minute, 4);
+}

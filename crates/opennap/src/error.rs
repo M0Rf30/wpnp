@@ -2,7 +2,7 @@
 
 use std::io;
 
-use crate::proto::Text;
+use crate::proto::NapText;
 
 /// Result alias of this crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -30,7 +30,7 @@ pub enum Error {
     InvalidSpeed(u32),
     /// The server refused the login (`0`, `10` or `404` before `3`).
     #[error("login refused: {0}")]
-    LoginRefused(Text),
+    LoginRefused(NapText),
     /// The server did not answer in time.
     #[error("timed out: {0}")]
     Timeout(&'static str),
@@ -45,7 +45,7 @@ pub enum Error {
     Invalid(&'static str),
     /// A server-side refusal carried as text (`404`, `206`, ...).
     #[error("refused by server: {0}")]
-    Refused(Text),
+    Refused(NapText),
     /// A transfer was cancelled by its owner (`Download::cancel`, `DataServer::cancel_upload`
     /// of the client).
     #[error("cancelled")]

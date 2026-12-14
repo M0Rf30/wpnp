@@ -125,8 +125,10 @@ fn captured_p_link_sessions() {
         assert_eq!(connector.id(), Some(0x50), "{}", v["name"]);
         assert_eq!(acceptor.id(), Some(0x51), "{}", v["name"]);
 
-        let mut acc = SessionKeys::for_acceptor(HandshakePair::Primary, &acceptor);
-        let mut conn = SessionKeys::for_connector(HandshakePair::Primary, &acceptor);
+        let mut acc =
+            SessionKeys::for_acceptor(HandshakePair::Primary, &acceptor).expect("stream cipher");
+        let mut conn =
+            SessionKeys::for_connector(HandshakePair::Primary, &acceptor).expect("stream cipher");
         for (cipher_key, plain_key, decrypt_with_acceptor) in [
             ("c2a_cipher", "c2a_plain_frames", true),
             ("a2c_cipher", "a2c_plain_frames", false),

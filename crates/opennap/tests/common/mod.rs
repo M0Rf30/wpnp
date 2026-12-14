@@ -2,13 +2,13 @@
 //! lets the test play the server's part message by message.
 #![allow(dead_code)]
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use opennap::client::{Client, ClientConfig, DataServer, Event, Events};
-use opennap::proto::{ClientMsg, Frame, Login, NapCodec, ServerMsg, Text};
+use opennap::client::{DataServer, NapClient, NapClientConfig, NapEvent, NapEvents};
+use opennap::proto::{ClientMsg, Login, NapCodec, NapFrame, NapText, ServerMsg};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
@@ -17,12 +17,20 @@ use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 /// Upper bound for anything the tests wait for.
 pub const LIMIT: Duration = Duration::from_secs(10);
 
-pub fn t(s: &str) -> Text {
-    Text::from(s)
+pub fn t(s: &str) -> NapText {
+    NapText::from(s)
 }
 
-pub fn lo() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], 0))
+/// The IPv4 address of a listener bound with [`lo`].
+pub fn v4(a: std::net::SocketAddr) -> SocketAddrV4 {
+    match a {
+        std::net::SocketAddr::V4(a) => a,
+        std::net::SocketAddr::V6(_) => panic!("bound to IPv4"),
+    }
+}
+
+pub fn lo() -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
 }
 
 pub struct Fake {
@@ -36,7 +44,7 @@ impl Fake {
         }
     }
 
-    pub async fn recv_frame(&mut self) -> Frame {
+    pub async fn recv_frame(&mut self) -> NapFrame {
         tokio::time::timeout(LIMIT, self.io.next())
             .await
             .expect("timed out waiting for the client")
@@ -64,7 +72,7 @@ impl Fake {
 
     pub async fn send_raw(&mut self, ty: u16, payload: &[u8]) {
         self.io
-            .send(Frame::new(ty, payload.to_vec()))
+            .send(NapFrame::new(ty, payload.to_vec()))
             .await
             .expect("send to the client");
     }
@@ -101,25 +109,31 @@ pub async fn accept_login(l: &TcpListener) -> (Fake, Login) {
 }
 
 /// A connected client with its fake server end.
-pub async fn connect(cfg: ClientConfig) -> (Client, Events, Fake, Login) {
+pub async fn connect(cfg: NapClientConfig) -> (NapClient, NapEvents, Fake, Login) {
     let l = TcpListener::bind(lo()).await.expect("bind");
-    let addr = l.local_addr().expect("addr");
-    let (c, s) = tokio::join!(Client::connect_addr(addr, cfg), accept_login(&l));
+    let addr = v4(l.local_addr().expect("addr"));
+    let (c, s) = tokio::join!(NapClient::connect_addr(addr, cfg), accept_login(&l));
     let (client, events) = c.expect("login");
     (client, events, s.0, s.1)
 }
 
 /// Like [`connect`] on a [`DataServer`] that outlives the session.
-pub async fn connect_with(cfg: ClientConfig, data: &DataServer) -> (Client, Events, Fake, Login) {
+pub async fn connect_with(
+    cfg: NapClientConfig,
+    data: &DataServer,
+) -> (NapClient, NapEvents, Fake, Login) {
     let l = TcpListener::bind(lo()).await.expect("bind");
-    let addr = l.local_addr().expect("addr");
-    let (c, s) = tokio::join!(Client::connect_addr_with(addr, cfg, data), accept_login(&l));
+    let addr = v4(l.local_addr().expect("addr"));
+    let (c, s) = tokio::join!(
+        NapClient::connect_addr_with(addr, cfg, data),
+        accept_login(&l)
+    );
     let (client, events) = c.expect("login");
     (client, events, s.0, s.1)
 }
 
 /// The first event `f` maps to something, skipping the others.
-pub async fn event<R>(ev: &mut Events, mut f: impl FnMut(Event) -> Option<R>) -> R {
+pub async fn event<R>(ev: &mut NapEvents, mut f: impl FnMut(NapEvent) -> Option<R>) -> R {
     loop {
         let e = tokio::time::timeout(LIMIT, ev.recv())
             .await
@@ -145,18 +159,16 @@ impl Shares {
         for (name, data) in files {
             std::fs::write(music.join(name), data).expect("write file");
         }
-        let index = ShareIndex::new(ShareConfig {
-            roots: vec![ShareRoot::from_dir(&music).expect("root")],
-            cache_file: None,
-            include_hidden: false,
-        })
+        let index = ShareIndex::new(ShareConfig::new(vec![
+            ShareRoot::from_dir(&music).expect("root"),
+        ]))
         .expect("index");
         index.rescan().await.expect("rescan");
         Self { dir, index }
     }
 
     /// The path of a shared file as announced on the wire.
-    pub fn wire(name: &str) -> Text {
+    pub fn wire(name: &str) -> NapText {
         t(&format!("C:\\music\\{name}"))
     }
 

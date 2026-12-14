@@ -1,6 +1,6 @@
 //! UDP `'N'` search result (04-primary §10.3).
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -35,7 +35,7 @@ pub struct ResultDatagram {
 
 impl Payload for ResultDatagram {
     /// Needs at least [`MIN_LEN`] bytes. A missing queue string reads as empty.
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("ResultDatagram", p, MIN_LEN)?;
         let mut r = Reader::new("ResultDatagram", p);
         expect_letter("ResultDatagram", r.u8("type")?, b'N')?;
@@ -74,16 +74,11 @@ impl Payload for ResultDatagram {
 /// The `0x177A` payload for a result datagram (§10.3 receiver step 4): the secondary's own search
 /// id, the datagram's source address and port, then the datagram unchanged from its first byte.
 #[must_use]
-pub fn to_search_result(
-    datagram: &[u8],
-    secondary_search_id: u32,
-    source_ip: Ipv4Addr,
-    source_udp_port: u16,
-) -> Bytes {
+pub fn to_search_result(datagram: &[u8], secondary_search_id: u32, source: SocketAddrV4) -> Bytes {
     let mut out = BytesMut::with_capacity(10 + datagram.len());
     out.put_u32_le(secondary_search_id);
-    put_ipv4(&mut out, source_ip);
-    out.put_u16_le(source_udp_port);
+    put_ipv4(&mut out, *source.ip());
+    out.put_u16_le(source.port());
     out.put_slice(datagram);
     out.freeze()
 }
@@ -118,7 +113,7 @@ mod tests {
         let b = d.to_bytes().unwrap();
         assert_eq!(&b[..RELAY_TAG_LEN], &[b'N', 0xe8, 0x03, 0x0a, 0x5a]);
         assert_eq!(ResultDatagram::decode(&b).unwrap(), d);
-        let fwd = to_search_result(&b, 7, Ipv4Addr::new(9, 9, 9, 9), 6257);
+        let fwd = to_search_result(&b, 7, SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 6257));
         assert_eq!(&fwd[..4], &[7, 0, 0, 0]);
         assert_eq!(&fwd[10..], &b[..]);
     }

@@ -1,13 +1,14 @@
 //! Observation of a running node: events, a status snapshot and counters.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use wpnp_proto::types::LineType;
+use wpnp_proto::types::{LineType, RawString, UserName};
 
 /// Which seed datagram (`'Q'`, `'R'`/`'S'`, `'T'`; 02-peer-cache §7) reached the node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SeedKind {
     /// `'Q'`: a node-list query.
     Query,
@@ -19,11 +20,12 @@ pub enum SeedKind {
 
 /// A logged-in secondary of the node, see [`NodeHandle::secondaries`](crate::NodeHandle).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SecondaryInfo {
-    /// Full user name, `base_<client ID>`, with the bytes shown lossily.
-    pub name: String,
+    /// Full user name, `base_<client ID>`; opaque bytes (see [`UserName`]).
+    pub name: UserName,
     /// The secondary's IP address and the data port it announced at login.
-    pub addr: SocketAddr,
+    pub addr: SocketAddrV4,
     /// The client ID the node assigned.
     pub client_id: u16,
     /// Line type announced at login.
@@ -38,6 +40,7 @@ pub struct SecondaryInfo {
 
 /// An established P-link, see [`NodeHandle::links`](crate::NodeHandle).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LinkInfo {
     /// IP of the peer primary.
     pub peer: Ipv4Addr,
@@ -49,6 +52,7 @@ pub struct LinkInfo {
 
 /// Something that happened in the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NodeEvent {
     /// A P-link is established.
     LinkUp {
@@ -65,19 +69,19 @@ pub enum NodeEvent {
     /// A secondary logged in.
     SecondaryLogin {
         /// Its full user name.
-        name: String,
+        name: UserName,
         /// Its TCP address.
-        addr: SocketAddr,
+        addr: SocketAddrV4,
     },
     /// A secondary session ended.
     SecondaryGone {
         /// Its full user name, empty if it never logged in.
-        name: String,
+        name: UserName,
     },
     /// A search of a local secondary was flooded to the mesh.
     SearchFlooded {
         /// The secondary's full user name.
-        secondary: String,
+        secondary: UserName,
         /// The secondary's own search id.
         search_id: u32,
         /// The P-frame sequence that identifies the search in the mesh.
@@ -95,38 +99,38 @@ pub enum NodeEvent {
     /// A result datagram was forwarded to a local secondary as `0x177A`.
     ResultDelivered {
         /// The secondary's full user name.
-        secondary: String,
+        secondary: UserName,
         /// The secondary's search id.
         search_id: u32,
-    },
-    /// A private message reached the node's own user.
-    PrivateMessage {
-        /// Sender's full user name.
-        from: String,
-        /// The text, as received.
-        text: Vec<u8>,
     },
     /// A rename notice (`H`) arrived.
     Renamed {
         /// Name before.
-        old_name: String,
+        old_name: UserName,
         /// Name after.
-        new_name: String,
+        new_name: UserName,
         /// Sender of the notice.
         from: SocketAddrV4,
     },
-    /// A seed datagram arrived. The node does not take part in the seed exchange, so it only
-    /// counts and reports them.
+    /// A seed datagram arrived. A node only answers or counts these, it takes no part in the
+    /// exchange it did not start (see [`NodeConfig::seeds`](crate::NodeConfig::seeds)).
     SeedDatagram {
         /// Sender.
         from: SocketAddrV4,
         /// Which of the family it is.
         kind: SeedKind,
     },
+    /// A node list was uploaded to a seed (`'T', 04-primary §7.5).
+    SeedUploaded {
+        /// The seed.
+        seed: SocketAddrV4,
+        /// Records in the list.
+        nodes: usize,
+    },
     /// A channel announcement (`G`) was forwarded to secondaries.
     ChannelSeen {
         /// The channel's base name.
-        name: String,
+        name: RawString,
         /// The node's address.
         from: Ipv4Addr,
     },
@@ -134,6 +138,7 @@ pub enum NodeEvent {
 
 /// A snapshot of the node's state, published after every change.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NodeStatus {
     /// IPs of the established P-links.
     pub links: Vec<Ipv4Addr>,
@@ -143,11 +148,15 @@ pub struct NodeStatus {
     pub known_nodes: usize,
     /// The node's own address once known (the `N` frame header origin).
     pub own_ip: Option<Ipv4Addr>,
+    /// P-link slots still advertised (what the node's own record shows).
+    pub spare_primary: u8,
+    /// Secondary slots still advertised (what the node's own record shows).
+    pub spare_secondary: u8,
 }
 
 /// Monotonic counters, updated by the node.
 #[derive(Debug, Default)]
-pub struct Metrics {
+pub struct NodeMetrics {
     pub(crate) frames_in: AtomicU64,
     pub(crate) frames_relayed: AtomicU64,
     pub(crate) frames_dropped: AtomicU64,
@@ -164,11 +173,15 @@ pub struct Metrics {
     pub(crate) whois_relayed: AtomicU64,
     pub(crate) browses_relayed: AtomicU64,
     pub(crate) transfers_relayed: AtomicU64,
+    pub(crate) refused_pending: AtomicU64,
+    pub(crate) refused_blocked: AtomicU64,
+    pub(crate) seeds_uploaded: AtomicU64,
 }
 
-/// Plain copy of [`Metrics`].
+/// Plain copy of [`NodeMetrics`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MetricsSnapshot {
+#[non_exhaustive]
+pub struct NodeMetricsSnapshot {
     /// P-frames received.
     pub frames_in: u64,
     /// P-frames forwarded to other links.
@@ -201,18 +214,24 @@ pub struct MetricsSnapshot {
     pub browses_relayed: u64,
     /// Transfer notices relayed (either direction).
     pub transfers_relayed: u64,
+    /// Connections closed before classification because too many were pending.
+    pub refused_pending: u64,
+    /// Connections closed on sight because the address is on the blocklist.
+    pub refused_blocked: u64,
+    /// Node lists uploaded to seeds (`'T'`).
+    pub seeds_uploaded: u64,
 }
 
-impl Metrics {
+impl NodeMetrics {
     pub(crate) fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Read all counters.
     #[must_use]
-    pub fn snapshot(&self) -> MetricsSnapshot {
+    pub fn snapshot(&self) -> NodeMetricsSnapshot {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        MetricsSnapshot {
+        NodeMetricsSnapshot {
             frames_in: g(&self.frames_in),
             frames_relayed: g(&self.frames_relayed),
             frames_dropped: g(&self.frames_dropped),
@@ -229,6 +248,9 @@ impl Metrics {
             whois_relayed: g(&self.whois_relayed),
             browses_relayed: g(&self.browses_relayed),
             transfers_relayed: g(&self.transfers_relayed),
+            refused_pending: g(&self.refused_pending),
+            refused_blocked: g(&self.refused_blocked),
+            seeds_uploaded: g(&self.seeds_uploaded),
         }
     }
 }

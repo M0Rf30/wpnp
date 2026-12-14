@@ -1,20 +1,22 @@
 //! The chat client (06-chat §2–§8): join a channel, report what happens in it, send text and
 //! actions, follow redirects.
 //!
-//! [`Client::connect`] parses the channel name, connects to the host it names, runs the
+//! [`ChatClient::connect`] parses the channel name, connects to the host it names, runs the
 //! `0x57`/`0x58` handshake, sends `0x13ED` and `0x64` and returns once the host confirmed the
-//! join with the client's own `0x71`. The session then runs in its own task; the [`Client`]
-//! handle sends and the [`Events`] stream reports everything the host sends.
+//! join with the client's own `0x71`. The session then runs in its own task; the [`ChatClient`]
+//! handle sends and the [`ChatEvents`] stream reports everything the host sends.
 
 mod config;
 mod events;
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
 use wpnp_cipher::HandshakePair;
@@ -25,8 +27,8 @@ use wpnp_proto::chat::{
 use wpnp_proto::frame::Frame;
 use wpnp_proto::types::{LineType, RawString, UserName};
 
-pub use config::ClientConfig;
-pub use events::{Disconnect, Event, Events};
+pub use config::ChatClientConfig;
+pub use events::{ChatDisconnect, ChatEvent, ChatEvents};
 
 use crate::error::{Error, Result};
 
@@ -47,7 +49,7 @@ struct State {
 
 #[derive(Debug)]
 struct Shared {
-    cmd: mpsc::UnboundedSender<Command>,
+    cmd: mpsc::Sender<Command>,
     state: Mutex<State>,
     me: UserName,
 }
@@ -55,7 +57,7 @@ struct Shared {
 /// Handle to a joined channel. Cloning shares the session; it ends when the last handle is
 /// dropped or [`shutdown`](Self::shutdown) is called.
 #[derive(Clone, Debug)]
-pub struct Client {
+pub struct ChatClient {
     shared: Arc<Shared>,
 }
 
@@ -67,16 +69,27 @@ enum Step {
 
 /// Frame interpretation shared by the join phase and the running session.
 struct Core {
-    tx: mpsc::UnboundedSender<Event>,
+    tx: mpsc::Sender<ChatEvent>,
+    dropped: Arc<AtomicU64>,
     shared: Arc<Shared>,
     peer: SocketAddrV4,
     joined: bool,
 }
 
 impl Core {
-    fn emit(&self, e: Event) {
-        // The receiver may be gone while the handle is still in use; events are then dropped.
-        let _ = self.tx.send(e);
+    fn emit(&self, e: ChatEvent) {
+        match self.tx.try_send(e) {
+            // The receiver may be gone while the handle is still in use.
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The last event: waited for (up to `limit`) instead of dropped when the queue is full.
+    async fn emit_last(&self, e: ChatEvent, limit: Duration) {
+        let _ = timeout(limit, self.tx.send(e)).await;
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -93,10 +106,10 @@ impl Core {
             st.users.retain(|u| u.key() != entry.key());
             st.users.push(entry.clone());
         }
-        self.emit(Event::UserJoined { entry, real_ip });
+        self.emit(ChatEvent::UserJoined { entry, real_ip });
         if own && !self.joined {
             self.joined = true;
-            self.emit(Event::Joined);
+            self.emit(ChatEvent::Joined);
         }
     }
 
@@ -106,7 +119,7 @@ impl Core {
             st.users.retain(|u| u.key() != entry.key());
             st.users.push(entry.clone());
         }
-        self.emit(Event::UserListed(entry));
+        self.emit(ChatEvent::UserListed(entry));
     }
 
     fn on_frame(&mut self, frame: &Frame) -> Step {
@@ -122,23 +135,23 @@ impl Core {
             HostMessage::LoginAccepted | HostMessage::LoginMarker | HostMessage::Keepalive => {}
             HostMessage::Topic(t) => {
                 self.state().topic = Some(t.clone());
-                self.emit(Event::Topic(t));
+                self.emit(ChatEvent::Topic(t));
             }
             HostMessage::Motd(t) => {
                 self.state().motd.push(t.clone());
-                self.emit(Event::Motd(t));
+                self.emit(ChatEvent::Motd(t));
             }
             HostMessage::Renamed(base) => {
-                let channel = ChannelName::new(base.clone(), *self.peer.ip(), self.peer.port());
+                let channel = ChannelName::new(base.clone(), self.peer);
                 self.state().channel = channel.clone();
-                self.emit(Event::Renamed { base, channel });
+                self.emit(ChatEvent::Renamed { base, channel });
             }
             HostMessage::UserJoined(e) | HostMessage::LegacyJoined(e) => self.user_joined(e, None),
             HostMessage::UserJoinedReal(r) => self.user_joined(r.entry, Some(r.real_ip)),
             HostMessage::UserListed(e) | HostMessage::LegacyListed(e) => self.user_listed(e),
             HostMessage::UserLeft(k) => {
                 self.state().users.retain(|u| u.key() != k);
-                self.emit(Event::UserLeft(k));
+                self.emit(ChatEvent::UserLeft(k));
             }
             HostMessage::UserUpdated(u) | HostMessage::LegacyUpdated(u) => {
                 {
@@ -146,45 +159,49 @@ impl Core {
                     st.users.retain(|e| e.key() != u.old);
                     st.users.push(u.new.clone());
                 }
-                self.emit(Event::UserUpdated {
+                self.emit(ChatEvent::UserUpdated {
                     old: u.old,
                     new: u.new,
                 });
             }
-            HostMessage::Chat(l) => self.emit(Event::Chat {
+            HostMessage::Chat(l) => self.emit(ChatEvent::Chat {
                 sender: l.sender,
                 text: l.text,
                 flag: l.flag,
             }),
-            HostMessage::Action(l) => self.emit(Event::Action {
+            HostMessage::Action(l) => self.emit(ChatEvent::Action {
                 name: l.name,
                 text: l.text,
             }),
-            HostMessage::System(t) => self.emit(Event::System(t)),
-            HostMessage::NameLine(t) => self.emit(Event::Prompt(t)),
+            HostMessage::System(t) => self.emit(ChatEvent::System(t)),
+            HostMessage::NameLine(t) => self.emit(ChatEvent::Prompt(t)),
             HostMessage::Redirect(t) => match ChannelName::parse(t.as_bytes()) {
                 Ok(ch) => {
-                    self.emit(Event::Redirect(ch.clone()));
+                    self.emit(ChatEvent::Redirect(ch.clone()));
                     return Step::Redirect(ch);
                 }
                 Err(e) => tracing::debug!(error = %e, "ignoring redirect to a malformed name"),
             },
-            HostMessage::Unknown(f) => self.emit(Event::Unknown(f)),
+            HostMessage::Unknown(f) => self.emit(ChatEvent::Unknown(f)),
+            _ => tracing::debug!(
+                id = frame.id,
+                "ignoring a message this version does not know"
+            ),
         }
         Step::Continue
     }
 }
 
-impl Client {
+impl ChatClient {
     /// Join the channel named by the full name `channel` (06-chat §1): connect to the host it
     /// names, log in and wait for the join. A host that redirects the joining client is followed
-    /// up to [`max_redirects`](ClientConfig::max_redirects) times.
-    pub async fn connect(channel: &[u8], cfg: &ClientConfig) -> Result<(Self, Events)> {
+    /// up to [`max_redirects`](ChatClientConfig::max_redirects) times.
+    pub async fn connect(channel: &[u8], cfg: ChatClientConfig) -> Result<(Self, ChatEvents)> {
         let mut target = ChannelName::parse(channel)?;
         let mut from: Option<RawString> = None;
         let mut redirects = 0;
         loop {
-            match Self::connect_once(&target, from.as_ref(), cfg).await {
+            match Self::connect_once(&target, from.as_ref(), &cfg).await {
                 Err(Error::Redirected(next)) => {
                     redirects += 1;
                     if redirects > cfg.max_redirects {
@@ -198,23 +215,22 @@ impl Client {
         }
     }
 
-    /// Join `to` after the session in `from` ended with [`Disconnect::Redirected`]: the login
+    /// Join `to` after the session in `from` ended with [`ChatDisconnect::Redirected`]: the login
     /// is preceded by the redirect notice `0x13EE` (06-chat §3.2, §8).
     pub async fn connect_redirected(
         from: &ChannelName,
         to: &ChannelName,
-        cfg: &ClientConfig,
-    ) -> Result<(Self, Events)> {
-        Self::connect_once(to, Some(&from.to_raw()), cfg).await
+        cfg: ChatClientConfig,
+    ) -> Result<(Self, ChatEvents)> {
+        Self::connect_once(to, Some(&from.to_raw()), &cfg).await
     }
 
     async fn connect_once(
         channel: &ChannelName,
         redirected_from: Option<&RawString>,
-        cfg: &ClientConfig,
-    ) -> Result<(Self, Events)> {
-        let addr = SocketAddr::V4(channel.addr);
-        let c = conn::connect_tcp(addr, HandshakePair::Alt, &cfg.handshake)
+        cfg: &ChatClientConfig,
+    ) -> Result<(Self, ChatEvents)> {
+        let c = conn::connect_tcp(channel.addr, HandshakePair::Chat, &cfg.handshake)
             .await?
             .into_session()?;
         let (_, reader, writer) = c.into_split();
@@ -227,16 +243,16 @@ impl Client {
         stream: S,
         channel: &ChannelName,
         redirected_from: Option<&RawString>,
-        cfg: &ClientConfig,
-    ) -> Result<(Self, Events)>
+        cfg: ChatClientConfig,
+    ) -> Result<(Self, ChatEvents)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let c = conn::connect(stream, HandshakePair::Alt, &cfg.handshake)
+        let c = conn::connect(stream, HandshakePair::Chat, &cfg.handshake)
             .await?
             .into_session()?;
         let (_, reader, writer) = c.into_split();
-        Self::establish(reader, writer, channel, redirected_from, cfg).await
+        Self::establish(reader, writer, channel, redirected_from, &cfg).await
     }
 
     async fn establish<S>(
@@ -244,8 +260,8 @@ impl Client {
         mut writer: FrameWriter<S>,
         channel: &ChannelName,
         redirected_from: Option<&RawString>,
-        cfg: &ClientConfig,
-    ) -> Result<(Self, Events)>
+        cfg: &ChatClientConfig,
+    ) -> Result<(Self, ChatEvents)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -268,8 +284,9 @@ impl Client {
                 .map_err(|_| Error::Timeout("write"))??;
         }
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(cfg.send_capacity.max(1));
+        let (ev_tx, ev_rx) = mpsc::channel(cfg.event_capacity.max(1));
+        let dropped = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
             cmd: cmd_tx,
             state: Mutex::new(State {
@@ -282,6 +299,7 @@ impl Client {
         });
         let mut core = Core {
             tx: ev_tx,
+            dropped: Arc::clone(&dropped),
             shared: Arc::clone(&shared),
             peer: channel.addr,
             joined: false,
@@ -312,7 +330,7 @@ impl Client {
             write_timeout: cfg.write_timeout,
         };
         tokio::spawn(actor.run());
-        Ok((Self { shared }, Events::new(ev_rx)))
+        Ok((Self { shared }, ChatEvents::new(ev_rx, dropped)))
     }
 
     /// The channel as the client knows it (updated by renames).
@@ -361,8 +379,11 @@ impl Client {
     fn send_msg(&self, msg: &ClientMessage) -> Result<()> {
         self.shared
             .cmd
-            .send(Command::Send(msg.to_frame()?))
-            .map_err(|_| Error::SessionClosed)
+            .try_send(Command::Send(msg.to_frame()?))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => Error::QueueFull,
+                TrySendError::Closed(_) => Error::SessionClosed,
+            })
     }
 
     /// Send typed text the way the original client does (06-chat §6): control bytes become
@@ -412,7 +433,7 @@ impl Client {
     /// Flush what is queued, close the connection and wait until the session task has ended.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.shared.cmd.send(Command::Shutdown(tx)).is_ok() {
+        if self.shared.cmd.send(Command::Shutdown(tx)).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -421,7 +442,7 @@ impl Client {
 struct Actor<S> {
     reader: FrameReader<S>,
     writer: FrameWriter<S>,
-    commands: mpsc::UnboundedReceiver<Command>,
+    commands: mpsc::Receiver<Command>,
     core: Core,
     keepalive: Duration,
     idle: Duration,
@@ -430,11 +451,11 @@ struct Actor<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
     /// Send a frame; a write that stalls for `write_timeout` ends the connection.
-    async fn send(&mut self, frame: Frame) -> std::result::Result<(), Disconnect> {
+    async fn send(&mut self, frame: Frame) -> std::result::Result<(), ChatDisconnect> {
         match timeout(self.write_timeout, self.writer.send(frame)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(Disconnect::Error(e.into())),
-            Err(_) => Err(Disconnect::Timeout),
+            Ok(Err(e)) => Err(ChatDisconnect::Error(e.into())),
+            Err(_) => Err(ChatDisconnect::Timeout),
         }
     }
 
@@ -442,27 +463,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
         let mut ack = None;
         let why = self.drive(&mut ack).await;
         let _ = timeout(self.write_timeout, self.writer.close()).await;
-        self.core.emit(Event::Disconnected(why));
-        drop(self.core);
+        // A `shutdown()` caller is released first: it must not wait for a consumer that is slow.
         if let Some(tx) = ack {
             let _ = tx.send(());
         }
+        self.core
+            .emit_last(ChatEvent::Disconnected(why), self.write_timeout)
+            .await;
     }
 
-    async fn drive(&mut self, ack: &mut Option<oneshot::Sender<()>>) -> Disconnect {
+    async fn drive(&mut self, ack: &mut Option<oneshot::Sender<()>>) -> ChatDisconnect {
         let keepalive = match ClientMessage::Keepalive.to_frame() {
             Ok(f) => f,
-            Err(e) => return Disconnect::Error(e.into()),
+            Err(e) => return ChatDisconnect::Error(e.into()),
         };
         let mut last_sent = Instant::now();
         let mut last_recv = last_sent;
         loop {
             tokio::select! {
                 cmd = self.commands.recv() => match cmd {
-                    None => return Disconnect::Shutdown,
+                    None => return ChatDisconnect::Shutdown,
                     Some(Command::Shutdown(tx)) => {
                         *ack = Some(tx);
-                        return Disconnect::Shutdown;
+                        return ChatDisconnect::Shutdown;
                     }
                     Some(Command::Send(f)) => {
                         if let Err(d) = self.send(f).await {
@@ -472,12 +495,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
                     }
                 },
                 frame = self.reader.next() => match frame {
-                    None => return Disconnect::PeerClosed,
-                    Some(Err(e)) => return Disconnect::Error(e.into()),
+                    None => return ChatDisconnect::PeerClosed,
+                    Some(Err(e)) => return ChatDisconnect::Error(e.into()),
                     Some(Ok(f)) => {
                         last_recv = Instant::now();
                         if let Step::Redirect(to) = self.core.on_frame(&f) {
-                            return Disconnect::Redirected(to);
+                            return ChatDisconnect::Redirected(to);
                         }
                     }
                 },
@@ -487,7 +510,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
                     }
                     last_sent = Instant::now();
                 }
-                () = sleep_until(last_recv + self.idle) => return Disconnect::Timeout,
+                () = sleep_until(last_recv + self.idle) => return ChatDisconnect::Timeout,
             }
         }
     }

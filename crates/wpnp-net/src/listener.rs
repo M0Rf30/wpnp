@@ -21,11 +21,21 @@ use crate::error::{Error, Result};
 
 /// Parameters of [`classify`].
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ClassifyOptions {
     /// Time allowed for the connector to send its first bytes after the digit.
     pub timeout: Duration,
     /// Greeting digit (default `'1'`).
     pub digit: u8,
+}
+
+impl ClassifyOptions {
+    /// These options with another limit for the connector's first bytes.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 impl Default for ClassifyOptions {
@@ -40,6 +50,7 @@ impl Default for ClassifyOptions {
 /// What an accepted connection turned out to be. `consumed` always holds exactly the bytes read
 /// from the stream so far; see [`Prefixed`] to hand the stream on as if nothing had been read.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Incoming<S> {
     /// A download request: the first three bytes were `GET` (05-transfer §4.2). The request line
     /// follows on the stream.

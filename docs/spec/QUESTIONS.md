@@ -137,3 +137,117 @@ All 17 earlier points are answered in `07-opennap.md` §19 and the server follow
 - **`10014`.** Sent only as the answer to a password mismatch. A received `10014` is ignored (no account import).
 - **Search ids** are 8-digit uppercase hex; foreign ids are echoed verbatim.
 - **Not implemented:** `10115`–`10125` replies beyond the local `404` forms, `10206`/`10207`, `10301`/`10302` (§19.11).
+
+## PubShareTransferChat (wpnp-share, wpnp-transfer, wpnp-chat)
+
+Points where the spec is silent; the conservative behaviour is implemented.
+
+1. **05-transfer §4.2, where the request line ends.** The line has no terminator; the bytes after the
+   mode letter belong to the record stream. `wpnp-transfer` treats `M` followed by at least 8 bytes, or by
+   bytes that are not padding, as "records follow in the same read". A mode letter with a shorter
+   remainder is read as before. Is there a rule on how many bytes follow a plain (offset) request line?
+   **ANSWERED** → `05-transfer.md` §4.2 ("Bytes after the request line"): no byte follows an offset line, and in
+   range mode only 8-byte records follow, sent after the size text is read. How the original splits line and records
+   in one segment is UNVERIFIED. The tolerant heuristic is acceptable; keep it.
+2. **05-transfer §6, part files on a contradicting range.** When a range overlap differs from bytes the same
+   connection delivered earlier, the part file is kept and the download ends as interrupted; only a mismatch
+   against the bytes of an earlier session (resume tail compare) deletes it. Should a contradicting overlap
+   also delete the part file?
+   **ANSWERED** → `05-transfer.md` §4.2 ("Overlap mismatch"): the original ends the transfer with an error; whether it
+   deletes its partial file is UNVERIFIED. Local choice; the current behaviour is acceptable.
+3. **05-transfer §5.2, refusal reasons.** An upload policy can only answer "busy" or "not shared": the wire has
+   no refusal text. Is there a status text a client shows for "not allowed" that a policy could use?
+   **ANSWERED** → `05-transfer.md` §5.2 ("Refusal reasons on the wire"): no such text exists. Only `Busy (N in queue)`
+   and `File not shared` (and the TCP `INVALID REQUEST`). Map "not allowed" to `File not shared`.
+4. **06-chat §10, `/watchcmds`.** Not implemented (the host does not forward other users' commands to
+   watchers); the spec describes the command but not which level it needs. Left as a known gap.
+   **ANSWERED** → `06-chat.md` §9.2: level 200 (same as `/kickall`); it makes the host echo other users' command
+   lines to the issuer as `0xD3` lines, with login-command arguments hidden. Implementing it is optional.
+5. **06-chat §9, per-address limit.** The spec has no cap on connections per address; the host caps them
+   (default 5, loopback exempt) and answers with the ordinary join refusal. Is there a canonical refusal?
+   **ANSWERED** → `06-chat.md` §3.3: no canonical refusal; every refusal is a silent close, so the cap is fine as built.
+   (UNVERIFIED that the original has no per-address cap.)
+
+## PubProto (wpnp-cipher, wpnp-proto)
+
+- **Vector `udp-m-c-kind3-example`** (see ImplPrimary above) was a three-string payload for a four-string
+  subtype. The vector is corrected to four strings and the round-trip test no longer skips it; the
+  ImplPrimary entry is obsolete. **ANSWERED** (2026-12-14): nothing to change; `05-transfer.md` §3.5 has four strings.
+- **04 §5, `0x0F42400` wrap.** "When it would exceed 0x0F42400 it wraps": implemented inclusive
+  (`SEQUENCE_MAX = 0x00F4_2400` is a valid counter, the next one is `SEQUENCE_START`). Is 0x0F42400 itself
+  sent, or the first wrapped value? **ANSWERED** → `04-primary.md` §5.4: a frame takes the counter value, then the
+  counter is incremented and reset to 1000 once it is larger than 0x0F42400. 0x0F42400 is sent; the next frame
+  carries 1000. The implementation is correct.
+- **04 §10.1, keyword frame with only the second string.** The decoder accepts it (the filter copies each
+  string only when non-empty). `KeywordSearchFrame::encode` refuses an empty `keywords`, the conservative
+  choice, because a sender that leaves the first string empty has no specified meaning on the receiving side.
+  **ANSWERED** → `04-primary.md` §10.1: such a frame is wire-identical to a keywords-only frame, so receivers read
+  the one string as the query; the use of a real second string by the original is UNVERIFIED. Refusing an empty
+  first string in the encoder and accepting one or two strings in the decoder are both correct.
+- **03 §7.6 `RenameQueued` length.** The message must be exactly `n+7` bytes, while 03 §3 says receivers
+  should tolerate trailing bytes elsewhere. Implemented exactly (a longer payload is refused).
+  **ANSWERED** → `03-secondary.md` §3 and §7.6: `0x038E` is an exact-length message in the original primary; a
+  wrong length is dropped silently and the connection stays open (it is not closed). Exact is correct; on the
+  primary side do not close the connection on a bad length.
+
+## PubNap (opennap)
+
+- **07 §12.8, `10014` received.** The older record wins (ours is kept and announced back when its
+  `created` is smaller); the peer's record replaces ours otherwise. Only hashes in our own format
+  (`argon2id$…`) are adopted, because a foreign hash cannot be verified here; `unknown` as email
+  keeps the old address. Is "older wins" what the original does when both sides hold the nick?
+  **ANSWERED** → `07-opennap.md` §12.8, "Which record wins": yes. The older `created` keeps its record (and
+  re-announces it); on a tie or a newer received record the receiver adopts and re-floods it. Declining a hash
+  you cannot verify and keeping the old email are local deviations, as marked there. Source-read, not captured.
+- **07 §12.5, `10024` trigger.** Sent toward the link of a remote target of level Moderator or
+  higher, which delivers it to the moderator if its modes include `WHOIS`; the audit wording
+  ("requester is a moderator") read as imprecise against the spec text. Please confirm.
+  **ANSWERED** → `07-opennap.md` §12.5 (whois row): confirmed. The condition is on the **target** (remote, level
+  Moderator or higher, not the requester); the requester's level is irrelevant. The audit wording is wrong.
+- **07 §12.2/§12.3, passwords in link logins.** The link `LOGIN` carries the user's plaintext
+  password, so a server keeps it (zeroized) only while it has peers configured; users who logged in
+  before the first peer was added are announced with `*` and refused by a server that holds an
+  account of that nick. Is there a way to announce a user without the password?
+  **ANSWERED** → `07-opennap.md` §12.8, "Passwords without clear text": no. The link form has only the typed
+  password; a placeholder is treated as a wrong password by a peer that holds an account for the nick and ignored
+  by one that does not. The implemented behaviour is as good as the reference allows; withholding such users from
+  links, or sending the account's `10014` first, are the alternatives.
+- **07 §8, `701`/`702` over links.** Not relayed (the spec lists no link form); each server keeps its
+  own account record until the next `10014` exchange. Is a relay form expected?
+  **ANSWERED** → `07-opennap.md` §12.5 (700–703 row): yes. The reference floods `701 :<nick> <password>` and
+  `702 :<nick> <email>` to all peers (also when the origin server holds no account); each peer with an account
+  applies it. Source-read, not captured. `opennap` should relay both and apply them to a held account.
+
+## PubNetPrimary (wpnp-net, wpnp-primary)
+
+- **03 §8.1 vs 04 §8.2/§10.2, search rate.** 03 §8.1 says a secondary may start 50 searches per
+  60 s; 04 §8.2 and §10.2 give the primary 10 search slots per 60 s. A client that sends 50 gets
+  refused by a primary that follows 04. The client default (`SecondaryConfig::max_searches_per_minute`)
+  and the node limiter are 10 (the conservative value); the client value is configurable. Which is
+  right?
+  **ANSWERED** → `03-secondary.md` §8.1 and `04-primary.md` §10.2: **10** per 60 s (10 slots, at most 4 equal
+  queries). The 50 in the old 03 text was a mistake (VERIFIED against the original limiter, which has 10 slots); it is
+  corrected. The implemented 10 is right; a client must not exceed it. (The older "50 searches/min" in the
+  ImplNetCore answer above is superseded.)
+- **04 §7.5, seed `Q`/`T` upload: which records are "own records".** The node uploads only table
+  records (at most 100, `Filter::Any`, ≤ 1200 bytes), never itself, and only to the seeds it is
+  configured with (`NodeConfig::seeds`, empty by default). Should the node's own record be included?
+  **ANSWERED** → `04-primary.md` §7.5: no. The original's serialiser walks the node table only and adds no
+  record for the sender; the seed takes the sender's address from the UDP source. The implementation is correct.
+- **04 §7.5, the `R`/`S` interval.** The divisor is used only when it is at least 1801 (default
+  1801, `NodeConfig::seed_divisor`). The spec does not say what happens below that; the node then
+  uses 1801.
+  **ANSWERED** → `04-primary.md` §7.5: a value below 1801 is ignored and the **previous** divisor is kept;
+  the original's initial divisor is **36000**, not 1801. The per-check chance is 1/divisor; the time unit of
+  the check is UNVERIFIED. Change the default to 36000 and keep the previous value on a small reply.
+- **The node's own local user.** 04 does not say how the node's own user is represented. It is an
+  in-process `Secondary` session (`NodeHandle::local_user`), admitted outside the per-address and
+  slot-full refusals, one at a time. Is a single local user the intended model?
+  **ANSWERED** → `04-primary.md` §12 ("Own user"): yes, exactly one, found before secondaries in name lookups;
+  admitting it outside the slot count and per-address limits is a recommended design, not a wire rule.
+- **03 §10.4, private message acknowledgement.** The client acknowledges automatically with `SENT`
+  unless `auto_ack_pm` is turned off, then `Secondary::ack_pm` sends the status chosen by the
+  application. The spec does not say whether the acknowledgement may be delayed.
+  **ANSWERED** → `04-primary.md` §11.3: it may be delayed, but the primary keeps the transaction only about 30 s,
+  so send it within a few seconds and never after ~30 s (a late one is dropped and the sender gets no `0x13ED`).
+  Whether the original answers instantly is UNVERIFIED. Add a deadline (about 25 s) to `ack_pm`.

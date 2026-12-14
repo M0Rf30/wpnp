@@ -454,7 +454,7 @@ async fn accounts_survive_a_restart_and_are_hashed_on_disk() {
     let path = dir.path().join("users.db");
     let start_it = |path: &std::path::Path| {
         let store = FileStore::open(path, 0).expect("store");
-        Server::start(cfg("nsrv.nap"), Box::new(store))
+        Server::start(cfg("nsrv.nap"), store)
     };
     let srv = start_it(&path).await.expect("start");
     let mut c = Raw::login_with(srv.local_addr(), "keeper", "s3cr3t-pass", 6699, 3).await;

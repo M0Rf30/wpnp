@@ -1,14 +1,13 @@
 //! `wpnp nap-server`: an OpenNap server, optionally linked with others.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use opennap::proto::Level;
 use opennap::server::{
-    Account, ChannelDef, FileStore, MemoryStore, PeerConfig, Server, ServerConfig, ServerEvent,
-    UserStore, hash_password, verify_password,
+    ChannelDef, FileStore, MemoryStore, PeerConfig, Server, ServerEvent, UserStore, ensure_admin,
+    read_motd,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::{MissedTickBehavior, interval};
@@ -17,46 +16,8 @@ use crate::cli::NapServerArgs;
 use crate::settings::Settings;
 use crate::util::{read_secret_file, shutdown_signal, ts};
 
-const DEFAULT_BIND: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8888);
+const DEFAULT_BIND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8888);
 const DEFAULT_NAME: &str = "opennap.local";
-
-/// `NAME@HOST:PORT[:PASSWORD]`. The password is proven both ways; without one in the spec,
-/// `default_password` is used.
-fn parse_link(spec: &str, default_password: Option<&str>) -> Result<PeerConfig> {
-    // The spec may hold a password: it never goes into a message.
-    let shown = spec.split(':').take(2).collect::<Vec<_>>().join(":");
-    let bad = || anyhow!("`{shown}` is not NAME@HOST:PORT[:PASSWORD]");
-    let (name, rest) = spec.split_once('@').ok_or_else(bad)?;
-    let mut parts = rest.splitn(3, ':');
-    let host = parts.next().filter(|h| !h.is_empty()).ok_or_else(bad)?;
-    let port: u16 = parts.next().and_then(|p| p.parse().ok()).ok_or_else(bad)?;
-    let password = parts
-        .next()
-        .or(default_password)
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| {
-            anyhow!("link `{shown}` names no password; give one or --link-password[-file]")
-        })?;
-    if name.is_empty() {
-        return Err(bad());
-    }
-    Ok(PeerConfig::new(name, format!("{host}:{port}"), password))
-}
-
-/// `#NAME` or `#NAME:TOPIC`.
-fn parse_channel(spec: &str) -> Result<ChannelDef> {
-    let (name, topic) = spec.split_once(':').unwrap_or((spec, ""));
-    if !name.starts_with(['#', '&']) || name.len() < 2 {
-        bail!("channel `{spec}` must look like #NAME or #NAME:TOPIC");
-    }
-    Ok(ChannelDef {
-        name: name.to_owned(),
-        level: Level::User,
-        limit: 0,
-        topic: topic.to_owned(),
-    })
-}
 
 /// The administrator accounts asked for, as (nick, password): `NICK:PASSWORD` from the
 /// config file or the command line, `NICK` with the password of `WPNP_NAP_ADMIN_PASSWORD`, and
@@ -101,90 +62,8 @@ fn admin_accounts(specs: &[&str], file: Option<&Path>) -> Result<Vec<(String, St
     Ok(out)
 }
 
-/// Make `nick` an administrator with `password` in the store: a new account, or the existing
-/// one raised to `Admin` with the password reset. Done before the server listens, so that
-/// nobody can log in as the nick first.
-fn create_admin(
-    store: &mut dyn UserStore,
-    nick: &str,
-    password: &str,
-    max_nick: usize,
-) -> Result<()> {
-    if nick.is_empty() || nick.len() > max_nick || !nick.bytes().all(|b| b.is_ascii_graphic()) {
-        bail!("`{nick}` is not a usable nick for an administrator");
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    match store.get(nick) {
-        Some(acc)
-            if acc.level == Level::Admin
-                && verify_password(password.as_bytes(), &acc.pass_hash) =>
-        {
-            Ok(())
-        }
-        Some(mut acc) => {
-            acc.pass_hash = hash_password(password.as_bytes());
-            acc.level = Level::Admin;
-            if store.update(acc) {
-                Ok(())
-            } else {
-                bail!("cannot update the account of {nick}")
-            }
-        }
-        None => store
-            .insert(Account {
-                nick: nick.to_owned(),
-                pass_hash: hash_password(password.as_bytes()),
-                email: String::new(),
-                level: Level::Admin,
-                created: now,
-                last_seen: now,
-                flags: 0,
-            })
-            .with_context(|| format!("cannot create the administrator {nick}")),
-    }
-}
-
-fn read_motd(path: &Path) -> Result<Vec<String>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read the MOTD file {}", path.display()))?;
-    Ok(text.lines().map(str::to_owned).collect())
-}
-
 pub async fn run(s: &Settings, a: NapServerArgs) -> Result<()> {
     let file = &s.nap_server;
-    let mut cfg = ServerConfig {
-        name: s
-            .name_flag
-            .clone()
-            .or_else(|| file.name.clone())
-            .unwrap_or_else(|| DEFAULT_NAME.to_owned()),
-        bind: a.bind.or(file.bind).unwrap_or(DEFAULT_BIND),
-        ..ServerConfig::default()
-    };
-    if let Some(path) = a.motd.as_ref().or(file.motd.as_ref()) {
-        cfg.motd = read_motd(path)?;
-    }
-    if let Some(n) = a.max_users.or(file.max_users) {
-        cfg.max_users = n;
-    }
-    if let Some(n) = a.max_clones {
-        cfg.max_clones = n;
-    }
-    cfg.registered_only = a.registered_only;
-    cfg.auto_register = !a.no_auto_register;
-    cfg.link_retry = a.link_retry;
-    if let Some(level) = a.link_compression.or(file.link_compression) {
-        if level > 9 {
-            bail!("link_compression must be 0-9");
-        }
-        cfg.link_compression = level;
-    }
-    cfg.login_interval = a.login_interval;
-    cfg.register_interval = a.register_interval;
-    cfg.max_accounts_per_ip = a.max_accounts_per_ip;
-
     let link_password = match &a.link_password_file {
         Some(path) => Some(read_secret_file(path)?),
         None => a
@@ -197,13 +76,45 @@ pub async fn run(s: &Settings, a: NapServerArgs) -> Result<()> {
             })
             .or_else(|| file.link_password.clone()),
     };
-    for spec in file.link.iter().chain(&a.link) {
-        let mut peer = parse_link(spec, link_password.as_deref())?;
+    // The file's entries (and their validation) come from the library; the flags go on top.
+    let mut cfg = file.config_with_link_password(link_password.as_deref())?;
+    if let Some(name) = s.name_flag.clone() {
+        cfg.name = name;
+    } else if file.name.is_none() {
+        DEFAULT_NAME.clone_into(&mut cfg.name);
+    }
+    cfg.bind = a.bind.or(file.bind).unwrap_or(DEFAULT_BIND);
+    if let Some(path) = &a.motd {
+        cfg.motd = read_motd(path)?;
+    }
+    if let Some(n) = a.max_users {
+        cfg.max_users = n;
+    }
+    if let Some(n) = a.max_clones {
+        cfg.max_clones = n;
+    }
+    cfg.registered_only = a.registered_only;
+    cfg.auto_register = !a.no_auto_register;
+    cfg.link_retry = a.link_retry;
+    if let Some(level) = a.link_compression {
+        if level > 9 {
+            bail!("link_compression must be 0-9");
+        }
+        cfg.link_compression = level;
+    }
+    cfg.login_interval = a.login_interval;
+    cfg.register_interval = a.register_interval;
+    cfg.max_accounts_per_ip = a.max_accounts_per_ip;
+    for peer in &mut cfg.peers {
+        peer.auto_link = !a.no_auto_link;
+    }
+    for spec in &a.link {
+        let mut peer = PeerConfig::from_spec(spec, link_password.as_deref())?;
         peer.auto_link = !a.no_auto_link;
         cfg.peers.push(peer);
     }
-    for spec in file.channel.iter().chain(&a.channel) {
-        cfg.channels.push(parse_channel(spec)?);
+    for spec in &a.channel {
+        cfg.channels.push(ChannelDef::from_spec(spec)?);
     }
     let specs: Vec<&str> = file
         .admin
@@ -224,7 +135,7 @@ pub async fn run(s: &Settings, a: NapServerArgs) -> Result<()> {
     };
     // Before the listener exists; a failure stops the start.
     for (nick, password) in &accounts {
-        create_admin(store.as_mut(), nick, password, cfg.max_nick_length)?;
+        ensure_admin(store.as_mut(), nick, password, cfg.max_nick_length)?;
     }
 
     let server = Server::start(cfg.clone(), store)
@@ -314,63 +225,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn link_specs() {
-        let p = parse_link("beta.nap@10.0.0.2:8888:s3:cret", None).unwrap();
-        assert_eq!(
-            (p.name.as_str(), p.addr.as_str(), p.password_in.as_str()),
-            ("beta.nap", "10.0.0.2:8888", "s3:cret")
-        );
-        let p = parse_link("beta.nap@host.example:9000", Some("pw")).unwrap();
-        assert_eq!(
-            (p.addr.as_str(), p.password_out.as_str()),
-            ("host.example:9000", "pw")
-        );
-        assert!(parse_link("beta.nap@host:9000", None).is_err());
-        assert!(parse_link("host:9000:pw", None).is_err());
-        assert!(parse_link("@host:9000:pw", None).is_err());
-        assert!(parse_link("n@host:port:pw", None).is_err());
-    }
-
-    #[test]
     fn errors_do_not_echo_passwords() {
-        let e = parse_link("beta@host:notaport:hunter2", None)
-            .unwrap_err()
-            .to_string();
-        assert!(!e.contains("hunter2"), "{e}");
         let e = admin_accounts(&[":hunter2"], None).unwrap_err().to_string();
         assert!(!e.contains("hunter2"), "{e}");
     }
 
     #[test]
-    fn administrators_are_made_before_the_server_starts() {
-        let mut store = MemoryStore::new(10);
-        create_admin(&mut store, "root", "first", 19).unwrap();
-        let acc = store.get("root").unwrap();
-        assert_eq!(acc.level, Level::Admin);
-        assert!(verify_password(b"first", &acc.pass_hash));
-        // An account that exists is raised and gets the new password.
-        let mut acc = store.get("root").unwrap();
-        acc.level = Level::User;
-        assert!(store.update(acc));
-        create_admin(&mut store, "ROOT", "second", 19).unwrap();
-        let acc = store.get("root").unwrap();
-        assert_eq!(acc.level, Level::Admin);
-        assert!(verify_password(b"second", &acc.pass_hash));
-        // A full store or a bad nick stops the start.
-        let mut full = MemoryStore::new(1);
-        create_admin(&mut full, "a", "pw", 19).unwrap();
-        assert!(create_admin(&mut full, "b", "pw", 19).is_err());
-        assert!(create_admin(&mut store, "two words", "pw", 19).is_err());
-    }
-
-    #[test]
-    fn channel_and_account_specs() {
-        let c = parse_channel("#lobby:Welcome: all").unwrap();
-        assert_eq!(
-            (c.name.as_str(), c.topic.as_str()),
-            ("#lobby", "Welcome: all")
-        );
-        assert!(parse_channel("lobby").is_err());
+    fn account_specs() {
         let got = admin_accounts(&["root:a:b"], None).unwrap();
         assert_eq!(got, [("root".to_owned(), "a:b".to_owned())]);
         assert!(admin_accounts(&[":pw"], None).is_err());

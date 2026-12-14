@@ -9,6 +9,7 @@ use std::borrow::Cow;
 
 /// A colour from the palette of 06-chat §7.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Color {
     /// Scheme slot `01`–`08`: the RGB comes from the user's colour scheme.
     Slot(u8),

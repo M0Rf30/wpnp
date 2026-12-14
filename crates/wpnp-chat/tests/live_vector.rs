@@ -3,15 +3,15 @@
 
 mod common;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use common::{hex_field, user, vector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use wpnp_chat::{Client, ClientConfig, Event};
+use wpnp_chat::{ChatClient, ChatClientConfig, ChatEvent};
 use wpnp_cipher::{HandshakePair, KeyBlock, SessionKeys};
-use wpnp_proto::chat::{ChannelName, HostMessage, UserEntry, UserFlags};
+use wpnp_proto::chat::{ChannelName, HostMessage, UserEntry};
 use wpnp_proto::types::LineType;
 
 fn block(v: &[u8]) -> KeyBlock {
@@ -34,7 +34,7 @@ async fn live_capture_and_continuation() {
     );
 
     let channel = ChannelName::parse(b"WinMxWorld.Com_BABA1354BABE").unwrap();
-    let mut cfg = ClientConfig::new(user("wpnpobs123_43302"));
+    let mut cfg = ChatClientConfig::new(user("wpnpobs123_43302"));
     cfg.line_type = LineType::Isdn128k;
     cfg.port = 6699;
     cfg.handshake.local_block = Some(client_block);
@@ -56,18 +56,16 @@ async fn live_capture_and_continuation() {
         // The host's captured plaintext, then (with the continuing A->H state) the confirmation
         // of the join, which the capture was truncated before.
         wire.write_all(&host_cipher).await.unwrap();
-        let mut keys = SessionKeys::for_acceptor(HandshakePair::Alt, &host_block);
+        let mut keys = SessionKeys::for_acceptor(HandshakePair::Chat, &host_block).unwrap();
         let mut check = host_plain.clone();
         keys.send.encrypt_in_place(&mut check);
         assert_eq!(check, host_cipher, "A->C stream state of the vector");
-        let own = HostMessage::UserJoined(UserEntry {
-            name: user("wpnpobs123_43302"),
-            ip: Ipv4Addr::UNSPECIFIED,
-            port: 6699,
-            line_type: LineType::Isdn128k,
-            files: 0,
-            flags: UserFlags(0),
-        })
+        let own = HostMessage::UserJoined(UserEntry::new(
+            user("wpnpobs123_43302"),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 6699),
+            LineType::Isdn128k,
+            0,
+        ))
         .to_frame()
         .unwrap();
         let mut buf = BytesMut::new();
@@ -82,19 +80,19 @@ async fn live_capture_and_continuation() {
         got
     });
 
-    let (client, mut events) = Client::connect_stream(ours, &channel, None, &cfg)
+    let (client, mut events) = ChatClient::connect_stream(ours, &channel, None, cfg)
         .await
         .unwrap();
     // 0x3400 and 0x9905 are not modelled (06 §12), then the topic, the own join, Joined.
     let mut kinds = Vec::new();
     loop {
         let e = events.recv().await.unwrap();
-        let done = matches!(e, Event::Joined);
+        let done = matches!(e, ChatEvent::Joined);
         kinds.push(match e {
-            Event::Unknown(f) => format!("unknown {:#x}", f.id),
-            Event::Topic(t) => format!("topic {t}"),
-            Event::UserJoined { .. } => "join".to_string(),
-            Event::Joined => "joined".to_string(),
+            ChatEvent::Unknown(f) => format!("unknown {:#x}", f.id),
+            ChatEvent::Topic(t) => format!("topic {t}"),
+            ChatEvent::UserJoined { .. } => "join".to_string(),
+            ChatEvent::Joined => "joined".to_string(),
             other => panic!("unexpected {other:?}"),
         });
         if done {

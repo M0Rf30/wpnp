@@ -6,7 +6,9 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wpnp_proto::types::FileHash;
 
@@ -50,9 +52,25 @@ pub fn sampled_blocks(size: u64) -> impl Iterator<Item = u64> {
 ///
 /// Fails with `UnexpectedEof` when the reader has fewer than `size` bytes (a file that shrank).
 pub fn hash_reader<R: Read + Seek>(r: &mut R, size: u64) -> io::Result<[u8; 16]> {
+    hash_reader_until(r, size, &AtomicBool::new(false))
+}
+
+/// [`hash_reader`] that stops with [`io::ErrorKind::Interrupted`] as soon as `cancel` is set,
+/// checked before each sampled block.
+pub fn hash_reader_until<R: Read + Seek>(
+    r: &mut R,
+    size: u64,
+    cancel: &AtomicBool,
+) -> io::Result<[u8; 16]> {
     let mut state = [0u8; 16];
     let mut buf = vec![0u8; BLOCK_SIZE as usize];
     for idx in sampled_blocks(size) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "hashing cancelled",
+            ));
+        }
         let start = idx * BLOCK_SIZE;
         let len = (size - start).min(BLOCK_SIZE) as usize;
         r.seek(SeekFrom::Start(start))?;
@@ -64,14 +82,44 @@ pub fn hash_reader<R: Read + Seek>(r: &mut R, size: u64) -> io::Result<[u8; 16]>
 
 /// The 20-byte hash field (digest and size) of the file at `path` of length `size`.
 ///
-/// Fails with `InvalidInput` for sizes that do not fit the `u32` of the hash field.
+/// Fails with `InvalidInput` for sizes that do not fit the `u32` of the hash field. This blocks;
+/// call [`file_hash`] from async code.
 pub fn hash_file(path: &Path, size: u64) -> io::Result<FileHash> {
-    let size32 = u32::try_from(size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file larger than 4 GiB"))?;
+    hash_file_until(path, size, &AtomicBool::new(false))
+}
+
+/// [`hash_file`] that stops with [`io::ErrorKind::Interrupted`] once `cancel` is set.
+pub fn hash_file_until(path: &Path, size: u64, cancel: &AtomicBool) -> io::Result<FileHash> {
+    let size32 = u32::try_from(size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file size does not fit the 32-bit size field of the hash",
+        )
+    })?;
     let mut f = File::open(path)?;
-    let digest = hash_reader(&mut f, size)?;
+    let digest = hash_reader_until(&mut f, size, cancel)?;
     Ok(FileHash {
         digest,
         size: size32,
     })
+}
+
+/// Stops the blocking hash when the future that waits for it is dropped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// [`hash_file`] on a blocking thread. Dropping the future (a `select!` branch that lost, an
+/// aborted task) stops the hashing at the next sampled block instead of letting it run on.
+pub async fn file_hash(path: impl Into<PathBuf>, size: u64) -> io::Result<FileHash> {
+    let path = path.into();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _stop = StopOnDrop(Arc::clone(&cancel));
+    tokio::task::spawn_blocking(move || hash_file_until(&path, size, &cancel))
+        .await
+        .map_err(io::Error::other)?
 }

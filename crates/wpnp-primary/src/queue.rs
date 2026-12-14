@@ -136,18 +136,7 @@ mod tests {
     use wpnp_proto::plink::PHeader;
 
     fn frame(seq: u32) -> PFrame {
-        PFrame::new(
-            PHeader {
-                origin: Ipv4Addr::LOCALHOST,
-                udp_port: 1,
-                tcp_port: 2,
-                sequence: seq,
-                hop: 0,
-                spare_primary: 0,
-                spare_secondary: 0,
-            },
-            &b"N"[..],
-        )
+        PFrame::new(PHeader::new(Ipv4Addr::LOCALHOST, 1, 2, seq), &b"N"[..])
     }
 
     #[tokio::test]

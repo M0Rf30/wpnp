@@ -29,7 +29,7 @@ pub struct FileConfig {
     pub nap: NapFile,
     /// Options of `wpnp nap-server`.
     #[serde(default)]
-    pub nap_server: NapServerFile,
+    pub nap_server: opennap::server::ServerFile,
 }
 
 /// The `[nap]` table: defaults of the `wpnp nap` login options.
@@ -40,29 +40,6 @@ pub struct NapFile {
     pub password: Option<String>,
     pub email: Option<String>,
     pub data_port: Option<u16>,
-}
-
-/// The `[nap_server]` table: defaults of the `wpnp nap-server` options.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NapServerFile {
-    pub bind: Option<std::net::SocketAddr>,
-    /// The server's name; also `--name`.
-    pub name: Option<String>,
-    pub motd: Option<PathBuf>,
-    pub users: Option<PathBuf>,
-    /// `["NICK:PASSWORD"]`
-    #[serde(default)]
-    pub admin: Vec<String>,
-    /// `["NAME@HOST:PORT[:PASSWORD]"]`
-    #[serde(default)]
-    pub link: Vec<String>,
-    pub link_password: Option<String>,
-    /// Zlib level offered to linked servers, 0-9.
-    pub link_compression: Option<u8>,
-    pub max_users: Option<usize>,
-    #[serde(default)]
-    pub channel: Vec<String>,
 }
 
 /// `line_type = "dsl"` or `line_type = 8`.
@@ -99,7 +76,7 @@ pub struct Settings {
     /// `--name` itself: the name of an `wpnp nap-server`. (`name` is the user name of the clients.)
     pub name_flag: Option<String>,
     pub nap: NapFile,
-    pub nap_server: NapServerFile,
+    pub nap_server: opennap::server::ServerFile,
     pub retry_min: Duration,
     pub retry_max: Duration,
 }

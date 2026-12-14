@@ -6,16 +6,15 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::unbounded_channel;
 use wpnp_proto::Payload;
 use wpnp_proto::frame::Frame;
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::transfer::direct::RangeRecord;
-use wpnp_proto::transfer::{ClientMessage, PrimaryMessage};
 use wpnp_proto::types::FileHash;
 use wpnp_share::hash::hash_file;
 use wpnp_share::share::ShareIndex;
 use wpnp_transfer::event::{DownloadEvent, TransferEvent, UploadEvent};
-use wpnp_transfer::{DownloadRequest, RangePolicy, TransferConfig, TransferManager};
+use wpnp_transfer::{DownloadRequest, RangePolicy, TransferManager};
 
 mod common;
 use common::{FakeSignal, TempDir, fast_config, name, share_of, wait_event};
@@ -87,34 +86,25 @@ fn captured_messages_decode_and_re_encode_identically() {
     let v = vector("transfer_exchange");
     let msgs = v["messages"].as_array().unwrap();
     let f1 = frame(&msgs[0]);
-    let ClientMessage::RequestFile(r) = ClientMessage::from_frame(&f1).unwrap().unwrap() else {
+    let ToPrimary::RequestFile(r) = ToPrimary::from_frame(&f1).unwrap() else {
         panic!("0x1F41")
     };
     assert_eq!(r.user, name("echo105_32934"));
     assert_eq!(r.path.as_bytes(), b"share\\wpnptest-sample.mp3");
     assert_eq!(r.to_bytes().unwrap(), payload(&msgs[0]));
 
-    let PrimaryMessage::UploadRequest(u) = PrimaryMessage::from_frame(&frame(&msgs[1]))
-        .unwrap()
-        .unwrap()
-    else {
+    let FromPrimary::UploadRequest(u) = FromPrimary::from_frame(&frame(&msgs[1])).unwrap() else {
         panic!("0x1FB8")
     };
     assert_eq!(u.user, name("foxtrot106_56610"));
     assert_eq!(u.to_bytes().unwrap(), payload(&msgs[1]));
 
-    let ClientMessage::Ready(rd) = ClientMessage::from_frame(&frame(&msgs[2]))
-        .unwrap()
-        .unwrap()
-    else {
+    let ToPrimary::UploadReady(rd) = ToPrimary::from_frame(&frame(&msgs[2])).unwrap() else {
         panic!("0x1F68")
     };
     assert_eq!(rd.to_bytes().unwrap(), payload(&msgs[2]));
 
-    let PrimaryMessage::StartDownload(s) = PrimaryMessage::from_frame(&frame(&msgs[3]))
-        .unwrap()
-        .unwrap()
-    else {
+    let FromPrimary::StartDownload(s) = FromPrimary::from_frame(&frame(&msgs[3])).unwrap() else {
         panic!("0x1FC2")
     };
     assert_eq!((s.ip, s.port), (Ipv4Addr::new(198, 18, 77, 15), 6699));
@@ -138,16 +128,9 @@ async fn our_uploader_serves_the_captured_exchange() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (signal, mut out) = FakeSignal::new();
-    let (mgr, mut events) = TransferManager::new(
-        TransferConfig {
-            port,
-            ..fast_config(port)
-        },
-        signal,
-        name("echo105_32934"),
-        share,
-    );
-    let (other, _r) = unbounded_channel();
+    let (mgr, mut events) =
+        TransferManager::new(fast_config(port), signal, name("echo105_32934"), share);
+    let (other, _r) = tokio::sync::mpsc::channel(8);
     mgr.serve(listener, other);
 
     // 0x1FB8 in, 0x1F68 out, byte for byte as captured.
@@ -241,25 +224,22 @@ async fn our_downloader_asks_like_the_original() {
         name("foxtrot106_56610"),
         ShareIndex::from_files([]),
     );
-    let ClientMessage::RequestFile(r) = ClientMessage::from_frame(&frame(&msgs[0]))
-        .unwrap()
-        .unwrap()
-    else {
+    let ToPrimary::RequestFile(r) = ToPrimary::from_frame(&frame(&msgs[0])).unwrap() else {
         panic!()
     };
     let dir = TempDir::new("cap-dl");
     let dest = dir.join("out.mp3");
-    let req = DownloadRequest {
-        peer: r.node.clone(),
-        user: r.user.clone(),
-        path: r.path.clone(),
-        hash: FileHash {
+    let mut req = DownloadRequest::new(
+        r.node.clone(),
+        r.user.clone(),
+        r.path.clone(),
+        FileHash {
             digest: hash.digest,
             size: data.len() as u32,
         },
-        dest: dest.clone(),
-        queue: false,
-    };
+        dest.clone(),
+    );
+    req.queue = false;
     let handle = mgr.download(req).unwrap();
     let sent = out.recv().await.unwrap();
     assert_eq!(
@@ -267,15 +247,13 @@ async fn our_downloader_asks_like_the_original() {
         (0x1F41, payload(&msgs[0]))
     );
 
-    let PrimaryMessage::StartDownload(mut start) = PrimaryMessage::from_frame(&frame(&msgs[3]))
-        .unwrap()
-        .unwrap()
+    let FromPrimary::StartDownload(mut start) = FromPrimary::from_frame(&frame(&msgs[3])).unwrap()
     else {
         panic!()
     };
     start.ip = Ipv4Addr::LOCALHOST;
     start.port = uport;
-    mgr.handle_frame(&PrimaryMessage::StartDownload(start).to_frame().unwrap())
+    mgr.handle_frame(&FromPrimary::StartDownload(start).to_frame().unwrap())
         .unwrap();
 
     let fake = async {

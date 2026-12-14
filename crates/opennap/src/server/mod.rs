@@ -6,7 +6,7 @@
 //!
 //! let mut cfg = ServerConfig::default();
 //! cfg.bind = "127.0.0.1:8888".parse().unwrap();
-//! let server = Server::start(cfg, Box::new(MemoryStore::new(0))).await?;
+//! let server = Server::start(cfg, MemoryStore::new(0)).await?;
 //! println!("listening on {}", server.local_addr());
 //! server.shutdown().await;
 //! # Ok(()) }
@@ -32,6 +32,8 @@ mod conn;
 mod control;
 mod core;
 mod dispatch;
+mod error;
+mod file;
 mod files;
 mod index;
 mod link;
@@ -42,7 +44,7 @@ mod transfer;
 mod zlib;
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::net::TcpListener;
@@ -50,11 +52,13 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub use self::config::{ChannelDef, PeerConfig, ServerConfig};
-pub use self::control::{BanInfo, ChannelSummary, UserInfo};
+pub use self::control::{ChannelSummary, NapBan, NapUserInfo, ReloadReport};
 use self::core::{Core, DialRequest};
-pub use self::core::{Metrics, MetricsSnapshot, mode};
+pub use self::core::{ServerMetrics, ServerMetricsSnapshot, mode};
+pub use self::error::ControlError;
+pub use self::file::{ConfigError, ServerFile, VarValue, ensure_admin, read_motd};
 pub use self::store::{
-    Account, FLAG_CLOAKED, FLAG_CRIMINAL, FLAG_FRIEND, FLAG_MUZZLED, FileStore, MemoryStore,
+    FLAG_CLOAKED, FLAG_CRIMINAL, FLAG_FRIEND, FLAG_MUZZLED, FileStore, MemoryStore, NapAccount,
     StoreError, UserStore, hash_password, verify_password,
 };
 use crate::proto::Level;
@@ -117,9 +121,9 @@ pub enum ServerEvent {
 struct Shared {
     core: Mutex<Core>,
     events: broadcast::Sender<ServerEvent>,
-    metrics: Arc<Metrics>,
+    metrics: Arc<ServerMetrics>,
     stop: watch::Sender<bool>,
-    dial: mpsc::UnboundedSender<DialRequest>,
+    dial: mpsc::Sender<DialRequest>,
 }
 
 impl Shared {
@@ -128,27 +132,67 @@ impl Shared {
     }
 }
 
-/// A running server. Cloning gives another handle to the same server.
+/// What the handles of a server share. When the last handle goes away the server is told to
+/// stop, as [`Server::shutdown`] does (without waiting for it).
+struct Inner {
+    shared: Arc<Shared>,
+    addr: SocketAddrV4,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.shared.stop.send(true);
+    }
+}
+
+/// A running server. Cloning gives another handle to the same server; the server stops when
+/// the last handle is dropped (use [`Server::shutdown`] to wait until it has).
+///
+/// The server is IPv4 only: the protocol carries addresses as 32-bit numbers (07 §1.3), so
+/// clients that connect over IPv6 are refused with an error.
+///
+/// Peers linked with [`PeerConfig`] exchange the plaintext passwords of the users that log in
+/// (the link login of 07 §12.2): run links only over a network you trust. Without peers the
+/// server keeps no plaintext password.
+///
+/// # Events and queues
+///
+/// [`Server::events`] is a broadcast channel of 1024 events: a receiver that falls behind
+/// loses the oldest events and sees [`broadcast::error::RecvError::Lagged`]. Every client and
+/// link has a bounded send queue (`ServerConfig::send_queue`): one that cannot keep up is
+/// disconnected. Requests to open links ([`Server::link_to`], `10100`, `auto_link`) wait in a
+/// queue of 64; past that they are refused or dropped.
+///
+/// Not implemented, because the specification marks them optional: the metaserver
+/// registration, the SlavaNap extensions (`8112`, `8113`) and `10301`–`10304`.
 #[derive(Clone)]
 pub struct Server {
-    shared: Arc<Shared>,
-    addr: SocketAddr,
-    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    inner: Arc<Inner>,
 }
 
 impl Server {
-    /// Bind `cfg.bind` and start serving.
+    /// Bind `cfg.bind` and start serving on a new task.
     ///
     /// # Errors
     /// The socket cannot be bound.
-    pub async fn start(cfg: ServerConfig, store: Box<dyn UserStore>) -> io::Result<Self> {
+    pub async fn start(cfg: ServerConfig, store: impl UserStore + 'static) -> io::Result<Self> {
         let listener = TcpListener::bind(cfg.bind).await?;
-        let addr = listener.local_addr()?;
+        let addr = match listener.local_addr()? {
+            SocketAddr::V4(a) => a,
+            SocketAddr::V6(_) => unreachable!("bound to an IPv4 address"),
+        };
         let (events, _) = broadcast::channel(1024);
-        let metrics = Arc::new(Metrics::default());
-        let (dial, dial_rx) = mpsc::unbounded_channel();
+        let metrics = Arc::new(ServerMetrics::default());
+        let (dial, dial_rx) = mpsc::channel(core::DIAL_QUEUE);
         let (stop, stop_rx) = watch::channel(false);
-        let mut core = Core::new(cfg, store, events.clone(), metrics.clone(), dial.clone());
+        let mut core = Core::new(
+            cfg,
+            Box::new(store),
+            events.clone(),
+            metrics.clone(),
+            dial.clone(),
+        );
         core.listen_port = addr.port();
         let shared = Arc::new(Shared {
             core: Mutex::new(core),
@@ -159,39 +203,49 @@ impl Server {
         });
         let task = tokio::spawn(conn::run(shared.clone(), listener, dial_rx, stop_rx));
         Ok(Self {
-            shared,
-            addr,
-            task: Arc::new(Mutex::new(Some(task))),
+            inner: Arc::new(Inner {
+                shared,
+                addr,
+                task: Mutex::new(Some(task)),
+            }),
         })
     }
 
     /// The address the server listens on.
     #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.addr
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.inner.addr
     }
 
     /// This server's name.
     #[must_use]
     pub fn name(&self) -> String {
-        self.shared.lock().cfg.name.clone()
+        self.inner.shared.lock().cfg.name.clone()
     }
 
     /// Subscribe to [`ServerEvent`]s.
     #[must_use]
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {
-        self.shared.events.subscribe()
+        self.inner.shared.events.subscribe()
     }
 
     /// Live counters.
     #[must_use]
-    pub fn metrics(&self) -> MetricsSnapshot {
-        self.shared.metrics.snapshot()
+    pub fn metrics(&self) -> ServerMetricsSnapshot {
+        self.inner.shared.metrics.snapshot()
     }
 
     /// Add (or replace) a peer server definition.
+    ///
+    /// The server keeps a user's password (for the link login that carries it to the peers) only
+    /// while at least one peer is configured. Users who logged in before the first peer was
+    /// added are announced to a linked server with a placeholder password, which a server that
+    /// holds an account of that nick refuses (07 §12.3). The link form has no way to announce a
+    /// user without the typed password (07 §12.8, "Passwords without clear text"), so this is as
+    /// good as the reference allows: configure the peers in [`ServerConfig::peers`] before
+    /// [`Server::start`] when the server links.
     pub fn add_peer(&self, peer: PeerConfig) {
-        let mut core = self.shared.lock();
+        let mut core = self.inner.shared.lock();
         core.cfg
             .peers
             .retain(|p| !p.name.eq_ignore_ascii_case(&peer.name));
@@ -201,59 +255,54 @@ impl Server {
     /// Open a link to a configured peer (same as an admin's `10100`).
     ///
     /// # Errors
-    /// The peer is not configured.
-    pub fn link_to(&self, peer: &str) -> Result<(), String> {
-        let core = self.shared.lock();
-        let Some(p) = core
+    /// The peer is not configured, or the server cannot take the request now.
+    pub fn link_to(&self, peer: &str) -> Result<(), ControlError> {
+        let p = self
+            .inner
+            .shared
+            .lock()
             .cfg
             .peers
             .iter()
             .find(|p| p.name.eq_ignore_ascii_case(peer))
             .cloned()
-        else {
-            return Err(format!("{peer} is not a configured peer"));
-        };
-        drop(core);
-        self.shared
+            .ok_or_else(|| ControlError::UnknownPeer(peer.to_owned()))?;
+        self.inner
+            .shared
             .dial
-            .send(DialRequest { peer: p })
-            .map_err(|e| e.to_string())
+            .try_send(DialRequest { peer: p })
+            .map_err(|_| ControlError::Busy)
     }
 
-    /// Create an account.
+    /// Create an account. The password is hashed on the calling thread (tens of milliseconds):
+    /// call it from `spawn_blocking` when many accounts are made on an async thread.
     ///
     /// # Errors
-    /// The nick is taken, invalid, or the store is full.
+    /// The nick is invalid or taken, or the store is full.
     pub fn register_account(
         &self,
         nick: &str,
         password: &str,
         email: &str,
         level: Level,
-    ) -> Result<(), String> {
+    ) -> Result<(), ControlError> {
         let hash = hash_password(password.as_bytes());
-        let mut core = self.shared.lock();
-        let Some(nick) = core.valid_nick(nick.as_bytes()) else {
-            return Err("invalid nick".into());
+        let mut core = self.inner.shared.lock();
+        let nick = core
+            .valid_nick(nick.as_bytes())
+            .ok_or(ControlError::InvalidNick)?;
+        let acct = NapAccount {
+            email: email.to_owned(),
+            level,
+            ..NapAccount::new(nick, hash)
         };
-        let now = core::unix_now();
-        core.store
-            .insert(Account {
-                nick,
-                pass_hash: hash,
-                email: email.to_owned(),
-                level,
-                created: now,
-                last_seen: now,
-                flags: 0,
-            })
-            .map_err(|e| e.to_string())
+        core.store.insert(acct).map_err(ControlError::from)
     }
 
     /// Nicks of everybody online on the network, sorted.
     #[must_use]
     pub fn online(&self) -> Vec<String> {
-        let core = self.shared.lock();
+        let core = self.inner.shared.lock();
         let mut v: Vec<String> = core.users.values().map(|u| u.nick.clone()).collect();
         v.sort();
         v
@@ -262,7 +311,7 @@ impl Server {
     /// Names of the servers linked directly to this one, sorted.
     #[must_use]
     pub fn links(&self) -> Vec<String> {
-        let core = self.shared.lock();
+        let core = self.inner.shared.lock();
         let mut v: Vec<String> = core.links.values().map(|l| l.name.clone()).collect();
         v.sort();
         v
@@ -271,7 +320,7 @@ impl Server {
     /// Names of every other server in the network, sorted.
     #[must_use]
     pub fn known_servers(&self) -> Vec<String> {
-        let core = self.shared.lock();
+        let core = self.inner.shared.lock();
         let mut v: Vec<String> = core.servers.values().map(|s| s.name.clone()).collect();
         v.sort();
         v
@@ -279,8 +328,9 @@ impl Server {
 
     /// Stop accepting, say goodbye to every user and link, and wait until everything is closed.
     pub async fn shutdown(&self) {
-        let _ = self.shared.stop.send(true);
+        let _ = self.inner.shared.stop.send(true);
         let task = self
+            .inner
             .task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -293,6 +343,7 @@ impl Server {
     /// Wait until the server has stopped (after [`Server::shutdown`] or a `10110` kill).
     pub async fn wait(&self) {
         let task = self
+            .inner
             .task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

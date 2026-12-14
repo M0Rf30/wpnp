@@ -18,7 +18,7 @@ pub async fn run(s: &Settings, a: WhoisArgs) -> Result<()> {
     let peer = reply
         .peer
         .addr()
-        .map_or_else(|| clean(&reply.peer), |(ip, udp)| format!("{ip}:{udp}"));
+        .map_or_else(|| clean(&reply.peer), |a| a.to_string());
     println!("user:   {}", clean(&reply.user));
     println!("peer:   {peer}");
     println!("line:   {}", reply.line_type);

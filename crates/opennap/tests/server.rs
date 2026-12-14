@@ -712,3 +712,58 @@ async fn the_wmx_login_and_share_vectors_are_accepted_verbatim() {
     assert!(r.contains("db2f5df4a83809fbf232507d946c9a61-200000"), "{r}");
     srv.shutdown().await;
 }
+
+// ---- hashing never stalls other users; unknown commands; lifetime ----
+
+#[tokio::test]
+async fn a_flood_of_password_changes_does_not_delay_other_users() {
+    let srv = start().await;
+    let a = srv.local_addr();
+    let mut flooder = Raw::login_with(a, "flooder", "pw", 6699, 3).await;
+    let mut other = Raw::login(a, "other").await;
+    // every 701 costs a password hash: they must run off the shared state and in the
+    // background, so the second user's round trip stays short
+    for i in 0..200 {
+        flooder.send(ty::CHANGE_PASSWORD, &format!("pass{i}")).await;
+    }
+    let started = std::time::Instant::now();
+    other.barrier().await;
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(100),
+        "the other user waited {took:?}"
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_commands_from_local_clients_get_a_404() {
+    let srv = start().await;
+    let mut c = Raw::login(srv.local_addr(), "bob").await;
+    c.send(54321, "whatever").await;
+    c.wait_notice("Unknown command code 54321").await;
+    // the session goes on
+    c.barrier().await;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_the_last_handle_stops_the_server() {
+    let srv = start().await;
+    let addr = srv.local_addr();
+    let mut c = Raw::login(addr, "bob").await;
+    let twin = srv.clone();
+    drop(srv);
+    // a handle is left: still serving
+    c.barrier().await;
+    drop(twin);
+    let mut closed = false;
+    for _ in 0..200 {
+        if c.next_opt().await.is_none() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the connection outlived the server");
+    assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+}

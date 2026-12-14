@@ -2,12 +2,12 @@
 
 use std::net::Ipv4Addr;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::limits;
 use crate::Payload;
 use crate::cache::NodeRecord;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::types::{LineType, QueueStatus, RawString, UserName};
 use crate::wire::{Reader, check_len, put_cstr, put_ipv4};
 
@@ -29,7 +29,7 @@ impl Login {
 }
 
 impl Payload for Login {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("Login", payload);
         let name = r.cstr("name")?;
         let line_type = LineType::from_u16(r.u16("line type")?);
@@ -61,7 +61,7 @@ pub struct ClientId {
 }
 
 impl Payload for ClientId {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("ClientId", payload);
         let client_id = r.u16("client ID")?;
         r.finish()?;
@@ -93,7 +93,7 @@ impl SetQueueStatus {
 }
 
 impl Payload for SetQueueStatus {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let m = Self {
             status: QueueStatus(RawString::new(payload)?),
         };
@@ -128,10 +128,9 @@ impl AnnounceName {
 }
 
 impl Payload for AnnounceName {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("AnnounceName", payload);
         let name = UserName(r.cstr("name")?);
-        r.finish()?;
         let m = Self { name };
         m.validate()?;
         Ok(m)
@@ -174,7 +173,7 @@ impl RenameQueued {
 }
 
 impl Payload for RenameQueued {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("RenameQueued", payload);
         let previous_name = r.cstr("previous name")?;
         let ip = r.ipv4("ip")?;
@@ -212,13 +211,12 @@ pub struct PrimaryRenamed {
 }
 
 impl Payload for PrimaryRenamed {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PrimaryRenamed", payload);
         let old_name = r.cstr("old name")?;
         let new_name = r.cstr("new name")?;
         let ip = r.ipv4("ip")?;
         let udp_port = r.u16("udp port")?;
-        r.finish()?;
         Ok(Self {
             old_name,
             new_name,
@@ -244,7 +242,7 @@ pub struct AltPrimaries {
 }
 
 impl Payload for AltPrimaries {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         Ok(Self {
             nodes: NodeRecord::decode_list(payload),
         })
@@ -256,21 +254,14 @@ impl Payload for AltPrimaries {
     }
 }
 
-/// `0xFDE8` keepalive, either direction, empty payload (03-secondary §7.7).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// `0xFDE8` keepalive, either direction, empty payload (03-secondary §7.7). Senders write it
+/// empty; the payload of a received one is ignored, as in the chat protocol (06-chat §2.2).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
 pub struct Keepalive;
 
 impl Payload for Keepalive {
-    fn decode(payload: &[u8]) -> Result<Self> {
-        if payload.is_empty() {
-            Ok(Self)
-        } else {
-            Err(Error::BadLength {
-                msg: "Keepalive",
-                expected: 0,
-                got: payload.len(),
-            })
-        }
+    fn decode_bytes(_payload: &Bytes) -> Result<Self> {
+        Ok(Self)
     }
 
     fn encode(&self, _dst: &mut BytesMut) -> Result<()> {

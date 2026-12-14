@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use wpnp_net::secondary::{Disconnect, Event};
+use wpnp_net::secondary::{SecondaryDisconnect as Disconnect, SecondaryEvent as Event};
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::PrimaryMessage as SecondaryReply;
+use wpnp_proto::session::FromPrimary as SecondaryReply;
 use wpnp_share::share::ShareIndex;
 use wpnp_transfer::event::{DownloadEvent, TransferEvent, UploadEvent};
 use wpnp_transfer::{DownloadError, DownloadRequest, RangePolicy};
@@ -45,14 +45,13 @@ impl World {
             .get(b"Music\\song.bin")
             .unwrap()
             .clone();
-        DownloadRequest {
-            peer: self.relay.peer_id(&up.name),
-            user: up.name.clone(),
-            path: f.path.clone(),
-            hash: f.hash,
+        DownloadRequest::new(
+            self.relay.peer_id(&up.name),
+            up.name.clone(),
+            f.path.clone(),
+            f.hash,
             dest,
-            queue: true,
-        }
+        )
     }
 }
 
@@ -453,22 +452,27 @@ async fn push_that_never_comes_times_out() {
     let out = TempDir::new("out");
     let user = name("alice_1");
     let path = raw("Music\\song.bin");
-    let req = DownloadRequest {
-        peer: wpnp_proto::types::PeerId::new(std::net::Ipv4Addr::LOCALHOST, 1),
-        user: user.clone(),
-        path: path.clone(),
-        hash: wpnp_proto::types::FileHash {
+    let req = DownloadRequest::new(
+        wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            1,
+        )),
+        user.clone(),
+        path.clone(),
+        wpnp_proto::types::FileHash {
             digest: [1; 16],
             size: 10,
         },
-        dest: out.join("x"),
-        queue: true,
-    };
+        out.join("x"),
+    );
     let h = mgr.download(req).unwrap();
     let start =
-        wpnp_proto::transfer::PrimaryMessage::StartDownload(wpnp_proto::transfer::StartTransfer {
+        wpnp_proto::session::FromPrimary::StartDownload(wpnp_proto::transfer::StartTransfer {
             local: name("bob_2"),
-            node: wpnp_proto::types::PeerId::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            node: wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                1,
+            )),
             user,
             path,
             ip: std::net::Ipv4Addr::LOCALHOST,
@@ -520,7 +524,7 @@ async fn busy_uploader_fails_without_queue_and_queues_with_it() {
 
     // Another user holds the only slot (reserved, never connects).
     let hog =
-        wpnp_proto::transfer::PrimaryMessage::UploadRequest(wpnp_proto::transfer::UploadRequest {
+        wpnp_proto::session::FromPrimary::UploadRequest(wpnp_proto::transfer::UploadRequest {
             node: w.relay.peer_id(&dn.name),
             user: name("hog_3"),
             path: raw("Music\\song.bin"),
@@ -557,7 +561,7 @@ async fn busy_uploader_fails_without_queue_and_queues_with_it() {
     assert_eq!(up.manager.upload_queue_len(), 1);
 
     let cancel =
-        wpnp_proto::transfer::PrimaryMessage::Cancelled(wpnp_proto::transfer::UploadCancelled {
+        wpnp_proto::session::FromPrimary::UploadCancelled(wpnp_proto::transfer::UploadCancelled {
             node: w.relay.peer_id(&dn.name),
             user: name("hog_3"),
             path: raw("Music\\song.bin"),
@@ -577,17 +581,19 @@ async fn no_answer_from_the_primary_times_out() {
     let (mgr, _ev) =
         wpnp_transfer::TransferManager::new(cfg, sig, name("bob_2"), ShareIndex::from_files([]));
     let out = TempDir::new("out");
-    let req = DownloadRequest {
-        peer: wpnp_proto::types::PeerId::new(std::net::Ipv4Addr::LOCALHOST, 1),
-        user: name("alice_1"),
-        path: raw("Music\\x"),
-        hash: wpnp_proto::types::FileHash {
+    let req = DownloadRequest::new(
+        wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            1,
+        )),
+        name("alice_1"),
+        raw("Music\\x"),
+        wpnp_proto::types::FileHash {
             digest: [1; 16],
             size: 10,
         },
-        dest: out.join("x"),
-        queue: true,
-    };
+        out.join("x"),
+    );
     assert_eq!(
         mgr.download(req).unwrap().wait().await.unwrap_err(),
         DownloadError::NoAnswer
@@ -604,17 +610,19 @@ async fn losing_the_session_fails_pending_downloads_and_passes_other_events_on()
         ShareIndex::from_files([]),
     );
     let out = TempDir::new("out");
-    let req = DownloadRequest {
-        peer: wpnp_proto::types::PeerId::new(std::net::Ipv4Addr::LOCALHOST, 1),
-        user: name("alice_1"),
-        path: raw("Music\\x"),
-        hash: wpnp_proto::types::FileHash {
+    let req = DownloadRequest::new(
+        wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            1,
+        )),
+        name("alice_1"),
+        raw("Music\\x"),
+        wpnp_proto::types::FileHash {
             digest: [1; 16],
             size: 10,
         },
-        dest: out.join("x"),
-        queue: true,
-    };
+        out.join("x"),
+    );
     let h = mgr.download(req.clone()).unwrap();
     assert!(matches!(
         mgr.download(req).unwrap_err(),
@@ -641,17 +649,19 @@ async fn cancel_stops_a_download_and_keeps_nothing_half_registered() {
         ShareIndex::from_files([]),
     );
     let out = TempDir::new("out");
-    let req = DownloadRequest {
-        peer: wpnp_proto::types::PeerId::new(std::net::Ipv4Addr::LOCALHOST, 1),
-        user: name("alice_1"),
-        path: raw("Music\\x"),
-        hash: wpnp_proto::types::FileHash {
+    let req = DownloadRequest::new(
+        wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            1,
+        )),
+        name("alice_1"),
+        raw("Music\\x"),
+        wpnp_proto::types::FileHash {
             digest: [1; 16],
             size: 10,
         },
-        dest: out.join("x"),
-        queue: true,
-    };
+        out.join("x"),
+    );
     let h = mgr.download(req.clone()).unwrap();
     h.cancel();
     assert_eq!(h.wait().await.unwrap_err(), DownloadError::Cancelled);
@@ -817,4 +827,150 @@ async fn a_symlink_at_the_destination_is_not_followed() {
         .unwrap();
     assert_eq!(got, out.join("song (1).bin"));
     assert!(!elsewhere.exists(), "the link target must not be created");
+}
+
+#[tokio::test]
+async fn a_queued_download_gives_up_after_the_queue_timeout() {
+    let (sig, _rx) = FakeSignal::new();
+    let mut cfg = fast_config(0);
+    cfg.download.queue_timeout = Some(Duration::from_millis(200));
+    let (mgr, _ev) =
+        wpnp_transfer::TransferManager::new(cfg, sig, name("bob_2"), ShareIndex::from_files([]));
+    let out = TempDir::new("out");
+    let node = wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        1,
+    ));
+    let user = name("alice_1");
+    let path = raw("Music\\x");
+    let req = DownloadRequest::new(
+        node.clone(),
+        user.clone(),
+        path.clone(),
+        wpnp_proto::types::FileHash {
+            digest: [1; 16],
+            size: 10,
+        },
+        out.join("x"),
+    );
+    let h = mgr.download(req).unwrap();
+    let queued =
+        wpnp_proto::session::FromPrimary::QueuePosition(wpnp_proto::transfer::QueuePosition {
+            node,
+            user,
+            path,
+            position: 3,
+        });
+    mgr.handle_frame(&queued.to_frame().unwrap()).unwrap();
+    // The request timeout of `fast_config` is 5 s: only the queue timeout can end this in time.
+    let err = tokio::time::timeout(Duration::from_secs(3), h.wait())
+        .await
+        .expect("the queue timeout did not apply")
+        .unwrap_err();
+    assert_eq!(err, DownloadError::NoAnswer);
+}
+
+/// An uploader that serves range requests and corrupts the overlap of every record after the
+/// first one.
+async fn lying_uploader(listener: tokio::net::TcpListener, data: Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use wpnp_proto::transfer::direct::RangeRecord;
+    let Ok((mut s, _)) = listener.accept().await else {
+        return;
+    };
+    if s.write_all(b"1").await.is_err() {
+        return;
+    }
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut in_records = false;
+    loop {
+        let n = s.read(&mut tmp).await.unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if !in_records {
+            // `GET<user> "<path>" <mode>` and then the records.
+            let Some(i) = buf.windows(2).position(|w| w == b"\" ") else {
+                continue;
+            };
+            buf.drain(..i + 3);
+            if s.write_all(data.len().to_string().as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            in_records = true;
+        }
+        while buf.len() >= 8 {
+            let head: [u8; 8] = buf[..8].try_into().unwrap();
+            buf.drain(..8);
+            let r = RangeRecord::from_bytes(head);
+            if r.end <= r.start || r.end as usize > data.len() {
+                continue;
+            }
+            let mut body = data[r.start as usize..r.end as usize].to_vec();
+            if r.start > 0 {
+                for b in body.iter_mut().take(32) {
+                    *b ^= 0xFF;
+                }
+            }
+            if s.write_all(&head).await.is_err() || s.write_all(&body).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_contradicting_range_overlap_interrupts_and_keeps_the_part_file() {
+    let data = pattern(20_000, 3);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(lying_uploader(listener, data));
+
+    let (sig, _rx) = FakeSignal::new();
+    let mut cfg = fast_config(0);
+    cfg.download.ranges = RangePolicy::Always;
+    let (mgr, _ev) =
+        wpnp_transfer::TransferManager::new(cfg, sig, name("bob_2"), ShareIndex::from_files([]));
+    let out = TempDir::new("out");
+    let node = wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        1,
+    ));
+    let user = name("alice_1");
+    let path = raw("Music\\x");
+    let req = DownloadRequest::new(
+        node.clone(),
+        user.clone(),
+        path.clone(),
+        wpnp_proto::types::FileHash {
+            digest: [1; 16],
+            size: 20_000,
+        },
+        out.join("x"),
+    );
+    let h = mgr.download(req).unwrap();
+    let start =
+        wpnp_proto::session::FromPrimary::StartDownload(wpnp_proto::transfer::StartTransfer {
+            local: name("bob_2"),
+            node,
+            user,
+            path,
+            ip: std::net::Ipv4Addr::LOCALHOST,
+            port,
+        });
+    mgr.handle_frame(&start.to_frame().unwrap()).unwrap();
+    let err = h.wait().await.unwrap_err();
+    assert!(
+        matches!(&err, DownloadError::Interrupted { reason, .. } if reason.kind == std::io::ErrorKind::InvalidData),
+        "{err:?}"
+    );
+    // The data on disk was never in question: it stays for a retry.
+    let partial = out.join("x.wpnp-part");
+    assert!(std::fs::metadata(&partial).unwrap().len() > 0);
+    assert!(!out.join("x").exists());
 }

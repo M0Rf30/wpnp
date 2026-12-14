@@ -1,6 +1,6 @@
 //! UDP `K` whois (04-primary §11.2) and `H` rename notice (§11.6).
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Token, expect_letter, expect_min};
 use crate::Payload;
@@ -13,7 +13,7 @@ pub const MAX_NAME: usize = 61;
 
 /// A `K` datagram.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Whois {
+pub enum UdpWhois {
     /// `K A`: request, I→R (at least 10 bytes).
     Request {
         /// Fresh valid token.
@@ -46,8 +46,8 @@ pub enum Whois {
 /// Text R puts in `K C` (§11.2).
 pub const OFFLINE_TEXT: &str = "User offline or switched hosts.";
 
-impl Payload for Whois {
-    fn decode(p: &[u8]) -> Result<Self> {
+impl Payload for UdpWhois {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("Whois", p, 8)?;
         let mut r = Reader::new("Whois", p);
         expect_letter("Whois", r.u8("type")?, b'K')?;
@@ -91,6 +91,14 @@ impl Payload for Whois {
         match self {
             Self::Request { token, user } => {
                 check_len("Whois A", "user", user.len(), MAX_NAME)?;
+                if user.is_empty() {
+                    // A request under 10 bytes is dropped by the responder (04 §11.2).
+                    return Err(Error::Invalid {
+                        msg: "Whois A",
+                        field: "user",
+                        reason: "empty (the request would be under 10 bytes and dropped)",
+                    });
+                }
                 dst.put_u8(b'A');
                 dst.put_slice(token);
                 put_cstr(dst, &user.0);
@@ -102,6 +110,14 @@ impl Payload for Whois {
                 files,
                 info,
             } => {
+                if info.0.is_empty() {
+                    // The initiator drops a reply shorter than 17 bytes (04 §11.2).
+                    return Err(Error::Invalid {
+                        msg: "Whois B",
+                        field: "info",
+                        reason: "empty (the reply would be under 17 bytes and dropped)",
+                    });
+                }
                 dst.put_u8(b'B');
                 dst.put_slice(token);
                 dst.put_u8(line_type.to_u8());
@@ -133,7 +149,7 @@ pub struct RenameNotice {
 }
 
 impl Payload for RenameNotice {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("RenameNotice", p, 10)?;
         let mut r = Reader::new("RenameNotice", p);
         expect_letter("RenameNotice", r.u8("type")?, b'H')?;

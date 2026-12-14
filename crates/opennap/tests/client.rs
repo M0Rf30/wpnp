@@ -15,15 +15,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{LIMIT, accept_login, accept_raw, connect, event, lo, t};
+use common::{LIMIT, accept_login, accept_raw, connect, event, lo, t, v4};
 use opennap::Error;
 use opennap::client::{
-    ChannelEvent, Client, ClientConfig, DEFAULT_CLIENT_INFO, Disconnect, Event, ReconnectPolicy,
-    ShareStyle, WhoisReply, announce_frames, diff_frames,
+    ChannelEvent, DEFAULT_CLIENT_INFO, NapClient, NapClientConfig, NapDisconnect, NapEvent,
+    NapWhoisReply, ReconnectPolicy, ShareStyle, announce_frames, diff_frames,
 };
 use opennap::proto::{
-    AudioInfo, ChannelInfo, ChannelMember, ClientMsg, Level, LinkSpeed, PingMsg, SearchHit,
-    ServerMsg, ShareFile, Stats, Whois, ty,
+    AudioInfo, ChannelInfo, ChannelMember, ClientMsg, Level, LinkSpeed, NapShareFile, NapWhois,
+    PingMsg, SearchHit, ServerMsg, Stats, ty,
 };
 use tokio::net::TcpListener;
 use wpnp_proto::types::{FileHash, MediaInfo, RawString};
@@ -47,8 +47,8 @@ fn snapshot(files: Vec<Local>) -> Arc<Snapshot> {
     ShareIndex::from_files(files).snapshot()
 }
 
-fn shared(path: &str, size: u64) -> ShareFile {
-    ShareFile {
+fn shared(path: &str, size: u64) -> NapShareFile {
+    NapShareFile {
         path: t(path),
         md5: t("00000000000000000000000000000000"),
         size,
@@ -66,12 +66,12 @@ fn shared(path: &str, size: u64) -> ShareFile {
 
 #[tokio::test]
 async fn existing_user_login_motd_and_ready() {
-    let cfg = ClientConfig::new("nwmxuser")
+    let cfg = NapClientConfig::new("nwmxuser")
         .password("secret")
         .listen(lo());
     let (client, mut events, mut fake, login) = connect(cfg).await;
     assert_eq!(login.nick, t("nwmxuser"));
-    assert_eq!(login.password, t("secret"));
+    assert_eq!(login.password, "secret".into());
     assert_eq!(login.client.to_string_lossy(), DEFAULT_CLIENT_INFO);
     assert_eq!(login.speed, LinkSpeed::Dsl);
     let info = client.info();
@@ -89,7 +89,7 @@ async fn existing_user_login_motd_and_ready() {
     };
     fake.send(ServerMsg::Stats(stats)).await;
     let ready = event(&mut events, |e| match e {
-        Event::Ready(s) => Some(s),
+        NapEvent::Ready(s) => Some(s),
         _ => None,
     })
     .await;
@@ -103,12 +103,12 @@ async fn existing_user_login_motd_and_ready() {
 
 #[tokio::test]
 async fn firewalled_new_user_registers_with_six() {
-    let mut cfg = ClientConfig::new("newbie");
+    let mut cfg = NapClientConfig::new("newbie");
     cfg.register_email = Some(t("me@example.org"));
     cfg.client_info = t("custom 1.0");
     let l = TcpListener::bind(lo()).await.expect("bind");
-    let addr = l.local_addr().expect("addr");
-    let (c, s) = tokio::join!(Client::connect_addr(addr, cfg), async {
+    let addr = v4(l.local_addr().expect("addr"));
+    let (c, s) = tokio::join!(NapClient::connect_addr(addr, cfg), async {
         let (mut f, m) = accept_raw(&l).await;
         f.send(ServerMsg::LoginAck {
             email: t("me@example.org"),
@@ -134,9 +134,9 @@ async fn firewalled_new_user_registers_with_six() {
 #[tokio::test]
 async fn refused_login_reports_the_text() {
     let l = TcpListener::bind(lo()).await.expect("bind");
-    let addr = l.local_addr().expect("addr");
+    let addr = v4(l.local_addr().expect("addr"));
     let (c, _s) = tokio::join!(
-        Client::connect_addr(addr, ClientConfig::new("bob").password("x")),
+        NapClient::connect_addr(addr, NapClientConfig::new("bob").password("x")),
         async {
             let (mut f, _) = accept_raw(&l).await;
             f.send(ServerMsg::Error(t("Invalid Password"))).await;
@@ -149,7 +149,7 @@ async fn refused_login_reports_the_text() {
     }
     // A bad nick is `10 Invalid nick: <nick>` (unquoted) and a close.
     let (c, _s) = tokio::join!(
-        Client::connect_addr(addr, ClientConfig::new("-bob").password("x")),
+        NapClient::connect_addr(addr, NapClientConfig::new("-bob").password("x")),
         async {
             let (mut f, _) = accept_raw(&l).await;
             f.send(ServerMsg::NickInvalid(t("Invalid nick: -bob")))
@@ -162,7 +162,7 @@ async fn refused_login_reports_the_text() {
     }
     // A bare close after a notice is also a refusal.
     let (c, _s) = tokio::join!(
-        Client::connect_addr(addr, ClientConfig::new("bob").password("x")),
+        NapClient::connect_addr(addr, NapClientConfig::new("bob").password("x")),
         async {
             let (mut f, _) = accept_raw(&l).await;
             f.send(ServerMsg::Notice(t("You are banned"))).await;
@@ -177,7 +177,7 @@ async fn refused_login_reports_the_text() {
 #[tokio::test]
 async fn retry_covers_busy_servers_but_not_refusals() {
     let l = TcpListener::bind(lo()).await.expect("bind");
-    let addr = l.local_addr().expect("addr");
+    let addr = v4(l.local_addr().expect("addr"));
     let server = tokio::spawn(async move {
         let (mut f, _) = accept_raw(&l).await;
         f.send(ServerMsg::Error(t("Server is full, try later")))
@@ -186,13 +186,12 @@ async fn retry_covers_busy_servers_but_not_refusals() {
         let (f, login) = accept_login(&l).await;
         (l, f, login)
     });
-    let policy = ReconnectPolicy {
-        max_attempts: 3,
-        delay: Duration::from_millis(10),
-        max_delay: Duration::from_millis(20),
-    };
-    let cfg = ClientConfig::new("bob").password("x");
-    let (client, _ev) = Client::connect_retry(&[addr], &cfg, policy)
+    let mut policy = ReconnectPolicy::default();
+    policy.max_attempts = 3;
+    policy.delay = Duration::from_millis(10);
+    policy.max_delay = Duration::from_millis(20);
+    let cfg = NapClientConfig::new("bob").password("x");
+    let (client, _ev) = NapClient::connect_retry(&[addr], &cfg, policy)
         .await
         .expect("second try");
     let (l, _f, login) = server.await.expect("server");
@@ -205,7 +204,7 @@ async fn retry_covers_busy_servers_but_not_refusals() {
         // Never accepts a second connection; a retry would hang the test.
         f
     });
-    let err = Client::connect_retry(&[addr], &cfg, policy)
+    let err = NapClient::connect_retry(&[addr], &cfg, policy)
         .await
         .expect_err("refused");
     assert!(matches!(err, Error::LoginRefused(_)), "{err:?}");
@@ -214,51 +213,52 @@ async fn retry_covers_busy_servers_but_not_refusals() {
 
 #[tokio::test]
 async fn silent_server_times_out_and_peer_close_is_reported() {
-    let mut cfg = ClientConfig::new("bob").password("x");
+    let mut cfg = NapClientConfig::new("bob").password("x");
     cfg.idle_timeout = Duration::from_millis(700);
     cfg.keepalive_interval = Duration::from_millis(200);
     let (client, mut events, mut fake, _) = connect(cfg).await;
     // The client keeps the connection alive with 750 while the server says nothing.
     assert_eq!(fake.recv().await, ClientMsg::PingServer(None));
     let why = event(&mut events, |e| match e {
-        Event::Disconnected(d) => Some(d),
+        NapEvent::Disconnected(d) => Some(d),
         _ => None,
     })
     .await;
     assert!(
-        matches!(&*why, Disconnect::Error(Error::Timeout(_))),
+        matches!(&*why, NapDisconnect::Error(Error::Timeout(_))),
         "{why:?}"
     );
     assert!(client.is_closed());
 
-    let (client, mut events, fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, mut events, fake, _) = connect(NapClientConfig::new("bob").password("x")).await;
     drop(fake);
     let why = event(&mut events, |e| match e {
-        Event::Disconnected(d) => Some(d),
+        NapEvent::Disconnected(d) => Some(d),
         _ => None,
     })
     .await;
-    assert!(matches!(&*why, Disconnect::PeerClosed), "{why:?}");
+    assert!(matches!(&*why, NapDisconnect::PeerClosed), "{why:?}");
     assert!(matches!(client.ping_server(), Err(Error::Closed)));
 }
 
 #[tokio::test]
 async fn shutdown_ends_the_session_cleanly() {
-    let (client, mut events, mut fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, mut events, mut fake, _) =
+        connect(NapClientConfig::new("bob").password("x")).await;
     client.shutdown().await;
     let why = event(&mut events, |e| match e {
-        Event::Disconnected(d) => Some(d),
+        NapEvent::Disconnected(d) => Some(d),
         _ => None,
     })
     .await;
-    assert!(matches!(&*why, Disconnect::Shutdown));
+    assert!(matches!(&*why, NapDisconnect::Shutdown));
     assert!(fake.recv_opt().await.is_none(), "the connection is closed");
     assert!(matches!(client.say("#c", "hi"), Err(Error::Closed)));
 }
 
 #[tokio::test]
 async fn server_ping_is_answered_and_keepalive_is_sent() {
-    let mut cfg = ClientConfig::new("bob").password("x");
+    let mut cfg = NapClientConfig::new("bob").password("x");
     cfg.keepalive_interval = Duration::from_millis(300);
     let (_client, _events, mut fake, _) = connect(cfg).await;
     fake.send(ServerMsg::PingUser(PingMsg {
@@ -320,6 +320,27 @@ fn legacy_announcement_matches_the_vector() {
             .any(|l| l.starts_with(r#""C:\share\plain.bin" "#) && l.ends_with(" 10 24 16000 600")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn names_with_a_quote_are_never_announced() {
+    let snap = snapshot(vec![
+        local("share\\say \"hi\".mp3", 10, [1; 16], MediaInfo::NONE),
+        local("share\\fine.mp3", 10, [2; 16], MediaInfo::NONE),
+    ]);
+    for style in [
+        ShareStyle::Legacy100,
+        ShareStyle::Batched870,
+        ShareStyle::Typed10300,
+    ] {
+        let frames = announce_frames(snap.files(), style);
+        let text: String = frames
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect();
+        assert!(text.contains("fine.mp3"), "{style:?}: {text}");
+        assert!(!text.contains("say"), "{style:?}: {text}");
+    }
 }
 
 #[test]
@@ -385,7 +406,7 @@ fn share_diff_removes_then_adds() {
 #[tokio::test]
 async fn login_is_followed_by_the_share_and_resync_sends_the_delta() {
     let snap_a = local("m\\a.mp3", 10, [1; 16], MediaInfo::NONE);
-    let cfg = ClientConfig::new("bob")
+    let cfg = NapClientConfig::new("bob")
         .password("x")
         .share(ShareIndex::from_files([snap_a]));
     let (client, _events, mut fake, _) = connect(cfg).await;
@@ -417,7 +438,7 @@ fn hit(nick: &str, path: &str) -> SearchHit {
 
 #[tokio::test]
 async fn searches_run_one_at_a_time_and_end_at_202() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("bob").password("x")).await;
     let s1 = client.search_words("napsample one").expect("search");
     let s2 = client.search_words("other").expect("search");
     let ClientMsg::Search(r1) = fake.recv().await else {
@@ -451,7 +472,7 @@ async fn searches_run_one_at_a_time_and_end_at_202() {
 
 #[tokio::test]
 async fn a_search_without_202_gives_up_at_the_timeout() {
-    let mut cfg = ClientConfig::new("bob").password("x");
+    let mut cfg = NapClientConfig::new("bob").password("x");
     cfg.search_timeout = Duration::from_millis(300);
     let (client, _events, mut fake, _) = connect(cfg).await;
     let s = client.search_words("lost").expect("search");
@@ -464,7 +485,7 @@ async fn a_search_without_202_gives_up_at_the_timeout() {
 
 #[tokio::test]
 async fn browse_through_the_server_collects_212_until_213() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("bob").password("x")).await;
     let c = client.clone();
     let task = tokio::spawn(async move { c.browse("Alice").await });
     assert_eq!(
@@ -495,7 +516,7 @@ async fn browse_through_the_server_collects_212_until_213() {
 
 #[tokio::test]
 async fn browse_of_an_offline_user_is_flagged() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("bob").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("bob").password("x")).await;
     let c = client.clone();
     let task = tokio::spawn(async move { c.browse("ghost").await });
     let _ = fake.recv().await;
@@ -510,8 +531,8 @@ async fn browse_of_an_offline_user_is_flagged() {
     assert!(b.files.is_empty());
 }
 
-fn whois_reply(nick: &str) -> Whois {
-    Whois {
+fn whois_reply(nick: &str) -> NapWhois {
+    NapWhois {
         nick: t(nick),
         level: Level::User,
         online_secs: 28,
@@ -528,14 +549,14 @@ fn whois_reply(nick: &str) -> Whois {
 
 #[tokio::test]
 async fn whois_online_offline_and_unknown() {
-    let (client, mut events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, mut events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
 
     let c = client.clone();
     let task = tokio::spawn(async move { c.whois("bob").await });
     assert_eq!(fake.recv().await, ClientMsg::Whois(t("bob")));
     fake.send(ServerMsg::Whois(whois_reply("bob"))).await;
     match task.await.expect("join").expect("whois") {
-        WhoisReply::Online(w) => assert_eq!(*w, whois_reply("bob")),
+        NapWhoisReply::Online(w) => assert_eq!(*w, whois_reply("bob")),
         other => panic!("{other:?}"),
     }
 
@@ -549,7 +570,7 @@ async fn whois_online_offline_and_unknown() {
     })
     .await;
     match task.await.expect("join").expect("whois") {
-        WhoisReply::Offline {
+        NapWhoisReply::Offline {
             nick, last_seen, ..
         } => {
             assert_eq!(nick, t("old"));
@@ -567,7 +588,7 @@ async fn whois_online_offline_and_unknown() {
     assert!(matches!(err, Error::Refused(_)), "{err:?}");
     // The notice is still shown to the application.
     let n = event(&mut events, |e| match e {
-        Event::Notice(n) => Some(n),
+        NapEvent::Notice(n) => Some(n),
         _ => None,
     })
     .await;
@@ -576,7 +597,7 @@ async fn whois_online_offline_and_unknown() {
 
 #[tokio::test]
 async fn private_messages_pings_and_lists() {
-    let (client, mut events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, mut events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
 
     client.send_pm("bob", "hello there").expect("pm");
     assert_eq!(
@@ -592,7 +613,7 @@ async fn private_messages_pings_and_lists() {
     })
     .await;
     let (from, text) = event(&mut events, |e| match e {
-        Event::PrivateMessage { from, text } => Some((from, text)),
+        NapEvent::PrivateMessage { from, text } => Some((from, text)),
         _ => None,
     })
     .await;
@@ -620,7 +641,7 @@ async fn private_messages_pings_and_lists() {
     })
     .await;
     let (nick, speed) = event(&mut events, |e| match e {
-        Event::UserOnline { nick, speed } => Some((nick, speed)),
+        NapEvent::UserOnline { nick, speed } => Some((nick, speed)),
         _ => None,
     })
     .await;
@@ -651,7 +672,7 @@ fn member(channel: &str, nick: &str) -> ChannelMember {
 
 #[tokio::test]
 async fn channels_join_list_users_and_chat() {
-    let (client, mut events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, mut events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
 
     let c = client.clone();
     let task = tokio::spawn(async move { c.join("#wmxtest").await });
@@ -688,7 +709,7 @@ async fn channels_join_list_users_and_chat() {
     let mut seen = Vec::new();
     loop {
         let e = event(&mut events, |e| match e {
-            Event::Channel(c) => Some(c),
+            NapEvent::Channel(c) => Some(c),
             _ => None,
         })
         .await;
@@ -765,7 +786,7 @@ async fn channels_join_list_users_and_chat() {
     assert_eq!(fake.recv().await, ClientMsg::Part(t("#wmxtest")));
     fake.send(ServerMsg::PartEcho(t("#wmxtest"))).await;
     let parted = event(&mut events, |e| match e {
-        Event::Channel(ChannelEvent::Parted(c)) => Some(c),
+        NapEvent::Channel(ChannelEvent::Parted(c)) => Some(c),
         _ => None,
     })
     .await;
@@ -774,7 +795,7 @@ async fn channels_join_list_users_and_chat() {
 
 #[tokio::test]
 async fn refused_join_is_an_error() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
     let c = client.clone();
     let task = tokio::spawn(async move { c.join("#closed").await });
     let _ = fake.recv().await;
@@ -786,7 +807,7 @@ async fn refused_join_is_an_error() {
 
 #[tokio::test]
 async fn unanswered_requests_time_out() {
-    let mut cfg = ClientConfig::new("me").password("x");
+    let mut cfg = NapClientConfig::new("me").password("x");
     cfg.request_timeout = Duration::from_millis(200);
     let (client, _events, mut fake, _) = connect(cfg).await;
     let c = client.clone();
@@ -798,10 +819,10 @@ async fn unanswered_requests_time_out() {
 
 #[tokio::test]
 async fn oversized_raw_frames_are_rejected_locally() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
     let big = vec![b'a'; 3000];
     let err = client
-        .send_frame(opennap::proto::Frame::new(ty::CHANNEL_PUBLIC, big))
+        .send_frame(opennap::proto::NapFrame::new(ty::CHANNEL_PUBLIC, big))
         .expect_err("too long");
     assert!(matches!(err, Error::FrameTooLong(3000)), "{err:?}");
     fake.quiet(100).await;
@@ -809,10 +830,11 @@ async fn oversized_raw_frames_are_rejected_locally() {
 
 #[tokio::test]
 async fn unknown_messages_surface_as_events() {
-    let (_client, mut events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (_client, mut events, mut fake, _) =
+        connect(NapClientConfig::new("me").password("x")).await;
     fake.send_raw(54321, b"whatever").await;
     let m = event(&mut events, |e| match e {
-        Event::Message(m) => Some(m),
+        NapEvent::Message(m) => Some(m),
         _ => None,
     })
     .await;
@@ -821,7 +843,7 @@ async fn unknown_messages_surface_as_events() {
 
 #[tokio::test]
 async fn direct_browse_fails_on_the_offline_notice() {
-    let (client, _events, mut fake, _) = connect(ClientConfig::new("me").password("x")).await;
+    let (client, _events, mut fake, _) = connect(NapClientConfig::new("me").password("x")).await;
     let c = client.clone();
     let task = tokio::spawn(async move { c.browse_direct("ghost").await });
     assert_eq!(fake.recv().await, ClientMsg::DirectBrowse(t("ghost")));
@@ -837,7 +859,7 @@ async fn direct_browse_fails_on_the_offline_notice() {
 
 #[tokio::test]
 async fn what_the_server_streams_is_bounded() {
-    let mut cfg = ClientConfig::new("me").password("x");
+    let mut cfg = NapClientConfig::new("me").password("x");
     cfg.max_list_entries = 3;
     cfg.search_buffer = 2;
     cfg.event_buffer = 4;
@@ -891,7 +913,7 @@ async fn what_the_server_streams_is_bounded() {
     // the end of the session still arrives
     client.shutdown().await;
     event(&mut events, |e| match e {
-        Event::Disconnected(_) => Some(()),
+        NapEvent::Disconnected(_) => Some(()),
         _ => None,
     })
     .await;

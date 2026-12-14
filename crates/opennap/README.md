@@ -11,12 +11,12 @@ OpenNap (Napster protocol) client and server with WinMX-compatible extensions.
 ## Example
 
 ```rust,no_run
-use opennap::client::{Client, ClientConfig};
+use opennap::client::{NapClient, NapClientConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (client, mut events) =
-        Client::connect_addr("127.0.0.1:8888".parse()?, ClientConfig::new("alice")).await?;
+        NapClient::connect_addr("127.0.0.1:8888".parse()?, NapClientConfig::new("alice")).await?;
     drop(client);
     while let Some(event) = events.recv().await {
         println!("{event:?}");
@@ -25,7 +25,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Spec: `07-opennap.md` in the specification.
+A server, with its accounts in memory:
+
+```rust,no_run
+use opennap::server::{MemoryStore, Server, ServerConfig};
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let mut cfg = ServerConfig::default();
+    cfg.bind = "127.0.0.1:8888".parse().expect("an IPv4 address");
+    let server = Server::start(cfg, MemoryStore::new(1000)).await?;
+    println!("listening on {}", server.local_addr());
+    server.shutdown().await;
+    Ok(())
+}
+```
+
+More in `examples/`. Spec: `07-opennap.md` in the specification.
+
+The client announces itself as `opennap-rs <version>`; `NapClientConfig::client_info` with
+`opennap::client::WINMX_CLIENT_INFO` presents it as WinMX 3.54 for servers that check the string.
+The protocol numbers addresses with 32 bits, so everything here is IPv4 only. Not implemented:
+the metaserver, SlavaNap's `8112`/`8113` and `10301`-`10304`.
 
 ## Status
 

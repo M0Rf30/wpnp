@@ -23,8 +23,8 @@ fn check_node(rec: &NodeRecord, n: &Value) {
     );
     assert_eq!(u64::from(rec.udp_port), n["udp_port"].as_u64().unwrap());
     assert_eq!(u64::from(rec.tcp_port), n["tcp_port"].as_u64().unwrap());
-    assert_eq!(u64::from(rec.c1), n["c1"].as_u64().unwrap());
-    assert_eq!(u64::from(rec.c2), n["c2"].as_u64().unwrap());
+    assert_eq!(u64::from(rec.spare_primary), n["c1"].as_u64().unwrap());
+    assert_eq!(u64::from(rec.spare_secondary), n["c2"].as_u64().unwrap());
     assert_eq!(u64::from(rec.age_s), n["age_s"].as_u64().unwrap());
 }
 

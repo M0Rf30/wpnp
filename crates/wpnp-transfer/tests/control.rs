@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wpnp_proto::transfer::ClientMessage;
+use wpnp_proto::session::ToPrimary;
 use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::event::{Direction, DownloadEvent, TransferEvent, UploadEvent};
 use wpnp_transfer::manager::{Signal, TransferManager};
@@ -60,14 +60,13 @@ impl World {
             .get(b"Music\\song.bin")
             .unwrap()
             .clone();
-        DownloadRequest {
-            peer: self.relay.peer_id(user),
-            user: user.clone(),
-            path: f.path.clone(),
-            hash: f.hash,
+        DownloadRequest::new(
+            self.relay.peer_id(user),
+            user.clone(),
+            f.path.clone(),
+            f.hash,
             dest,
-            queue: true,
-        }
+        )
     }
 
     fn request(&self, up: &Peer, dest: std::path::PathBuf) -> DownloadRequest {
@@ -77,14 +76,13 @@ impl World {
             .get(b"Music\\song.bin")
             .unwrap()
             .clone();
-        DownloadRequest {
-            peer: self.relay.peer_id(&up.name),
-            user: up.name.clone(),
-            path: f.path.clone(),
-            hash: f.hash,
+        DownloadRequest::new(
+            self.relay.peer_id(&up.name),
+            up.name.clone(),
+            f.path.clone(),
+            f.hash,
             dest,
-            queue: true,
-        }
+        )
     }
 }
 
@@ -427,8 +425,8 @@ async fn a_manager_moves_to_a_new_session_and_keeps_its_listener() {
         .await
         .unwrap()
         .unwrap();
-    let msg = ClientMessage::from_frame(&frame).unwrap().unwrap();
-    assert!(matches!(msg, ClientMessage::Ready(_)), "{msg:?}");
+    let msg = ToPrimary::from_frame(&frame).unwrap();
+    assert!(matches!(msg, ToPrimary::UploadReady(_)), "{msg:?}");
     h.cancel();
 }
 
@@ -460,12 +458,10 @@ async fn share_folders_change_on_a_live_index() {
     assert!(index.snapshot().get(b"A\\one.bin").is_some());
 
     handle
-        .set_config(ShareConfig {
-            roots: vec![ShareRoot {
-                name: "B".into(),
-                dir: b.path().to_owned(),
-            }],
-            ..index.config()
+        .set_config({
+            let mut cfg = index.config();
+            cfg.roots = vec![ShareRoot::new("B", b.path())];
+            cfg
         })
         .unwrap();
     // Nothing changes until the next scan.
@@ -477,19 +473,48 @@ async fn share_folders_change_on_a_live_index() {
     assert!(index.snapshot().get(b"A\\one.bin").is_none());
 
     // A bad configuration is refused and the good one stays.
-    let bad = ShareConfig {
-        roots: vec![
-            ShareRoot {
-                name: "X".into(),
-                dir: a.path().to_owned(),
-            },
-            ShareRoot {
-                name: "X".into(),
-                dir: b.path().to_owned(),
-            },
-        ],
-        ..ShareConfig::default()
-    };
+    let bad = ShareConfig::new(vec![
+        ShareRoot::new("X", a.path()),
+        ShareRoot::new("X", b.path()),
+    ]);
     assert!(index.set_config(bad).is_err());
     assert_eq!(index.config().roots[0].name, "B");
+}
+
+#[tokio::test]
+async fn a_failed_resume_keeps_the_paused_request() {
+    let w = World::new().await;
+    let (up, mut dn) = w.pair().await;
+    let out = TempDir::new("ctl-out");
+    let h = dn
+        .manager
+        .download_with_id(5, w.request(&up, out.join("a.bin")))
+        .unwrap();
+    assert!(dn.manager.set_download_rate(5, Some(100_000)));
+    wait_event(&mut dn.events, |e| {
+        dl(5, e, |d| matches!(d, DownloadEvent::Progress { .. }))
+    })
+    .await;
+    assert!(dn.manager.pause_download(5));
+    h.wait().await.unwrap_err();
+
+    // The same file from the same user is started again while the first one is paused.
+    let second = dn
+        .manager
+        .download_with_id(6, w.request(&up, out.join("b.bin")))
+        .unwrap();
+    assert!(dn.manager.set_download_rate(6, Some(50_000)));
+
+    // Resuming 5 cannot start: that does not make it forget the request.
+    assert!(dn.manager.resume_download(5).is_err());
+    assert!(
+        dn.manager.resume_download(5).is_err(),
+        "still known, still refused"
+    );
+    assert!(
+        dn.manager.cancel_download(5),
+        "the paused request is still there"
+    );
+    assert!(!dn.manager.cancel_download(5));
+    second.cancel();
 }

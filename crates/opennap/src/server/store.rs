@@ -1,7 +1,7 @@
 //! Registered accounts: the pluggable [`UserStore`], an in-memory store and a file-backed store.
 //!
-//! Passwords are never stored or logged in clear: an account keeps a salted, iterated SHA-256
-//! digest ([`hash_password`] / [`verify_password`]).
+//! Passwords are never stored or logged in clear: an account keeps a salted argon2id digest
+//! ([`hash_password`] / [`verify_password`]).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -9,7 +9,6 @@ use std::io;
 use std::path::PathBuf;
 
 use rand::RngExt;
-use sha2::{Digest, Sha256};
 
 use crate::proto::Level;
 
@@ -23,11 +22,15 @@ pub const FLAG_CRIMINAL: u32 = 4;
 pub const FLAG_CLOAKED: u32 = 8;
 
 /// A registered nick.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Account {
+///
+/// Build one with [`NapAccount::new`] and the struct-update syntax; the struct grows with the
+/// protocol.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NapAccount {
     /// Nick in the case it was registered with.
     pub nick: String,
-    /// `sha256$<rounds>$<salt hex>$<digest hex>`.
+    /// `argon2id$<m>$<t>$<p>$<salt hex>$<digest hex>` (see [`hash_password`]).
     pub pass_hash: String,
     /// Contact address returned by `3`.
     pub email: String,
@@ -41,8 +44,41 @@ pub struct Account {
     pub flags: u32,
 }
 
+impl std::fmt::Debug for NapAccount {
+    /// The secret fields are not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NapAccount")
+            .field("nick", &self.nick)
+            .field("pass_hash", &"<redacted>")
+            .field("email", &self.email)
+            .field("level", &self.level)
+            .field("created", &self.created)
+            .field("last_seen", &self.last_seen)
+            .field("flags", &self.flags)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NapAccount {
+    /// An account of level `User` created now, with an empty address and no flags.
+    #[must_use]
+    pub fn new(nick: impl Into<String>, pass_hash: impl Into<String>) -> Self {
+        let now = super::core::unix_now();
+        Self {
+            nick: nick.into(),
+            pass_hash: pass_hash.into(),
+            email: String::new(),
+            level: Level::User,
+            created: now,
+            last_seen: now,
+            flags: 0,
+        }
+    }
+}
+
 /// Store failures.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// The store holds as many accounts as it is allowed to.
     #[error("account table full")]
@@ -50,6 +86,9 @@ pub enum StoreError {
     /// The nick is registered already.
     #[error("nick already registered")]
     Exists,
+    /// A field cannot be stored (control characters would corrupt the record).
+    #[error("invalid account field: {0}")]
+    Invalid(&'static str),
     /// The backing medium failed.
     #[error("store i/o: {0}")]
     Io(#[from] io::Error),
@@ -62,18 +101,18 @@ pub type Persist = Box<dyn FnOnce() -> io::Result<()> + Send>;
 /// lock and must not block: persistence is deferred through [`UserStore::take_dirty`].
 pub trait UserStore: Send + 'static {
     /// The account for `nick` (case-insensitive).
-    fn get(&self, nick: &str) -> Option<Account>;
+    fn get(&self, nick: &str) -> Option<NapAccount>;
     /// Create an account; [`StoreError::Exists`] when the nick is taken.
-    fn insert(&mut self, account: Account) -> Result<(), StoreError>;
+    fn insert(&mut self, account: NapAccount) -> Result<(), StoreError>;
     /// Replace an existing account; `false` when absent.
-    fn update(&mut self, account: Account) -> bool;
+    fn update(&mut self, account: NapAccount) -> bool;
     /// Delete an account; `true` when it existed.
     fn remove(&mut self, nick: &str) -> bool;
     /// Number of accounts.
     fn len(&self) -> usize;
     /// Every account, in no particular order. A store that cannot enumerate its accounts keeps
     /// the default, an empty list; [`Server::accounts`](super::Server::accounts) then shows none.
-    fn accounts(&self) -> Vec<Account> {
+    fn accounts(&self) -> Vec<NapAccount> {
         Vec::new()
     }
     /// `true` without accounts.
@@ -89,6 +128,36 @@ pub trait UserStore: Send + 'static {
     }
 }
 
+impl UserStore for Box<dyn UserStore> {
+    fn get(&self, nick: &str) -> Option<NapAccount> {
+        (**self).get(nick)
+    }
+    fn insert(&mut self, account: NapAccount) -> Result<(), StoreError> {
+        (**self).insert(account)
+    }
+    fn update(&mut self, account: NapAccount) -> bool {
+        (**self).update(account)
+    }
+    fn remove(&mut self, nick: &str) -> bool {
+        (**self).remove(nick)
+    }
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+    fn accounts(&self) -> Vec<NapAccount> {
+        (**self).accounts()
+    }
+    fn is_empty(&self) -> bool {
+        (**self).is_empty()
+    }
+    fn expire(&mut self, before: u64) -> usize {
+        (**self).expire(before)
+    }
+    fn take_dirty(&mut self) -> Option<Persist> {
+        (**self).take_dirty()
+    }
+}
+
 fn key(nick: &str) -> String {
     nick.to_ascii_lowercase()
 }
@@ -96,7 +165,7 @@ fn key(nick: &str) -> String {
 /// Accounts in memory only.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    accounts: HashMap<String, Account>,
+    accounts: HashMap<String, NapAccount>,
     capacity: usize,
 }
 
@@ -112,11 +181,11 @@ impl MemoryStore {
 }
 
 impl UserStore for MemoryStore {
-    fn get(&self, nick: &str) -> Option<Account> {
+    fn get(&self, nick: &str) -> Option<NapAccount> {
         self.accounts.get(&key(nick)).cloned()
     }
 
-    fn insert(&mut self, account: Account) -> Result<(), StoreError> {
+    fn insert(&mut self, account: NapAccount) -> Result<(), StoreError> {
         let k = key(&account.nick);
         if self.accounts.contains_key(&k) {
             return Err(StoreError::Exists);
@@ -128,7 +197,7 @@ impl UserStore for MemoryStore {
         Ok(())
     }
 
-    fn update(&mut self, account: Account) -> bool {
+    fn update(&mut self, account: NapAccount) -> bool {
         match self.accounts.get_mut(&key(&account.nick)) {
             Some(slot) => {
                 *slot = account;
@@ -146,7 +215,7 @@ impl UserStore for MemoryStore {
         self.accounts.len()
     }
 
-    fn accounts(&self) -> Vec<Account> {
+    fn accounts(&self) -> Vec<NapAccount> {
         self.accounts.values().cloned().collect()
     }
 
@@ -193,7 +262,7 @@ impl FileStore {
     }
 
     fn serialize(&self) -> String {
-        let mut accounts: Vec<&Account> = self.inner.accounts.values().collect();
+        let mut accounts: Vec<&NapAccount> = self.inner.accounts.values().collect();
         accounts.sort_by(|a, b| a.nick.cmp(&b.nick));
         let mut s = String::new();
         for a in accounts {
@@ -213,7 +282,23 @@ impl FileStore {
     }
 }
 
-fn parse_line(line: &str) -> Option<Account> {
+/// The file holds one record per line with tab-separated fields: a control character in any
+/// field would split or forge records.
+fn check_fields(a: &NapAccount) -> Result<(), StoreError> {
+    let bad = |s: &str| s.chars().any(char::is_control);
+    if a.nick.is_empty() || bad(&a.nick) {
+        return Err(StoreError::Invalid("nick"));
+    }
+    if bad(&a.pass_hash) {
+        return Err(StoreError::Invalid("password hash"));
+    }
+    if bad(&a.email) {
+        return Err(StoreError::Invalid("email"));
+    }
+    Ok(())
+}
+
+fn parse_line(line: &str) -> Option<NapAccount> {
     let mut it = line.splitn(7, '\t');
     let nick = it.next()?.to_owned();
     let level = Level::from_u8(it.next()?.parse().ok()?)?;
@@ -225,7 +310,7 @@ fn parse_line(line: &str) -> Option<Account> {
     if nick.is_empty() {
         return None;
     }
-    Some(Account {
+    Some(NapAccount {
         nick,
         pass_hash,
         email,
@@ -237,17 +322,21 @@ fn parse_line(line: &str) -> Option<Account> {
 }
 
 impl UserStore for FileStore {
-    fn get(&self, nick: &str) -> Option<Account> {
+    fn get(&self, nick: &str) -> Option<NapAccount> {
         self.inner.get(nick)
     }
 
-    fn insert(&mut self, account: Account) -> Result<(), StoreError> {
+    fn insert(&mut self, account: NapAccount) -> Result<(), StoreError> {
+        check_fields(&account)?;
         self.inner.insert(account)?;
         self.dirty = true;
         Ok(())
     }
 
-    fn update(&mut self, account: Account) -> bool {
+    fn update(&mut self, account: NapAccount) -> bool {
+        if check_fields(&account).is_err() {
+            return false;
+        }
         let ok = self.inner.update(account);
         self.dirty |= ok;
         ok
@@ -263,7 +352,7 @@ impl UserStore for FileStore {
         self.inner.len()
     }
 
-    fn accounts(&self) -> Vec<Account> {
+    fn accounts(&self) -> Vec<NapAccount> {
         self.inner.accounts()
     }
 
@@ -281,27 +370,22 @@ impl UserStore for FileStore {
         let data = self.serialize();
         let path = self.path.clone();
         Some(Box::new(move || {
+            use std::io::Write as _;
             let mut tmp = path.clone().into_os_string();
-            tmp.push(".tmp");
+            tmp.push(format!(".{:016x}.tmp", rand::rng().random::<u64>()));
             let tmp = PathBuf::from(tmp);
-            std::fs::write(&tmp, data)?;
-            std::fs::rename(&tmp, &path)
+            let written = (|| {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(data.as_bytes())?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &path)
+            })();
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            written
         }))
     }
-}
-
-fn digest(salt: &[u8], rounds: u32, password: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(salt);
-    h.update(password);
-    let mut d: [u8; 32] = h.finalize().into();
-    for _ in 1..rounds {
-        let mut h = Sha256::new();
-        h.update(salt);
-        h.update(d);
-        d = h.finalize().into();
-    }
-    d
 }
 
 fn to_hex(b: &[u8]) -> String {
@@ -335,12 +419,18 @@ fn argon(m: u32, t: u32, p: u32, salt: &[u8], password: &[u8]) -> Option<[u8; 32
     Some(out)
 }
 
-/// Hash a password with a fresh random salt (argon2id).
+/// Hash a password with a fresh random salt (argon2id). Takes tens of milliseconds and
+/// 19 MiB of memory: call it off the async threads.
+///
+/// # Panics
+///
+/// Never in practice: the cost parameters are constants the hasher accepts.
 #[must_use]
 pub fn hash_password(password: &[u8]) -> String {
     let mut salt = [0u8; 16];
     rand::rng().fill(&mut salt);
-    let d = argon(ARGON_M, ARGON_T, ARGON_P, &salt, password).unwrap_or([0; 32]);
+    let d = argon(ARGON_M, ARGON_T, ARGON_P, &salt, password)
+        .expect("the argon2id cost parameters are constants the hasher accepts");
     format!(
         "argon2id${ARGON_M}${ARGON_T}${ARGON_P}${}${}",
         to_hex(&salt),
@@ -352,8 +442,21 @@ pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Check a password against [`hash_password`] output (constant-time comparison). Records from
-/// the earlier `sha256$<rounds>$…` format still verify.
+/// Is `stored` a hash [`verify_password`] can check (the format of [`hash_password`], with
+/// cost parameters it accepts)?
+pub(super) fn is_native_hash(stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    let ["argon2id", m, t, p, salt, want] = parts.as_slice() else {
+        return false;
+    };
+    matches!(
+        (m.parse::<u32>(), t.parse::<u32>(), p.parse::<u32>(), from_hex(salt), from_hex(want)),
+        (Ok(m), Ok(t), Ok(p), Some(_), Some(w))
+            if (1..=256 * 1024).contains(&m) && (1..=16).contains(&t) && (1..=8).contains(&p) && w.len() == 32
+    )
+}
+
+/// Check a password against [`hash_password`] output (constant-time comparison).
 #[must_use]
 pub fn verify_password(password: &[u8], stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
@@ -373,17 +476,6 @@ pub fn verify_password(password: &[u8], stored: &str) -> bool {
             }
             argon(m, t, p, &salt, password).is_some_and(|got| ct_eq(&got, &want))
         }
-        ["sha256", rounds, salt, want] => {
-            let (Ok(rounds), Some(salt), Some(want)) =
-                (rounds.parse::<u32>(), from_hex(salt), from_hex(want))
-            else {
-                return false;
-            };
-            if rounds == 0 || rounds > 1_000_000 || want.len() != 32 {
-                return false;
-            }
-            ct_eq(&digest(&salt, rounds, password), &want)
-        }
         _ => false,
     }
 }
@@ -392,8 +484,8 @@ pub fn verify_password(password: &[u8], stored: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn acct(nick: &str, level: Level, last_seen: u64) -> Account {
-        Account {
+    fn acct(nick: &str, level: Level, last_seen: u64) -> NapAccount {
+        NapAccount {
             nick: nick.into(),
             pass_hash: hash_password(b"pw"),
             email: "a@b.c".into(),
@@ -405,16 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn new_hashes_are_argon2id_and_old_ones_still_verify() {
+    fn new_hashes_are_argon2id_and_cost_parameters_are_bounded() {
         assert!(hash_password(b"x").starts_with("argon2id$"));
         let salt = [7u8; 16];
-        let legacy = format!(
-            "sha256$4096${}${}",
-            to_hex(&salt),
-            to_hex(&digest(&salt, 4096, b"old"))
-        );
-        assert!(verify_password(b"old", &legacy));
-        assert!(!verify_password(b"new", &legacy));
+        // the retired sha256 format no longer verifies
+        assert!(!verify_password(
+            b"old",
+            &format!("sha256$4096${}${}", to_hex(&salt), "00".repeat(32))
+        ));
         // absurd cost parameters are refused instead of being run
         assert!(!verify_password(
             b"x",
@@ -454,6 +544,36 @@ mod tests {
         assert_eq!(s.expire(100), 1, "admins never expire");
         assert!(s.get("bob").is_none());
         assert!(s.get("root").is_some());
+    }
+
+    #[test]
+    fn file_store_refuses_fields_that_would_forge_records() {
+        let dir = std::env::temp_dir().join(format!("opennap-store-inj-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("users.db");
+        let mut s = FileStore::open(&path, 0).unwrap();
+        let evil = NapAccount {
+            email: "a@b.c\nmallory\t0\t0\t0\t0\tx\ty".into(),
+            ..acct("eve", Level::User, 1)
+        };
+        assert!(matches!(s.insert(evil), Err(StoreError::Invalid("email"))));
+        let tabbed = NapAccount {
+            nick: "ev\te".into(),
+            ..acct("x", Level::User, 1)
+        };
+        assert!(matches!(s.insert(tabbed), Err(StoreError::Invalid("nick"))));
+        s.insert(acct("eve", Level::User, 1)).unwrap();
+        let bad_update = NapAccount {
+            email: "x\ty".into(),
+            ..acct("eve", Level::User, 1)
+        };
+        assert!(!s.update(bad_update));
+        assert_eq!(s.get("eve").unwrap().email, "a@b.c");
+        s.take_dirty().unwrap()().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "no temporary file stays behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

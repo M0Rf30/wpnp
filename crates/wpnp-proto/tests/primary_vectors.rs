@@ -4,7 +4,7 @@
 
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::BytesMut;
 use serde_json::Value;
@@ -14,7 +14,7 @@ use wpnp_proto::plink::{PBody, PFrame, dup_checksum};
 use wpnp_proto::udp::tx::{BrowseChunk, BrowseOpen, PmRequest, PmStatusReply, Step, unpack_chunk};
 use wpnp_proto::udp::{
     LinkChallenge, LinkConfirm, LinkConnect, LinkNoSlot, LinkProbe, ResultDatagram, TxPacket,
-    UdpMessage, Whois, result,
+    UdpMessage, UdpWhois, result,
 };
 
 fn vectors() -> Vec<Value> {
@@ -166,15 +166,15 @@ fn link_packets() {
 #[test]
 fn whois() {
     let a = hex(&case("udp-k-a"), "payload");
-    let Whois::Request { token: t, user } = Whois::decode(&a).unwrap() else {
+    let UdpWhois::Request { token: t, user } = UdpWhois::decode(&a).unwrap() else {
         panic!("not a request");
     };
     assert_eq!(user.as_bytes(), b"bob_4321");
-    assert_eq!(Whois::Request { token: t, user }.to_bytes().unwrap(), a);
+    assert_eq!(UdpWhois::Request { token: t, user }.to_bytes().unwrap(), a);
 
     let b = hex(&case("udp-k-b"), "payload");
-    let w = Whois::decode(&b).unwrap();
-    let Whois::Reply {
+    let w = UdpWhois::decode(&b).unwrap();
+    let UdpWhois::Reply {
         token: echo,
         line_type,
         online_secs,
@@ -218,31 +218,29 @@ fn n_to_177a() {
     let ip: [u8; 4] = hex(&v, "source_ip").try_into().unwrap();
     let port = u16::try_from(v["source_udp_port"].as_u64().unwrap()).unwrap();
     let id = u32::try_from(v["secondary_search_id"].as_u64().unwrap()).unwrap();
-    let out = result::to_search_result(&dg, id, Ipv4Addr::from(ip), port);
+    let out = result::to_search_result(&dg, id, SocketAddrV4::new(Ipv4Addr::from(ip), port));
     assert_eq!(out, hex(&v, "payload_177a"));
 }
 
 #[test]
-fn m_example_is_an_m_packet() {
-    // The `kind3` example carries three strings where 05-transfer §3.5 has four, so the typed
-    // transfer decoder rejects it; the envelope facts (letters, tokens, subtype) hold.
+fn m_example_decodes_as_a_failure_notice() {
+    use wpnp_proto::transfer::relay::{Body, Packet};
     let p = hex(&case("udp-m-c-kind3-example"), "payload");
     assert_eq!(&p[..2], b"MC");
     assert_eq!(p[14], 3);
-    assert!(p.len() >= 17);
+    let UdpMessage::Transfer(Packet::Message { body, .. }) = UdpMessage::decode(&p).unwrap() else {
+        panic!("not a carried body");
+    };
+    assert!(matches!(body, Body::Failure(_)));
 }
 
 /// Every captured datagram payload of the file decodes to a typed message and encodes back to
-/// the same bytes (cipher cases are checked in `wpnp-primary`). The one known exception is a
-/// vector whose layout differs from the spec text (see `docs/spec/QUESTIONS.md`).
+/// the same bytes (cipher cases are checked in `wpnp-primary`).
 #[test]
 fn every_capture_round_trips() {
     let mut n = 0;
     for v in all_of_kind("udp_capture") {
         let name = v["name"].as_str().unwrap().to_owned();
-        if name == "udp-m-c-kind3-example" {
-            continue;
-        }
         let payload = hex(&v, "payload");
         let m = UdpMessage::decode(&payload).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(m.letter(), payload[0], "{name}");
@@ -305,13 +303,13 @@ fn tx(name: &str) -> TxPacket {
 #[test]
 fn original_whois_layouts() {
     let p = hex(&case("udp-orig-k-a"), "payload");
-    let Whois::Request { token, user } = Whois::decode(&p).unwrap() else {
+    let UdpWhois::Request { token, user } = UdpWhois::decode(&p).unwrap() else {
         panic!("not a request");
     };
     assert_eq!(user.as_bytes(), b"mxshare107_49761");
     let b = hex(&case("udp-orig-k-b"), "payload");
-    let w = Whois::decode(&b).unwrap();
-    let Whois::Reply {
+    let w = UdpWhois::decode(&b).unwrap();
+    let UdpWhois::Reply {
         token: echo,
         line_type,
         online_secs,

@@ -155,10 +155,8 @@ fn handle(host: &Host, id: u64, frame: &wpnp_proto::frame::Frame) -> bool {
             true
         }
         ClientMessage::InfoUpdate(u) => s.info_update(id, &u),
-        ClientMessage::NewClient
-        | ClientMessage::RedirectNotice(_)
-        | ClientMessage::Login(_)
-        | ClientMessage::Keepalive
-        | ClientMessage::Unknown(_) => true,
+        // Keepalive, the client-id and redirect notices, a second login, frames of other
+        // families: nothing to do, the connection stays.
+        _ => true,
     })
 }

@@ -19,11 +19,10 @@ macro_rules! peer_user_message {
         }
 
         impl Payload for $name {
-            fn decode(payload: &[u8]) -> Result<Self> {
+            fn decode_bytes(payload: &Bytes) -> Result<Self> {
                 let mut r = Reader::new(stringify!($name), payload);
                 let peer = PeerId(r.cstr("peer ID")?);
                 let user = UserName(r.cstr("user name")?);
-                r.finish()?;
                 Ok(Self { peer, user })
             }
 
@@ -58,12 +57,11 @@ pub struct BrowseEntry {
 }
 
 impl Payload for BrowseEntry {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseEntry", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let file = SharedFile::read(&mut r)?;
-        r.finish()?;
         Ok(Self { peer, user, file })
     }
 
@@ -76,7 +74,7 @@ impl Payload for BrowseEntry {
 }
 
 /// Body of `0x1BC6` / `0x1BD0` browse finished, P→S (03-secondary §11.3). Both IDs mean "no more
-/// entries" (see `BrowseFinished` / `BrowseFinishedAlt` in [`PrimaryMessage`](super::PrimaryMessage)).
+/// entries" (see `BrowseFinished` / `BrowseFinishedAlt` in [`FromPrimary`](crate::session::FromPrimary)).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BrowseDone {
     /// The browsed user's primary.
@@ -88,11 +86,11 @@ pub struct BrowseDone {
 }
 
 impl Payload for BrowseDone {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseDone", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
-        let trailer = Bytes::copy_from_slice(r.rest());
+        let trailer = r.rest_shared();
         Ok(Self {
             peer,
             user,

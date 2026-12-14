@@ -1,6 +1,6 @@
 //! Seed / cache exchange `Q` `R` `S` `T` (04-primary §7.5).
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::{Token, expect_exact, expect_letter, expect_min};
 use crate::Payload;
@@ -19,7 +19,7 @@ pub struct SeedQuery {
 }
 
 impl Payload for SeedQuery {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_exact("SeedQuery", p, 7)?;
         let mut r = Reader::new("SeedQuery", p);
         expect_letter("SeedQuery", r.u8("type")?, b'Q')?;
@@ -49,7 +49,7 @@ pub struct SeedAnswer {
 }
 
 impl Payload for SeedAnswer {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_exact("SeedAnswer", p, 17)?;
         let mut r = Reader::new("SeedAnswer", p);
         let wants_upload = match r.u8("type")? {
@@ -88,7 +88,7 @@ pub struct SeedUpload {
 }
 
 impl Payload for SeedUpload {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("SeedUpload", p, 13)?;
         let mut r = Reader::new("SeedUpload", p);
         expect_letter("SeedUpload", r.u8("type")?, b'T')?;

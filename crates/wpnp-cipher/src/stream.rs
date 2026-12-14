@@ -80,23 +80,25 @@ pub struct SessionKeys {
 
 impl SessionKeys {
     /// Keys for the connector: receives with the `A→C` state, sends with `C→A` (§4.2).
-    /// `acceptor_block` is the acceptor's block as transmitted.
+    /// `acceptor_block` is the acceptor's block as transmitted. `None` when `pair` has no stream
+    /// cipher ([`HandshakePair::Cache`]).
     #[must_use]
-    pub fn for_connector(pair: HandshakePair, acceptor_block: &KeyBlock) -> Self {
-        let (a2c, c2a) = pair.initial_states(acceptor_block);
-        Self {
+    pub fn for_connector(pair: HandshakePair, acceptor_block: &KeyBlock) -> Option<Self> {
+        let (a2c, c2a) = pair.initial_states(acceptor_block)?;
+        Some(Self {
             recv: StreamCipher::new(a2c),
             send: StreamCipher::new(c2a),
-        }
+        })
     }
 
-    /// Keys for the acceptor: receives with the `C→A` state, sends with `A→C` (§4.2).
+    /// Keys for the acceptor: receives with the `C→A` state, sends with `A→C` (§4.2). `None`
+    /// when `pair` has no stream cipher ([`HandshakePair::Cache`]).
     #[must_use]
-    pub fn for_acceptor(pair: HandshakePair, acceptor_block: &KeyBlock) -> Self {
-        let (a2c, c2a) = pair.initial_states(acceptor_block);
-        Self {
+    pub fn for_acceptor(pair: HandshakePair, acceptor_block: &KeyBlock) -> Option<Self> {
+        let (a2c, c2a) = pair.initial_states(acceptor_block)?;
+        Some(Self {
             recv: StreamCipher::new(c2a),
             send: StreamCipher::new(a2c),
-        }
+        })
     }
 }

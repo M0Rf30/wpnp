@@ -1,14 +1,15 @@
 //! Channel list messages (06-chat §10) and the UDP `'G'` announce datagram (06-chat §11).
 
-use bytes::{BufMut, BytesMut};
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::channel::{ChannelName, MAX_BASE_LISTED, MAX_FULL_LEN};
-use super::cursor::Cur;
 use super::text::MAX_TOPIC;
 use crate::Payload;
 use crate::error::{Error, Result};
 use crate::types::RawString;
-use crate::wire::{check_len, put_cstr};
+use crate::wire::{Reader, check_len, put_cstr};
 
 /// Largest user count / user limit of a channel (06-chat §9.1).
 pub const MAX_USERS: u32 = 600;
@@ -18,7 +19,7 @@ pub const MAX_USERS: u32 = 600;
 pub struct ListRequest;
 
 impl Payload for ListRequest {
-    fn decode(_payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(_payload: &Bytes) -> Result<Self> {
         Ok(Self)
     }
 
@@ -49,11 +50,11 @@ impl ListEntry {
 }
 
 impl Payload for ListEntry {
-    fn decode(payload: &[u8]) -> Result<Self> {
-        let mut c = Cur::new("ListEntry", payload);
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
+        let mut c = Reader::new("ListEntry", payload);
         let users = c.u32("users")?;
         let max = c.u32("max")?;
-        let name = c.cstr("name")?;
+        let name = c.cstr_lenient("name")?;
         let topic = c.cstr_or_empty();
         Ok(Self {
             users,
@@ -85,6 +86,7 @@ pub const ANNOUNCE_MIN_LEN: usize = 13;
 ///
 /// [`Payload::decode`] / [`Payload::encode`] work on the whole plaintext including the letter.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub struct Announce {
     /// The token of the request, echoed.
     pub token: u32,
@@ -101,16 +103,36 @@ pub struct Announce {
 }
 
 impl Announce {
+    /// An announcement of the channel `base`, hosted on TCP `port`.
+    #[must_use]
+    pub fn new(
+        token: u32,
+        users: u32,
+        max: u32,
+        port: u16,
+        base: RawString,
+        topic: RawString,
+    ) -> Self {
+        Self {
+            token,
+            users,
+            max,
+            port,
+            base,
+            topic,
+        }
+    }
+
     /// The full channel name a requester builds: the base, the **datagram's source IP** and the
     /// port field (06-chat §11 step 3).
     #[must_use]
-    pub fn channel_name(&self, source_ip: std::net::Ipv4Addr) -> ChannelName {
-        ChannelName::new(self.base.clone(), source_ip, self.port)
+    pub fn channel_name(&self, source_ip: Ipv4Addr) -> ChannelName {
+        ChannelName::new(self.base.clone(), SocketAddrV4::new(source_ip, self.port))
     }
 
     /// The list entry a requester forwards to its secondaries for this announcement.
     #[must_use]
-    pub fn list_entry(&self, source_ip: std::net::Ipv4Addr) -> ListEntry {
+    pub fn list_entry(&self, source_ip: Ipv4Addr) -> ListEntry {
         ListEntry {
             users: self.users,
             max: self.max,
@@ -130,8 +152,8 @@ impl Payload for Announce {
     /// Fails unless the letter is `'G'`, the sizes hold (users and max ≤ 600, base ≤ 60, topic
     /// ≤ 400 bytes) and the fixed fields are complete; the strings end at a NUL or at the end of
     /// the datagram.
-    fn decode(payload: &[u8]) -> Result<Self> {
-        let mut c = Cur::new("Announce", payload);
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
+        let mut c = Reader::new("Announce", payload);
         if c.u8("letter")? != ANNOUNCE_LETTER {
             return Err(Error::Invalid {
                 msg: "Announce",

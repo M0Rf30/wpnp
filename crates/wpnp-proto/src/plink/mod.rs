@@ -14,15 +14,18 @@ use std::net::Ipv4Addr;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-pub use body::{HashSearchFrame, KeywordSearchFrame, PBody};
+pub use body::{
+    HASH_SEARCH_LEN, HashSearchFrame, KeywordSearchFrame, MAX_NODE_LIST, MAX_SEARCH_STRING, PBody,
+};
 
 use crate::error::{Error, Result};
 
 /// Length of the P-frame header (§5.1).
 pub const HEADER_LEN: usize = 17;
 
-/// Largest payload accepted on receive. The spec fixes only the `u16` length field; real frames
-/// are far smaller (search text ≤ 800 bytes), so anything above this is treated as corruption.
+/// Largest payload, enforced on receive ([`PFrame::decode`]) and on send ([`PFrame::encode`]).
+/// The spec fixes only the `u16` length field; real frames are far smaller (search text ≤ 800
+/// bytes), so anything above this is treated as corruption.
 pub const MAX_PAYLOAD: usize = 0x1000;
 
 /// Longest relayed `'B'` frame, header included (04-primary §5.5 step 9).
@@ -35,11 +38,14 @@ pub const IDENTITY_LEN: usize = 12;
 /// First counter value of the sequence generator (§5.2).
 pub const SEQUENCE_START: u32 = 1000;
 
-/// The counter wraps to [`SEQUENCE_START`] when it reaches this value (§5.2).
-pub const SEQUENCE_WRAP: u32 = 0x00F4_2400;
+/// Largest counter value; the counter wraps to [`SEQUENCE_START`] when it would exceed it (§5.2).
+pub const SEQUENCE_MAX: u32 = 0x00F4_2400;
 
 /// Header of a P-frame (§5.1).
+///
+/// Build one with [`PHeader::new`] and set the remaining fields by assignment.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub struct PHeader {
     /// IPv4 address of the node that created the frame (network order on the wire).
     pub origin: Ipv4Addr,
@@ -57,7 +63,28 @@ pub struct PHeader {
     pub spare_secondary: u8,
 }
 
+impl Default for PHeader {
+    /// All zero: origin `0.0.0.0`, no ports, sequence 0, hop 0, no spare slots.
+    fn default() -> Self {
+        Self::new(Ipv4Addr::UNSPECIFIED, 0, 0, 0)
+    }
+}
+
 impl PHeader {
+    /// A header for a frame created by the node at `origin` (hop 0, no spare slots).
+    #[must_use]
+    pub fn new(origin: Ipv4Addr, udp_port: u16, tcp_port: u16, sequence: u32) -> Self {
+        Self {
+            origin,
+            udp_port,
+            tcp_port,
+            sequence,
+            hop: 0,
+            spare_primary: 0,
+            spare_secondary: 0,
+        }
+    }
+
     /// Parse the 15 header bytes before the length field.
     fn from_bytes(b: &[u8]) -> Self {
         Self {
@@ -101,12 +128,12 @@ pub fn make_sequence(counter: u32, random: u8) -> u32 {
     (counter & 0x00FF_FFFF) | (u32::from(random) << 24)
 }
 
-/// The counter value following `counter`: incremented, wrapping to [`SEQUENCE_START`] at
-/// [`SEQUENCE_WRAP`] (§5.2).
+/// The counter value following `counter`: incremented, wrapping to [`SEQUENCE_START`] when the
+/// result would exceed [`SEQUENCE_MAX`] (§5.2; [`SEQUENCE_MAX`] itself is a valid value).
 #[must_use]
 pub fn next_counter(counter: u32) -> u32 {
     let next = counter.wrapping_add(1);
-    if (SEQUENCE_START..SEQUENCE_WRAP).contains(&next) {
+    if (SEQUENCE_START..=SEQUENCE_MAX).contains(&next) {
         next
     } else {
         SEQUENCE_START
@@ -151,7 +178,7 @@ pub fn dup_checksum(payload: &[u8]) -> u32 {
 }
 
 /// One P-frame: header and payload (§5.1).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct PFrame {
     /// The header.
     pub header: PHeader,
@@ -201,14 +228,21 @@ impl PFrame {
 
     /// Decode the payload into a typed body.
     pub fn body(&self) -> Result<PBody> {
-        <PBody as crate::Payload>::decode(&self.payload)
+        <PBody as crate::Payload>::decode_bytes(&self.payload)
     }
 
-    /// Append the encoded frame. Fails when the payload does not fit the `u16` length field.
+    /// Append the encoded frame. Fails (writing nothing) when the payload is above
+    /// [`MAX_PAYLOAD`], which is what [`PFrame::decode`] accepts.
     pub fn encode(&self, dst: &mut BytesMut) -> Result<()> {
-        let len = u16::try_from(self.payload.len()).map_err(|_| Error::PayloadTooLong {
-            len: self.payload.len(),
-        })?;
+        let len = self.payload.len();
+        if len > MAX_PAYLOAD {
+            return Err(Error::PayloadTooLong {
+                len,
+                max: MAX_PAYLOAD,
+            });
+        }
+        // `MAX_PAYLOAD` fits the `u16` length field.
+        let len = len as u16;
         dst.reserve(self.wire_len());
         dst.put_slice(&self.header.origin.octets());
         dst.put_u16_le(self.header.udp_port);
@@ -237,7 +271,10 @@ impl PFrame {
         }
         let len = usize::from(u16::from_le_bytes([buf[15], buf[16]]));
         if len > MAX_PAYLOAD {
-            return Err(Error::FrameTooLong { len });
+            return Err(Error::FrameTooLong {
+                len,
+                max: MAX_PAYLOAD,
+            });
         }
         if buf.len() < HEADER_LEN + len {
             buf.reserve(HEADER_LEN + len - buf.len());
@@ -288,15 +325,15 @@ mod tests {
     use super::*;
 
     fn header() -> PHeader {
-        PHeader {
-            origin: Ipv4Addr::new(5, 6, 7, 8),
-            udp_port: 0x1871,
-            tcp_port: 0x1a2b,
-            sequence: make_sequence(1000, 0x5a),
-            hop: 0,
-            spare_primary: 2,
-            spare_secondary: 5,
-        }
+        let mut h = PHeader::new(
+            Ipv4Addr::new(5, 6, 7, 8),
+            0x1871,
+            0x1a2b,
+            make_sequence(1000, 0x5a),
+        );
+        h.spare_primary = 2;
+        h.spare_secondary = 5;
+        h
     }
 
     #[test]
@@ -332,9 +369,32 @@ mod tests {
     }
 
     #[test]
+    fn encode_refuses_what_decode_rejects() {
+        let mut ok = BytesMut::new();
+        PFrame::new(header(), vec![b'S'; MAX_PAYLOAD])
+            .encode(&mut ok)
+            .unwrap();
+        assert!(PFrame::decode(&mut ok).unwrap().is_some());
+        let mut buf = BytesMut::new();
+        let err = PFrame::new(header(), vec![b'S'; MAX_PAYLOAD + 1])
+            .encode(&mut buf)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::PayloadTooLong {
+                len: 4097,
+                max: 4096
+            }
+        ));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
     fn sequence_counter_wraps() {
         assert_eq!(next_counter(1000), 1001);
-        assert_eq!(next_counter(SEQUENCE_WRAP - 1), SEQUENCE_START);
+        // 04-primary §5.2: wraps when the counter *would exceed* 0x0F42400.
+        assert_eq!(next_counter(SEQUENCE_MAX - 1), SEQUENCE_MAX);
+        assert_eq!(next_counter(SEQUENCE_MAX), SEQUENCE_START);
         assert_eq!(next_counter(0), SEQUENCE_START);
         let seq = make_sequence(0x0004_03e8, 0x11);
         assert_eq!(sequence_counter(seq), 0x0004_03e8);

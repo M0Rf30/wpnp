@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use indicatif::{ProgressBar, ProgressStyle};
-use opennap::client::{Client, Download, DownloadRequest, Event, TransferEvent, virtual_path};
-use opennap::proto::Text;
+use opennap::client::{
+    Download, NapClient, NapDownloadRequest, NapEvent, NapTransferEvent, virtual_path,
+};
+use opennap::proto::NapText;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use wpnp_share::names::safe_file_name;
 
@@ -19,22 +21,27 @@ use crate::util::{clean, human_size, shutdown_signal, wire_text};
 
 /// The file to fetch.
 pub struct Target {
-    pub nick: Text,
+    pub nick: NapText,
     /// The path as the uploader knows it.
-    pub path: Text,
+    pub path: NapText,
     pub size: Option<u64>,
 }
 
 /// Resolve a user's file. Without `size` the user's list is browsed to find the file (the
 /// path with or without its `C:\`, ignoring ASCII case) and to learn its size. A server that
 /// will not browse is no reason to give up: the download then runs without the size.
-pub async fn lookup(client: &Client, nick: &str, path: &str, size: Option<u64>) -> Result<Target> {
+pub async fn lookup(
+    client: &NapClient,
+    nick: &str,
+    path: &str,
+    size: Option<u64>,
+) -> Result<Target> {
     let wanted = wire_text(path);
-    let nick = Text::from(wire_text(nick));
+    let nick = NapText::from(wire_text(nick));
     if size.is_some() {
         return Ok(Target {
             nick,
-            path: Text::from(wanted),
+            path: NapText::from(wanted),
             size,
         });
     }
@@ -44,7 +51,7 @@ pub async fn lookup(client: &Client, nick: &str, path: &str, size: Option<u64>) 
             tracing::warn!(error = %e, "cannot browse the user; the size is unknown");
             return Ok(Target {
                 nick,
-                path: Text::from(wanted),
+                path: NapText::from(wanted),
                 size: None,
             });
         }
@@ -52,9 +59,9 @@ pub async fn lookup(client: &Client, nick: &str, path: &str, size: Option<u64>) 
     if !listing.online {
         bail!("{} is not online", clean(&nick));
     }
-    let same = |p: &Text| p.as_bytes().eq_ignore_ascii_case(&wanted);
+    let same = |p: &NapText| p.as_bytes().eq_ignore_ascii_case(&wanted);
     let same_virtual =
-        |p: &Text| virtual_path(p.as_bytes()).eq_ignore_ascii_case(virtual_path(&wanted));
+        |p: &NapText| virtual_path(p.as_bytes()).eq_ignore_ascii_case(virtual_path(&wanted));
     let found = listing
         .files
         .iter()
@@ -76,10 +83,15 @@ pub async fn lookup(client: &Client, nick: &str, path: &str, size: Option<u64>) 
 }
 
 /// Ask for the file; it goes to `dir` under a harmless name that is not taken yet.
-pub fn start(client: &Client, dir: &Path, t: &Target, resume: bool) -> Result<(Download, PathBuf)> {
+pub fn start(
+    client: &NapClient,
+    dir: &Path,
+    t: &Target,
+    resume: bool,
+) -> Result<(Download, PathBuf)> {
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let dest = unique_dest(dir, &safe_file_name(t.path.as_bytes()));
-    let mut req = DownloadRequest::new(t.nick.clone(), t.path.clone(), dest.clone());
+    let mut req = NapDownloadRequest::new(t.nick.clone(), t.path.clone(), dest.clone());
     req.size = t.size;
     req.resume = resume;
     Ok((client.download(req)?, dest))
@@ -206,21 +218,21 @@ pub async fn run(settings: &Settings, login: &Login, a: &NapGetArgs) -> Result<(
             }
             _ = tick.tick() => bar.at(handle.progress().done),
             ev = conn.events.recv() => match ev {
-                Some(Event::Transfer(ev)) => match ev {
-                    TransferEvent::DownloadStarted { id: got, size, offset, .. } if got == id => {
+                Some(NapEvent::Transfer(ev)) => match ev {
+                    NapTransferEvent::DownloadStarted { id: got, size, offset, .. } if got == id => {
                         bar.started(offset, size);
                     }
-                    TransferEvent::DownloadDone { id: got, dest, .. } if got == id => break Ok(dest),
-                    TransferEvent::DownloadFailed { id: got, reason, .. } if got == id => {
+                    NapTransferEvent::DownloadDone { id: got, dest, .. } if got == id => break Ok(dest),
+                    NapTransferEvent::DownloadFailed { id: got, reason, .. } if got == id => {
                         break Err(anyhow!(reason));
                     }
-                    TransferEvent::QueueLimit { limit, .. } => {
+                    NapTransferEvent::QueueLimit { limit, .. } => {
                         eprintln!("the uploader allows {limit} download(s) at a time");
                     }
                     _ => {}
                 },
-                Some(Event::Notice(text)) => eprintln!("server: {}", clean(&text)),
-                Some(Event::Disconnected(d)) if bar.total > 0 => {
+                Some(NapEvent::Notice(text)) => eprintln!("server: {}", clean(&text)),
+                Some(NapEvent::Disconnected(d)) if bar.total > 0 => {
                     // The transfer runs on its own connection and outlives the session.
                     if !settings.quiet {
                         eprintln!("lost the server ({}); the download goes on", lost_reason(&d));
@@ -230,7 +242,7 @@ pub async fn run(settings: &Settings, login: &Login, a: &NapGetArgs) -> Result<(
                         () = &mut ctrl_c => break Err(anyhow!("cancelled")),
                     }
                 }
-                Some(Event::Disconnected(d)) => break Err(anyhow!(lost_reason(&d))),
+                Some(NapEvent::Disconnected(d)) => break Err(anyhow!(lost_reason(&d))),
                 Some(_) => {}
                 None => break Err(anyhow!("the session ended")),
             },

@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use super::actor::Actor;
 use super::core::{Core, mode};
 use super::{LinkId, UserId};
-use crate::proto::{Args, Frame, ty};
+use crate::proto::{Args, Level, NapFrame, ty};
 
 /// Commands that never count towards the flood limit (bulk share uploads and keep-alive).
 const FLOOD_EXEMPT: [u16; 5] = [
@@ -25,7 +25,7 @@ impl Core {
     }
 
     /// A command from a logged-in local user.
-    pub fn client_frame(&mut self, id: UserId, f: Frame) {
+    pub fn client_frame(&mut self, id: UserId, f: NapFrame) {
         let now = Instant::now();
         let flood = (self.cfg.flood_commands, self.cfg.flood_time);
         let exempt = FLOOD_EXEMPT.contains(&f.ty) || f.ty == ty::SHARE_ADD_TYPED;
@@ -115,14 +115,42 @@ impl Core {
             ty::REGISTER => self.on_register(id, &p),
             ty::USER_MODE => self.on_user_mode(id, &p),
             ty::DISCONNECT => self.disconnect(id, false),
-            _ => self.dispatch_actor(&a, &f, None),
+            _ => {
+                if !self.dispatch_actor(&a, &f, None) {
+                    // the reference server answers a command it does not know (07 §19)
+                    self.send_notice(id, format!("Unknown command code {}", f.ty));
+                }
+            }
         }
         self.flush_doomed();
     }
 
-    /// Commands that act on behalf of a user or server and may cross links.
-    pub fn dispatch_actor(&mut self, a: &Actor, f: &Frame, src: Option<LinkId>) {
+    /// The password that command `f` of `id` needs hashed before the lock is taken: `701`
+    /// (own password), `753` and `10200` (for an admin). `None` when the command does not
+    /// hash, is not allowed or does not parse; the handler then answers without hashing.
+    pub fn password_to_hash(&self, id: UserId, f: &NapFrame) -> Option<Vec<u8>> {
+        match f.ty {
+            ty::CHANGE_PASSWORD => {
+                let u = self.users.get(&id)?;
+                (u.is_local() && self.store.get(&u.nick).is_some()).then(|| f.payload.to_vec())
+            }
+            ty::SET_PASSWORD | ty::REGISTER => {
+                if self.level_of(id) < Level::Admin {
+                    return None;
+                }
+                let mut args = Args::new(&f.payload);
+                args.word()?;
+                args.word().map(<[u8]>::to_vec)
+            }
+            _ => None,
+        }
+    }
+
+    /// Commands that act on behalf of a user or server and may cross links. `false` when
+    /// `f` is not a command this server knows.
+    pub fn dispatch_actor(&mut self, a: &Actor, f: &NapFrame, src: Option<LinkId>) -> bool {
         let p = &f.payload[..];
+        let mut known = true;
         match f.ty {
             // messaging and transfers
             ty::PRIVATE_MSG => self.on_private(a, p),
@@ -171,7 +199,9 @@ impl Core {
             ty::CHANNEL_MODE => self.on_chan_mode(a, p, src),
             ty::CHANNEL_INVITE => self.on_invite(a, p, src),
             // account changes of a user on another server
-            ty::CHANGE_SPEED | ty::CHANGE_PORT if !a.local => {
+            ty::CHANGE_SPEED | ty::CHANGE_PORT | ty::CHANGE_PASSWORD | ty::CHANGE_EMAIL
+                if !a.local =>
+            {
                 if let Some(id) = a.id {
                     self.on_account_change(id, f, src);
                 }
@@ -193,8 +223,9 @@ impl Core {
             ty::REDIRECT | ty::RECONNECT => self.on_redirect(a, f.ty, p, src),
             ty::KILL_SERVER => self.on_kill_server(a, p, src),
             ty::MASS_KILL => self.on_mass_kill(a, p, src),
-            _ => {}
+            _ => known = false,
         }
+        known
     }
 }
 

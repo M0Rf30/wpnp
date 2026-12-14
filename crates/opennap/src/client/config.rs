@@ -1,17 +1,23 @@
 //! Configuration of an OpenNap client session.
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use wpnp_share::share::ShareIndex;
 
-use crate::proto::{LinkSpeed, Text};
+use crate::proto::{LinkSpeed, NapText};
 
-/// The client string WinMX 3.54 beta 4 sends at login (07 §14.1).
-pub const DEFAULT_CLIENT_INFO: &str = "WinMX v3.54 beta 4";
+/// The client string of the login unless [`NapClientConfig::client_info`] changes it:
+/// `opennap-rs <version>`.
+pub const DEFAULT_CLIENT_INFO: &str = concat!("opennap-rs ", env!("CARGO_PKG_VERSION"));
+
+/// The client string WinMX 3.54 beta 4 sends at login (07 §14.1). Use it only where a server
+/// accepts nothing else: it makes the client claim to be a program it is not.
+pub const WINMX_CLIENT_INFO: &str = "WinMX v3.54 beta 4";
 
 /// Which commands announce the shared files (07 §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum ShareStyle {
     /// One `100` per file: what WinMX 3.54 sends, and the one command every server accepts.
     #[default]
@@ -22,8 +28,9 @@ pub enum ShareStyle {
     Typed10300,
 }
 
-/// How [`Client::connect_retry`](super::Client::connect_retry) behaves after a failure.
+/// How [`NapClient::connect_retry`](super::NapClient::connect_retry) behaves after a failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReconnectPolicy {
     /// Total attempts, the first one included.
     pub max_attempts: usize,
@@ -44,25 +51,30 @@ impl Default for ReconnectPolicy {
 }
 
 /// Parameters of a session. Every timer has a default that suits a public server.
-#[derive(Clone, Debug)]
-pub struct ClientConfig {
+///
+/// Start from [`NapClientConfig::new`] and use the builder methods, or assign the public
+/// fields; the struct grows with the protocol, so it cannot be built by a literal.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct NapClientConfig {
     /// Login name (07 §11.1).
-    pub nick: Text,
+    pub nick: NapText,
     /// Password; empty makes the client invent a random 7-character one like WinMX does, which
     /// registers a new nick on servers with automatic registration (07 §14.2).
-    pub password: Text,
-    /// The quoted client string of the login. Default: `WinMX v3.54 beta 4`.
-    pub client_info: Text,
+    pub password: NapText,
+    /// The quoted client string of the login. Default: [`DEFAULT_CLIENT_INFO`]
+    /// (`opennap-rs <version>`); [`WINMX_CLIENT_INFO`] is the WinMX override.
+    pub client_info: NapText,
     /// Connection speed announced at login.
     pub speed: LinkSpeed,
     /// Where to accept data connections (uploads, pushes, browse). `None` means firewalled: the
     /// client logs in with port 0 and can only fetch from users that can accept (07 §9.3).
-    pub listen: Option<SocketAddr>,
+    pub listen: Option<SocketAddrV4>,
     /// Port to announce instead of the port actually bound (port forwarding). `Some(0)` forces
     /// the firewalled announcement.
     pub advertise_port: Option<u16>,
     /// Send `6` (register and log in) with this e-mail address instead of `2` (07 §2.2).
-    pub register_email: Option<Text>,
+    pub register_email: Option<NapText>,
     /// The shared files. Announced after login; uploads are served from it.
     pub share: Option<ShareIndex>,
     /// Which share commands to use.
@@ -103,14 +115,14 @@ pub struct ClientConfig {
     pub max_browse_entries: usize,
     /// Most entries one channel list, channel member list or ignore list request collects.
     pub max_list_entries: usize,
-    /// Events queued for the consumer of [`Events`](super::Events); further events are dropped
+    /// Events queued for the consumer of [`NapEvents`](super::NapEvents); further events are dropped
     /// (and counted) while it lags.
     pub event_buffer: usize,
     /// Results queued per search stream; further results are dropped while the consumer lags.
     pub search_buffer: usize,
     /// Inbound data connections served at once; further ones are closed at once.
     pub max_data_connections: usize,
-    /// How often a running upload reports [`TransferEvent::UploadProgress`](super::TransferEvent);
+    /// How often a running upload reports [`NapTransferEvent::UploadProgress`](super::NapTransferEvent);
     /// zero turns the progress events off.
     pub progress_interval: Duration,
     /// Bytes per second all uploads together may send; `None` is unlimited. Changed at run time
@@ -121,14 +133,55 @@ pub struct ClientConfig {
     pub max_download_rate: Option<u64>,
 }
 
-impl ClientConfig {
-    /// A firewalled client called `nick` with an empty share and the WinMX defaults.
+impl std::fmt::Debug for NapClientConfig {
+    /// The secret fields are not printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NapClientConfig")
+            .field("nick", &self.nick)
+            .field("password", &"<redacted>")
+            .field("client_info", &self.client_info)
+            .field("speed", &self.speed)
+            .field("listen", &self.listen)
+            .field("advertise_port", &self.advertise_port)
+            .field("register_email", &self.register_email)
+            .field("share", &self.share)
+            .field("share_style", &self.share_style)
+            .field("serve_browse", &self.serve_browse)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("login_timeout", &self.login_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("browse_timeout", &self.browse_timeout)
+            .field("search_timeout", &self.search_timeout)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("offer_timeout", &self.offer_timeout)
+            .field("push_timeout", &self.push_timeout)
+            .field("data_connect_timeout", &self.data_connect_timeout)
+            .field("data_idle_timeout", &self.data_idle_timeout)
+            .field("reservation_timeout", &self.reservation_timeout)
+            .field("max_uploads", &self.max_uploads)
+            .field("max_uploads_per_user", &self.max_uploads_per_user)
+            .field("max_browse_entries", &self.max_browse_entries)
+            .field("max_list_entries", &self.max_list_entries)
+            .field("event_buffer", &self.event_buffer)
+            .field("search_buffer", &self.search_buffer)
+            .field("max_data_connections", &self.max_data_connections)
+            .field("progress_interval", &self.progress_interval)
+            .field("max_upload_rate", &self.max_upload_rate)
+            .field("max_download_rate", &self.max_download_rate)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NapClientConfig {
+    /// A firewalled client called `nick` with an empty share and the defaults of the fields.
     #[must_use]
-    pub fn new(nick: impl Into<Text>) -> Self {
+    pub fn new(nick: impl Into<NapText>) -> Self {
         Self {
             nick: nick.into(),
-            password: Text::default(),
-            client_info: Text::from(DEFAULT_CLIENT_INFO),
+            password: NapText::default(),
+            client_info: NapText::from(DEFAULT_CLIENT_INFO),
             speed: LinkSpeed::Dsl,
             listen: None,
             advertise_port: None,
@@ -162,16 +215,17 @@ impl ClientConfig {
         }
     }
 
-    /// Set the password.
+    /// Set the password. An empty one makes the client invent a random one (see
+    /// [`NapSessionInfo::password`](super::NapSessionInfo)).
     #[must_use]
-    pub fn password(mut self, password: impl Into<Text>) -> Self {
+    pub fn password(mut self, password: impl Into<NapText>) -> Self {
         self.password = password.into();
         self
     }
 
     /// Accept data connections on `addr` (port 0 picks a free port).
     #[must_use]
-    pub fn listen(mut self, addr: SocketAddr) -> Self {
+    pub fn listen(mut self, addr: SocketAddrV4) -> Self {
         self.listen = Some(addr);
         self
     }
@@ -180,6 +234,97 @@ impl ClientConfig {
     #[must_use]
     pub fn share(mut self, index: ShareIndex) -> Self {
         self.share = Some(index);
+        self
+    }
+
+    /// The client string of the login, e.g. [`WINMX_CLIENT_INFO`].
+    #[must_use]
+    pub fn client_info(mut self, info: impl Into<NapText>) -> Self {
+        self.client_info = info.into();
+        self
+    }
+
+    /// The connection speed announced at login.
+    #[must_use]
+    pub fn speed(mut self, speed: LinkSpeed) -> Self {
+        self.speed = speed;
+        self
+    }
+
+    /// Register the nick (`6`) with this e-mail address instead of logging in (`2`).
+    #[must_use]
+    pub fn register_email(mut self, email: impl Into<NapText>) -> Self {
+        self.register_email = Some(email.into());
+        self
+    }
+
+    /// Announce this port instead of the bound one (`0`: firewalled).
+    #[must_use]
+    pub fn advertise_port(mut self, port: u16) -> Self {
+        self.advertise_port = Some(port);
+        self
+    }
+
+    /// Which share commands to use.
+    #[must_use]
+    pub fn share_style(mut self, style: ShareStyle) -> Self {
+        self.share_style = style;
+        self
+    }
+
+    /// Answer direct browse requests (default on).
+    #[must_use]
+    pub fn serve_browse(mut self, on: bool) -> Self {
+        self.serve_browse = on;
+        self
+    }
+
+    /// Uploads running or waiting at the same time.
+    #[must_use]
+    pub fn max_uploads(mut self, n: usize) -> Self {
+        self.max_uploads = n;
+        self
+    }
+
+    /// Bytes per second all uploads together may send.
+    #[must_use]
+    pub fn max_upload_rate(mut self, bytes_per_sec: Option<u64>) -> Self {
+        self.max_upload_rate = bytes_per_sec;
+        self
+    }
+
+    /// Bytes per second all downloads together may receive.
+    #[must_use]
+    pub fn max_download_rate(mut self, bytes_per_sec: Option<u64>) -> Self {
+        self.max_download_rate = bytes_per_sec;
+        self
+    }
+
+    /// Time from sending the login to receiving `3`.
+    #[must_use]
+    pub fn login_timeout(mut self, t: Duration) -> Self {
+        self.login_timeout = t;
+        self
+    }
+
+    /// Time limit of the TCP connect.
+    #[must_use]
+    pub fn connect_timeout(mut self, t: Duration) -> Self {
+        self.connect_timeout = t;
+        self
+    }
+
+    /// How long `whois`, `ping`, `join` and the list requests wait for the server.
+    #[must_use]
+    pub fn request_timeout(mut self, t: Duration) -> Self {
+        self.request_timeout = t;
+        self
+    }
+
+    /// Events queued for the consumer; see [`NapClientConfig::event_buffer`].
+    #[must_use]
+    pub fn event_buffer(mut self, n: usize) -> Self {
+        self.event_buffer = n;
         self
     }
 }

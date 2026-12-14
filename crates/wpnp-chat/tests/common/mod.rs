@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use wpnp_chat::{Client, ClientConfig, Event, Events, Host, HostConfig, HostEvents};
+use wpnp_chat::{
+    ChatClient, ChatClientConfig, ChatEvent, ChatEvents, Host, HostConfig, HostEvents,
+};
 use wpnp_proto::chat::ChannelName;
 use wpnp_proto::types::{RawString, UserName};
 
@@ -36,17 +38,17 @@ pub async fn start_host(
     (host, events, channel)
 }
 
-pub fn client_cfg(name: &str) -> ClientConfig {
-    ClientConfig::new(user(name))
+pub fn client_cfg(name: &str) -> ChatClientConfig {
+    ChatClientConfig::new(user(name))
 }
 
-pub async fn join(channel: &ChannelName, name: &str) -> (Client, Events) {
-    Client::connect(channel.to_raw().as_bytes(), &client_cfg(name))
+pub async fn join(channel: &ChannelName, name: &str) -> (ChatClient, ChatEvents) {
+    ChatClient::connect(channel.to_raw().as_bytes(), client_cfg(name))
         .await
         .unwrap_or_else(|e| panic!("{name} cannot join: {e}"))
 }
 
-pub async fn recv(ev: &mut Events) -> Event {
+pub async fn recv(ev: &mut ChatEvents) -> ChatEvent {
     tokio::time::timeout(Duration::from_secs(5), ev.recv())
         .await
         .expect("no event within 5 s")
@@ -54,7 +56,7 @@ pub async fn recv(ev: &mut Events) -> Event {
 }
 
 /// Consume events until `pick` accepts one; returns what it extracted.
-pub async fn until<T>(ev: &mut Events, mut pick: impl FnMut(&Event) -> Option<T>) -> T {
+pub async fn until<T>(ev: &mut ChatEvents, mut pick: impl FnMut(&ChatEvent) -> Option<T>) -> T {
     loop {
         let e = recv(ev).await;
         if let Some(v) = pick(&e) {
@@ -63,17 +65,17 @@ pub async fn until<T>(ev: &mut Events, mut pick: impl FnMut(&Event) -> Option<T>
     }
 }
 
-pub fn text(e: &Event) -> Option<(String, String)> {
+pub fn text(e: &ChatEvent) -> Option<(String, String)> {
     match e {
-        Event::Chat { sender, text, .. } => Some((sender.to_string(), text.to_string())),
+        ChatEvent::Chat { sender, text, .. } => Some((sender.to_string(), text.to_string())),
         _ => None,
     }
 }
 
-pub fn system(e: &Event) -> Option<String> {
+pub fn system(e: &ChatEvent) -> Option<String> {
     match e {
         // Skip the colour escape.
-        Event::System(t) | Event::Prompt(t) => Some(
+        ChatEvent::System(t) | ChatEvent::Prompt(t) => Some(
             t.to_string()
                 .trim_start_matches(['\u{3}', '\u{8}'])
                 .to_string(),

@@ -16,6 +16,7 @@ mod state;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,13 +30,14 @@ use wpnp_net::conn;
 use wpnp_proto::chat::{Announce, ChannelAnnouncer, ChannelName, ListEntry, UserEntry};
 use wpnp_proto::types::{RawString, UserName};
 
-pub use config::{Account, CommandLevels, HostConfig, PasswordCheck, normalize_base};
+pub use config::{ChatAccount, CommandLevels, HostConfig, PasswordCheck, normalize_base};
 
 use crate::error::{Error, Result};
 use state::State;
 
 /// Why a connection was closed during the login (06-chat §3.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum RejectReason {
     /// The channel name in the login does not carry this channel's base name.
     WrongChannel,
@@ -53,6 +55,8 @@ pub enum RejectReason {
     Malformed,
     /// The joining client was redirected to another channel instead (`join_redirect`).
     Redirected,
+    /// The address already holds [`max_per_ip`](HostConfig::max_per_ip) connections.
+    TooManyFromAddress,
 }
 
 /// Something that happened in the channel, for logging and supervision.
@@ -138,23 +142,53 @@ pub enum HostEvent {
         /// Full name.
         name: UserName,
     },
+    /// The consumer was too slow and events were dropped (see [`HostEvents`]).
+    Lagged {
+        /// Number of events that were dropped.
+        missed: u64,
+    },
 }
 
 /// Receiving end of a host's [`HostEvent`]s. A `Stream`.
+///
+/// The queue is bounded ([`HostConfig::event_capacity`]). The host never waits for the consumer:
+/// an event that finds the queue full is dropped, and the next event that is received is
+/// preceded by one [`HostEvent::Lagged`] that counts what was lost. After a lag, re-read the
+/// state the events summarise ([`Host::snapshot`], [`Host::bans`], [`Host::accounts`]).
 #[derive(Debug)]
 pub struct HostEvents {
-    rx: mpsc::UnboundedReceiver<HostEvent>,
+    rx: mpsc::Receiver<HostEvent>,
+    dropped: Arc<AtomicU64>,
+    held: Option<HostEvent>,
 }
 
 impl HostEvents {
     /// The next event; `None` once the host and all its connections are gone.
     pub async fn recv(&mut self) -> Option<HostEvent> {
-        self.rx.recv().await
+        if let Some(ev) = self.held.take() {
+            return Some(ev);
+        }
+        let ev = self.rx.recv().await?;
+        Some(self.lagged_before(ev))
     }
 
     /// An event that is already waiting, if any.
     pub fn try_recv(&mut self) -> Option<HostEvent> {
-        self.rx.try_recv().ok()
+        if let Some(ev) = self.held.take() {
+            return Some(ev);
+        }
+        let ev = self.rx.try_recv().ok()?;
+        Some(self.lagged_before(ev))
+    }
+
+    fn lagged_before(&mut self, ev: HostEvent) -> HostEvent {
+        match self.dropped.swap(0, Ordering::Relaxed) {
+            0 => ev,
+            missed => {
+                self.held = Some(ev);
+                HostEvent::Lagged { missed }
+            }
+        }
     }
 }
 
@@ -162,13 +196,20 @@ impl Stream for HostEvents {
     type Item = HostEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<HostEvent>> {
-        self.rx.poll_recv(cx)
+        if let Some(ev) = self.held.take() {
+            return Poll::Ready(Some(ev));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(ev)) => Poll::Ready(Some(self.lagged_before(ev))),
+            other => other,
+        }
     }
 }
 
 /// A user as the host sees it.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct UserInfo {
+#[non_exhaustive]
+pub struct ChatUserInfo {
     /// The entry other users get.
     pub entry: UserEntry,
     /// The address the connection comes from.
@@ -181,7 +222,8 @@ pub struct UserInfo {
 
 /// A ban as the host holds it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct BanInfo {
+#[non_exhaustive]
+pub struct ChatBan {
     /// The banned address.
     pub ip: IpAddr,
     /// Time left; `None` for a permanent ban.
@@ -191,6 +233,7 @@ pub struct BanInfo {
 /// Everything about a channel that a supervisor shows or stores, read under one lock.
 /// [`Host::accounts`] has the accounts, which carry passwords.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct HostSnapshot {
     /// The full channel name.
     pub channel: ChannelName,
@@ -215,9 +258,9 @@ pub struct HostSnapshot {
     /// The channel joining clients are redirected to.
     pub join_redirect: Option<RawString>,
     /// The users, in order of arrival.
-    pub users: Vec<UserInfo>,
+    pub users: Vec<ChatUserInfo>,
     /// The active bans.
-    pub bans: Vec<BanInfo>,
+    pub bans: Vec<ChatBan>,
 }
 
 /// A hosted channel. Cheap to clone; clones share the channel.
@@ -240,11 +283,19 @@ impl Host {
     pub fn new(mut cfg: HostConfig) -> Result<(Self, HostEvents)> {
         cfg.base = normalize_base(cfg.base.as_bytes());
         cfg.validate()?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(cfg.event_capacity);
+        let dropped = Arc::new(AtomicU64::new(0));
         let host = Self {
-            state: Arc::new(Mutex::new(State::new(cfg, tx))),
+            state: Arc::new(Mutex::new(State::new(cfg, tx, Arc::clone(&dropped)))),
         };
-        Ok((host, HostEvents { rx }))
+        Ok((
+            host,
+            HostEvents {
+                rx,
+                dropped,
+                held: None,
+            },
+        ))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -319,7 +370,7 @@ impl Host {
             return Ok(());
         }
         let opts = self.lock().cfg.handshake.clone();
-        let c = conn::accept(stream, &[HandshakePair::Alt], &opts).await?;
+        let c = conn::accept(stream, &[HandshakePair::Chat], &opts).await?;
         session::run(self.clone(), c, peer).await
     }
 
@@ -334,7 +385,7 @@ impl Host {
             return Ok(());
         }
         let opts = self.lock().cfg.handshake.clone();
-        let c = conn::accept_block(stream, block, &[HandshakePair::Alt], &opts).await?;
+        let c = conn::accept_block(stream, block, &[HandshakePair::Chat], &opts).await?;
         session::run(self.clone(), c, peer).await
     }
 
@@ -361,7 +412,7 @@ impl Host {
 
     /// The users in the channel, in order of arrival.
     #[must_use]
-    pub fn users(&self) -> Vec<UserInfo> {
+    pub fn users(&self) -> Vec<ChatUserInfo> {
         let g = self.lock();
         g.users.iter().map(State::info).collect()
     }
@@ -402,13 +453,13 @@ impl Host {
 
     /// The active bans, expired ones dropped.
     #[must_use]
-    pub fn bans(&self) -> Vec<BanInfo> {
+    pub fn bans(&self) -> Vec<ChatBan> {
         self.lock().ban_list()
     }
 
     /// The login accounts (`/login`), with their passwords.
     #[must_use]
-    pub fn accounts(&self) -> Vec<Account> {
+    pub fn accounts(&self) -> Vec<ChatAccount> {
         self.lock().cfg.accounts.clone()
     }
 
@@ -416,7 +467,7 @@ impl Host {
 
     /// Add a login account, or replace the one with the same name. The level is 5–230 as for
     /// `/mklogin`; name and password must not be empty.
-    pub fn set_account(&self, account: Account) -> Result<()> {
+    pub fn set_account(&self, account: ChatAccount) -> Result<()> {
         if account.name.is_empty() || account.password.is_empty() {
             return Err(Error::InvalidConfig("account name or password is empty"));
         }
@@ -614,9 +665,34 @@ impl Host {
         self.with(|s| s.unban(ip))
     }
 
-    /// Show a system line (`0xD2`) to everybody.
+    /// Show a system line (`0xD2`) to everybody, in the system colour (`03 08` prefix).
     pub fn say(&self, text: &[u8]) {
         self.with(|s| s.say_all(text));
+    }
+
+    /// Show a system line (`0xD2`) to everybody exactly as given, with no colour prefix added:
+    /// the text may carry its own `03 X` escapes (06-chat §7). Cut to 900 bytes.
+    pub fn say_raw(&self, text: &[u8]) {
+        self.with(|s| s.say_raw(text, wpnp_proto::chat::MAX_CHAT_TEXT));
+    }
+
+    /// Show several rows, each as one raw system line cut to 250 bytes (06-chat §7.10): colour
+    /// text pictures. The rows are queued under one lock, so other lines cannot interleave.
+    pub fn say_lines<'a>(&self, rows: impl IntoIterator<Item = &'a [u8]>) {
+        self.with(|s| {
+            for row in rows {
+                s.say_raw(row, state::MAX_ROW);
+            }
+        });
+    }
+
+    /// Say `text` in the channel as `name` (a chat line, `0xC9`), the way a user would, but
+    /// without a connection: for the program that runs the host. `name` is the display name
+    /// shown (cut to 60 bytes), not necessarily a user. Recipients at or above
+    /// [`flag_viewer_level`](HostConfig::flag_viewer_level) get the sender flag byte. Colour
+    /// escapes in `text` are kept; it is cut to 900 bytes. No [`HostEvent::Chat`] is emitted.
+    pub fn chat_as(&self, name: &[u8], text: &[u8]) {
+        self.with(|s| s.chat_as(name, text));
     }
 
     /// Remove everybody (the channel is closing).
@@ -638,14 +714,14 @@ impl ChannelAnnouncer for Host {
         if !g.cfg.visible || users == 0 || max == 0 || g.cfg.base.is_empty() {
             return None;
         }
-        Some(Announce {
+        Some(Announce::new(
             token,
             users,
             max,
-            port: g.cfg.public_addr.port(),
-            base: g.cfg.base.clone(),
-            topic: g.cfg.topic.clone(),
-        })
+            g.cfg.public_addr.port(),
+            g.cfg.base.clone(),
+            g.cfg.topic.clone(),
+        ))
     }
 
     fn listing(&self) -> Option<ListEntry> {

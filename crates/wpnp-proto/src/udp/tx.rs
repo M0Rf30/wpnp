@@ -128,7 +128,7 @@ impl TxPacket {
 
 impl Payload for TxPacket {
     /// `A` needs 8 bytes, the others 14.
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         expect_min("TxPacket", p, 8)?;
         let mut r = Reader::new("TxPacket", p);
         let l = r.u8("family")?;
@@ -159,7 +159,7 @@ impl Payload for TxPacket {
             step,
             token1,
             token2,
-            data: Bytes::copy_from_slice(r.rest()),
+            data: r.rest_shared(),
         })
     }
 
@@ -202,7 +202,7 @@ pub struct PmRequest {
 }
 
 impl Payload for PmRequest {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PmRequest", p);
         Ok(Self {
             from: UserName(r.cstr("sender")?),
@@ -231,7 +231,7 @@ pub struct PmStatusReply {
 }
 
 impl Payload for PmStatusReply {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PmStatusReply", p);
         Ok(Self {
             status: r.cstr("status")?,
@@ -257,7 +257,7 @@ pub struct BrowseOpen {
 }
 
 impl Payload for BrowseOpen {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseOpen", p);
         let user = UserName(r.cstr("user")?);
         if user.is_empty() {
@@ -287,7 +287,7 @@ pub struct BrowseOpened {
 }
 
 impl Payload for BrowseOpened {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseOpened", p);
         let chunks = r.u16("chunk count")?;
         let error = if r.remaining() > 0 {
@@ -307,7 +307,8 @@ impl Payload for BrowseOpened {
     }
 }
 
-/// Most indices one `L C` carries (the original asks for at most 10).
+/// Most indices one `L C` asks for (the original asks for at most 10, §11.5). Advisory: the
+/// encoder writes the indices it is given and the decoder accepts any count that fits.
 pub const MAX_CHUNK_REQUEST: usize = 10;
 
 /// `L C` data: `n` and `n` chunk indices.
@@ -319,7 +320,7 @@ pub struct BrowseChunkRequest {
 
 impl Payload for BrowseChunkRequest {
     /// The count is bounded by the data length.
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseChunkRequest", p);
         let n = usize::from(r.u8("count")?).min(r.remaining() / 2);
         let mut indices = Vec::with_capacity(n);
@@ -358,12 +359,12 @@ pub struct BrowseChunk {
 }
 
 impl Payload for BrowseChunk {
-    fn decode(p: &[u8]) -> Result<Self> {
+    fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseChunk", p);
         let index = r.u16("index")?;
         Ok(Self {
             index,
-            data: Bytes::copy_from_slice(r.rest()),
+            data: r.rest_shared(),
         })
     }
 
@@ -395,7 +396,7 @@ pub fn pack_chunks(files: &[SharedFile], max_len: usize) -> Vec<Bytes> {
 }
 
 /// Parse the records of one chunk; fails when a record is cut off.
-pub fn unpack_chunk(data: &[u8]) -> Result<Vec<SharedFile>> {
+pub fn unpack_chunk(data: &Bytes) -> Result<Vec<SharedFile>> {
     let mut r = Reader::new("BrowseChunk", data);
     let mut out = Vec::new();
     while r.remaining() > 0 {

@@ -692,10 +692,10 @@ A frame whose first token starts with `:` is a *relayed* message; its sender mus
 | 751 / 752 | `751 :<sender> <target>` / `752 :<responder> <target>` | |
 | 211 browse | `211 :<requester> <target> <max>` | answered by encapsulated 212/213 plus the nag PMs |
 | 607 | `607 :<downloader> <uploader> "<path>"` | the receiving server tells the uploader `607 <downloader> "<path>" [<speed>]`; speed may be appended |
-| 603 whois | answered locally from the synced user record (whois of a remote user works) | `10024 :<sender> <nick>` tells a remote moderator+ it was whois'd |
+| 603 whois | answered locally from the synced user record (whois of a remote user works) | `10024 :<sender> <nick>`: sent by the server that answers the whois, toward the link of the **target** when the target is a remote user of level Moderator or higher (and is not the requester); the requester's own level does not matter. The target's server delivers it as a `404` notice `<sender> has requested your info` only if that user's modes include the whois log mode (source-read) |
 | 610 kill | `610 :<killer> <victim> "<reason>"` | also used for collisions |
 | 606 / 622 / 623 | `606 :<setter> <nick> <Level>`, `622 :<setter> <nick> "<reason>"` | local target gets the `404` notice |
-| 700–703 | `<code> :<nick> <value>` | UNVERIFIED (source read only) |
+| 700–703 | `<code> :<nick> <value>` | source-read in the reference: `701 :<nick> <new-password>` and `702 :<nick> <email>` are **flooded to every peer** (except the one they came from) even when the sender's own server holds no account; each server that has an account for the nick applies the change (`701` carries the new password in clear). `700`/`703` follow the same `:<nick> <value>` form. Not captured on the wire |
 | 10000 | `10000 <nick>` | user quit/disconnect (observed for a user leaving the remote server); hotlist watchers get `210` |
 | 2 | extended login (§12.4) | a new user connecting later is relayed with the **quoted** speed |
 | 10012 | `10012 <nick> <shared> <library-kb>` | share totals |
@@ -781,6 +781,21 @@ the middle server (`2 …` with the **quoted** speed), and quitting of a whole s
   registered on only one server stays unknown to the others, so an implementation that never sends 10014 and stores no
   foreign passwords works with the reference server as long as it relays logins with the typed password. Sending `*` as the
   password is wrong for any nick the receiver has registered (it counts as a mismatch).
+- **Which record wins** (source-read, with the reference's own rules): the receiver compares the `created` value of
+  the received record with its own. If its own is **strictly older** (received `created` larger) it keeps its
+  record and answers with its own `10014`; if the two are equal or the received one is older it adopts the received
+  record (nick, password hash copied verbatim, email, level, created) and floods it on to its other peers. So
+  "older wins" is what the reference does, and a tie goes to the received record. A nick it does not know is added
+  after the nick check. The reference copies the hash without verifying it; an implementation that cannot verify a
+  foreign hash format may decline to adopt it (a local deviation: it then keeps the old record and the two servers stay
+  out of step for that nick). An email of `unknown` replaces the stored address in the reference; keeping the old
+  one is a local choice.
+- **Passwords without clear text.** There is no link form that announces a user without the typed password. The
+  reference stores the typed password in the user's session and sends it in every link login. A server that no longer
+  has it (the user logged in before the peer was configured) can only send a placeholder such as `*`: a peer that
+  has an account for that nick treats it as a wrong password, kills the user and answers with its `10014`; a peer
+  with no account ignores it. The server can instead hold the user back from links until it learns the password, or
+  send its own `10014` for the account first so the peer's record is compared by age.
 - `10262`/`10263` bracket the sync; the receiver's reply to a mismatch (the `610` and `10014`) can arrive between them.
 
 ## 13. Meta-servers and server lists (informational)

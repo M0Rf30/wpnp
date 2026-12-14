@@ -518,7 +518,7 @@ pub struct NapChatJoinArgs {
 pub struct NapServerArgs {
     /// Address and port to listen on [default: 0.0.0.0:8888]
     #[arg(long, value_name = "ADDR:PORT")]
-    pub bind: Option<std::net::SocketAddr>,
+    pub bind: Option<std::net::SocketAddrV4>,
     /// File with the message of the day, one line per line
     #[arg(long, value_name = "FILE")]
     pub motd: Option<PathBuf>,

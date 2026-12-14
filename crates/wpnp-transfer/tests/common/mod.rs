@@ -13,15 +13,12 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::IndexAddFile;
-use wpnp_proto::transfer::{
-    ClientMessage, PrimaryMessage, StartTransfer, TransferFailure, UploadRequest,
-};
+use wpnp_proto::session::{FromPrimary, ToPrimary};
+use wpnp_proto::transfer::{StartTransfer, TransferFailure, UploadRequest};
 use wpnp_proto::types::{LineType, PeerId, QueueStatus, RawString, UserName};
 use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::manager::{Signal, TransferConfig, TransferManager};
-use wpnp_transfer::{
-    DownloadConfig, RangePolicy, Result, TransferEvent, TransferEvents, UploadConfig,
-};
+use wpnp_transfer::{RangePolicy, Result, TransferEvent, TransferEvents};
 
 pub struct TempDir(pub PathBuf);
 
@@ -114,37 +111,23 @@ impl Signal for FakeSignal {
 }
 
 pub fn share_of(dir: &Path, name: &str) -> ShareIndex {
-    ShareIndex::new(ShareConfig {
-        roots: vec![ShareRoot {
-            name: name.to_owned(),
-            dir: dir.to_owned(),
-        }],
-        ..ShareConfig::default()
-    })
-    .unwrap()
+    ShareIndex::new(ShareConfig::new(vec![ShareRoot::new(name, dir)])).unwrap()
 }
 
 pub fn fast_config(port: u16) -> TransferConfig {
-    TransferConfig {
-        port,
-        upload: UploadConfig {
-            idle_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(2),
-            greeting_timeout: Duration::from_secs(2),
-            ..UploadConfig::default()
-        },
-        download: DownloadConfig {
-            request_timeout: Duration::from_secs(5),
-            push_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(2),
-            greeting_timeout: Duration::from_secs(2),
-            idle_timeout: Duration::from_secs(5),
-            ranges: RangePolicy::Never,
-            ..DownloadConfig::default()
-        },
-        ..TransferConfig::default()
-    }
+    let mut cfg = TransferConfig::default();
+    cfg.port = port;
+    cfg.upload.idle_timeout = Duration::from_secs(5);
+    cfg.upload.request_timeout = Duration::from_secs(5);
+    cfg.upload.connect_timeout = Duration::from_secs(2);
+    cfg.upload.greeting_timeout = Duration::from_secs(2);
+    cfg.download.request_timeout = Duration::from_secs(5);
+    cfg.download.push_timeout = Duration::from_secs(5);
+    cfg.download.connect_timeout = Duration::from_secs(2);
+    cfg.download.greeting_timeout = Duration::from_secs(2);
+    cfg.download.idle_timeout = Duration::from_secs(5);
+    cfg.download.ranges = RangePolicy::Never;
+    cfg
 }
 
 struct Client {
@@ -192,13 +175,13 @@ impl Relay {
             uname.clone(),
             share,
         );
-        let (other_tx, _other_rx) = unbounded_channel();
+        let (other_tx, _other_rx) = tokio::sync::mpsc::channel(8);
         manager.serve(listener, other_tx);
         self.clients.lock().unwrap().insert(
             uname.clone(),
             Client {
                 manager: manager.clone(),
-                peer: PeerId::new(Ipv4Addr::LOCALHOST, 7000 + n),
+                peer: PeerId::new(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7000 + n)),
                 ip: Ipv4Addr::LOCALHOST,
                 port: if reachable { port } else { 0 },
             },
@@ -224,21 +207,21 @@ impl Relay {
     }
 }
 
-fn deliver(c: &Client, msg: &PrimaryMessage) {
+fn deliver(c: &Client, msg: &FromPrimary) {
     c.manager.handle_frame(&msg.to_frame().unwrap()).unwrap();
 }
 
 /// What a primary does with the S→P transfer messages (05-transfer §2, simplified to one primary).
 fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Frame) {
-    let msg = ClientMessage::from_frame(frame).unwrap().unwrap();
+    let msg = ToPrimary::from_frame(frame).unwrap();
     let clients = clients.lock().unwrap();
     let sender = &clients[from];
     match msg {
-        ClientMessage::RequestFile(r) => {
+        ToPrimary::RequestFile(r) => {
             let Some(target) = clients.get(&r.user) else {
                 deliver(
                     sender,
-                    &PrimaryMessage::Failure(TransferFailure {
+                    &FromPrimary::TransferFailure(TransferFailure {
                         node: r.node,
                         user: r.user,
                         path: r.path,
@@ -249,7 +232,7 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
             };
             deliver(
                 target,
-                &PrimaryMessage::UploadRequest(UploadRequest {
+                &FromPrimary::UploadRequest(UploadRequest {
                     node: sender.peer.clone(),
                     user: from.clone(),
                     path: r.path,
@@ -258,13 +241,13 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
                 }),
             );
         }
-        ClientMessage::RequestPush(r) => {
+        ToPrimary::RequestPush(r) => {
             let Some(target) = clients.get(&r.user) else {
                 return;
             };
             deliver(
                 target,
-                &PrimaryMessage::StartUpload(StartTransfer {
+                &FromPrimary::StartUpload(StartTransfer {
                     local: r.user.clone(),
                     node: sender.peer.clone(),
                     user: from.clone(),
@@ -274,13 +257,13 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
                 }),
             );
         }
-        ClientMessage::Ready(r) => {
+        ToPrimary::UploadReady(r) => {
             let Some(target) = clients.get(&r.user) else {
                 return;
             };
             deliver(
                 target,
-                &PrimaryMessage::StartDownload(StartTransfer {
+                &FromPrimary::StartDownload(StartTransfer {
                     local: r.user.clone(),
                     node: sender.peer.clone(),
                     user: from.clone(),
@@ -290,13 +273,13 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
                 }),
             );
         }
-        ClientMessage::Queued(q) => {
+        ToPrimary::UploadQueued(q) => {
             let Some(target) = clients.get(&q.user) else {
                 return;
             };
             deliver(
                 target,
-                &PrimaryMessage::QueuePosition(wpnp_proto::transfer::QueuePosition {
+                &FromPrimary::QueuePosition(wpnp_proto::transfer::QueuePosition {
                     node: sender.peer.clone(),
                     user: from.clone(),
                     path: q.path,
@@ -304,13 +287,13 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
                 }),
             );
         }
-        ClientMessage::Refused(r) => {
+        ToPrimary::UploadRefused(r) => {
             let Some(target) = clients.get(&r.user) else {
                 return;
             };
             deliver(
                 target,
-                &PrimaryMessage::Failure(TransferFailure {
+                &FromPrimary::TransferFailure(TransferFailure {
                     node: sender.peer.clone(),
                     user: from.clone(),
                     path: r.path,
@@ -318,6 +301,8 @@ fn route(clients: &Mutex<HashMap<UserName, Client>>, from: &UserName, frame: &Fr
                 }),
             );
         }
+        // Not a transfer message: a primary would deal with it elsewhere.
+        _ => {}
     }
 }
 

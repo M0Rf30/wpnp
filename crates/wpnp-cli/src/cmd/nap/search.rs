@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use opennap::client::Client;
-use opennap::proto::{MediaType, SearchHit, SearchRequest, Text};
+use opennap::client::NapClient;
+use opennap::proto::{MediaType, NapText, SearchHit, SearchRequest};
 use serde_json::Value;
 
 use super::{Login, file_json, open};
@@ -13,10 +13,10 @@ use crate::cli::NapSearchArgs;
 use crate::settings::Settings;
 use crate::util::{clean, clock, shutdown_signal, wire_text};
 
-fn words(list: &[String]) -> Vec<Text> {
+fn words(list: &[String]) -> Vec<NapText> {
     list.iter()
         .flat_map(|t| t.split_whitespace())
-        .map(|w| Text::from(wire_text(w)))
+        .map(|w| NapText::from(wire_text(w)))
         .collect()
 }
 
@@ -114,7 +114,12 @@ pub async fn run(s: &Settings, l: &Login, a: &NapSearchArgs) -> Result<()> {
 }
 
 /// The `nth` (1-based) distinct result of a search for `terms`.
-pub async fn pick(client: &Client, terms: &str, limit: Duration, nth: usize) -> Result<SearchHit> {
+pub async fn pick(
+    client: &NapClient,
+    terms: &str,
+    limit: Duration,
+    nth: usize,
+) -> Result<SearchHit> {
     if nth == 0 {
         bail!("--pick counts from 1");
     }

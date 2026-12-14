@@ -3,7 +3,7 @@
 //! The command names, the default level each needs ([`CommandLevels`](super::CommandLevels)) and
 //! the quoted reply texts are those of the original host; the replies the spec does not quote are
 //! this implementation's wording. Commands that only exist for the original host's files and UI
-//! (`/loadcfg`, `/savecfg`, `/raw`, `/watchcmds`, `/ignore`, `/unignore`, `/ssb…`, `/join`,
+//! (`/loadcfg`, `/savecfg`, `/raw`, `/ignore`, `/unignore`, `/ssb…`, `/join`,
 //! `/part`, `/minlevel`) answer "Unknown /command".
 
 use std::fmt::Write as _;
@@ -13,7 +13,7 @@ use wpnp_proto::chat::{ChannelName, HostMessage, MAX_TOPIC};
 use wpnp_proto::types::RawString;
 
 use super::HostEvent;
-use super::config::{Account, normalize_base};
+use super::config::{ChatAccount, normalize_base};
 use super::state::{OWNER_LEVEL, State};
 use crate::raw;
 
@@ -39,6 +39,21 @@ fn redact(cmd: &[u8], rest: &[u8]) -> Vec<u8> {
             out.extend_from_slice(split_word(tail).1);
         }
         _ => out.extend_from_slice(rest),
+    }
+    out
+}
+
+/// A command line as the watchers of `/watchcmds` see it: the arguments of the login commands
+/// are replaced by `***hidden***` (06-chat §4.1, §9.2).
+fn watch_line(cmd: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'/'];
+    out.extend_from_slice(cmd);
+    let hidden = matches!(cmd, b"login" | b"mklogin") && !rest.is_empty();
+    if hidden {
+        out.extend_from_slice(b" ***hidden***");
+    } else if !rest.is_empty() {
+        out.push(b' ');
+        out.extend_from_slice(rest);
     }
     out
 }
@@ -78,6 +93,7 @@ impl State {
             b"clearbans" => l.clearbans,
             b"setlimit" | b"limit" => l.setlimit,
             b"kickall" => l.kickall,
+            b"watchcmds" => l.watchcmds,
             b"redirect" | b"allowincomingredirect" => l.redirect,
             b"setchannelname" => l.setchannelname,
             b"setchannelvisible" => l.setchannelvisible,
@@ -99,6 +115,7 @@ impl State {
             name: self.users[idx].entry.name.clone(),
             line: raw(&redact(&cmd, rest)),
         });
+        self.echo_to_watchers(id, &watch_line(&cmd, rest));
         match self.required_level(&cmd) {
             None => {
                 // The echo of the command line, then the explanation (06-chat §6).
@@ -136,6 +153,7 @@ impl State {
             b"setuserlevel" => self.cmd_setuserlevel(id, rest),
             b"limit" | b"setlimit" => self.cmd_limit(id, rest),
             b"kickall" => self.cmd_kickall(id, rest),
+            b"watchcmds" => self.cmd_watchcmds(id),
             b"setchannelname" => self.cmd_setchannelname(id, rest),
             b"setchannelvisible" => {
                 self.cmd_flag(id, rest, "Channel visibility", |s, v| s.cfg.visible = v);
@@ -158,10 +176,7 @@ impl State {
             b"mklogin" => self.cmd_mklogin(id, rest),
             b"rmlogin" => self.cmd_rmlogin(id, rest),
             b"lslogin" => self.cmd_lslogin(id),
-            b"clearlogins" => {
-                self.clear_accounts();
-                self.say(id, "Logins cleared.");
-            }
+            b"clearlogins" => self.cmd_clearlogins(id),
             _ => self.say(id, UNKNOWN),
         }
     }
@@ -499,6 +514,29 @@ impl State {
 
     /// `/kickall [level]`: removes everybody at or below `level` (default: the default level)
     /// except the issuer; the level has to be below the issuer's own.
+    /// `/watchcmds` toggles the issuer's command watch.
+    fn cmd_watchcmds(&mut self, id: u64) {
+        let Some(i) = self.pos(id) else { return };
+        let on = !self.users[i].watching;
+        self.users[i].watching = on;
+        self.say(
+            id,
+            if on {
+                "Command watch is on."
+            } else {
+                "Command watch is off."
+            },
+        );
+    }
+
+    /// Send the command line of user `from` to every other user who watches commands and still
+    /// holds the level for it, as a `0xD3` line.
+    fn echo_to_watchers(&mut self, from: u64, line: &[u8]) {
+        let need = self.cfg.levels.watchcmds;
+        let msg = HostMessage::NameLine(raw(line));
+        self.deliver(&msg, |u| u.id != from && u.watching && u.level >= need);
+    }
+
     fn cmd_kickall(&mut self, id: u64, rest: &[u8]) {
         let me = self.pos(id).map_or(0, |i| self.users[i].level);
         let limit = parse_num(rest).map_or(self.cfg.default_level, |n| {
@@ -590,17 +628,33 @@ impl State {
                 "Invalid syntax.  try /mklogin <name> <password> <level>",
             );
         }
-        let acct = Account {
-            name: raw(name),
-            password: raw(pass),
-            level: u8::try_from(level).unwrap_or(u8::MAX),
-        };
+        // An account above one's own level is the way to a level one does not have, whether it
+        // is new or replaces an existing one.
+        let me = self.issuer_level(id);
+        let replaces_higher = self
+            .cfg
+            .accounts
+            .iter()
+            .any(|a| a.name.as_bytes() == name && a.level >= me);
+        if level >= u32::from(me) || replaces_higher {
+            return self.say(id, "Your access level is too low to grant that level.");
+        }
+        let acct = ChatAccount::new(raw(name), raw(pass), u8::try_from(level).unwrap_or(u8::MAX));
         self.set_account(acct);
         self.say(id, format!("Login {} created.", raw(name)));
     }
 
     fn cmd_rmlogin(&mut self, id: u64, rest: &[u8]) {
         let name = rest.trim_ascii();
+        let me = self.issuer_level(id);
+        if self
+            .cfg
+            .accounts
+            .iter()
+            .any(|a| a.name.as_bytes() == name && a.level >= me)
+        {
+            return self.say(id, "Your access level is too low to remove that login.");
+        }
         let removed = self.remove_account(name);
         self.say(
             id,
@@ -610,6 +664,29 @@ impl State {
                 "No such login."
             },
         );
+    }
+
+    /// `/clearlogins` removes the accounts below the issuer's level; the others stay.
+    fn cmd_clearlogins(&mut self, id: u64) {
+        let me = self.issuer_level(id);
+        let before = self.cfg.accounts.len();
+        self.cfg.accounts.retain(|a| a.level >= me);
+        let kept = self.cfg.accounts.len();
+        if kept != before {
+            self.emit(HostEvent::AccountsChanged);
+        }
+        self.say(
+            id,
+            if kept == 0 {
+                "Logins cleared.".to_owned()
+            } else {
+                format!("Logins cleared, {kept} at your level or above kept.")
+            },
+        );
+    }
+
+    fn issuer_level(&self, id: u64) -> u8 {
+        self.pos(id).map_or(0, |i| self.users[i].level)
     }
 
     fn cmd_lslogin(&mut self, id: u64) {

@@ -1,6 +1,6 @@
 //! Community blocklist service (02-peer-cache §8.3).
 
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ const MAX_BLOCKLIST_BYTES: usize = 4 << 20;
 /// Download the blocklist from `addr`: a `u32le` byte count, then that many bytes of text. The
 /// connect is limited to `step_timeout`; the whole transfer after it shares one further
 /// `step_timeout` (see [`read_blocklist`]).
-pub async fn query_blocklist(addr: SocketAddr, step_timeout: Duration) -> Result<Blocklist> {
+pub async fn query_blocklist(addr: SocketAddrV4, step_timeout: Duration) -> Result<Blocklist> {
     let mut stream = timeout(step_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| Error::Timeout("blocklist connect"))??;
@@ -89,24 +89,36 @@ impl CacheClient {
     }
 
     /// Like [`fetch_blocklist`](Self::fetch_blocklist) on another port.
+    ///
+    /// Bounded like [`fetch_nodes`](Self::fetch_nodes): by the client's
+    /// [`deadline`](Self::deadline) and by its attempt count, lookups included.
     pub async fn fetch_blocklist_on(&self, port: u16) -> Result<Blocklist> {
+        let end = Instant::now() + self.total_deadline();
         let mut attempts = 0;
         let mut last: Option<Error> = None;
         for host in self.hosts() {
-            let ips = match self.resolve(host).await {
-                Ok(ips) => ips,
-                Err(e) => {
+            if attempts >= self.attempts() {
+                break;
+            }
+            attempts += 1;
+            let ips = match timeout_at(end, self.resolve(host)).await {
+                Ok(Ok(ips)) => ips,
+                Ok(Err(e)) => {
                     last = Some(e);
                     continue;
                 }
+                Err(_) => return Err(Error::Timeout("blocklist fetch")),
             };
             for ip in ips {
                 if attempts >= self.attempts() {
                     return Err(last.unwrap_or(Error::NoNodes));
                 }
                 attempts += 1;
-                let addr = SocketAddr::new(ip.into(), port);
-                match query_blocklist(addr, self.step_timeout()).await {
+                let addr = SocketAddrV4::new(ip, port);
+                let found = timeout_at(end, query_blocklist(addr, self.step_timeout()))
+                    .await
+                    .map_err(|_| Error::Timeout("blocklist fetch"))?;
+                match found {
                     Ok(found) => return Ok(found),
                     Err(e) => {
                         tracing::debug!(%addr, error = %e, "blocklist download failed");

@@ -6,11 +6,11 @@ use bytes::Bytes;
 
 use super::args::{Args, Out};
 use super::client_msg::{NickPath, PingMsg, nick_path, nick_path_out, ping};
-use super::frame::Frame;
+use super::frame::NapFrame;
 use super::rd::Rd;
-use super::text::Text;
+use super::text::NapText;
 use super::ty;
-use super::types::{Level, LinkSpeed, ShareFile, ip_to_u32};
+use super::types::{Level, LinkSpeed, NapShareFile, ip_to_u32};
 use crate::error::Error;
 
 /// `214 "<users> <files> <gigs>"`.
@@ -28,9 +28,9 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
     /// The file.
-    pub file: ShareFile,
+    pub file: NapShareFile,
     /// Owner.
-    pub nick: Text,
+    pub nick: NapText,
     /// Owner's address.
     pub ip: Ipv4Addr,
     /// Owner's speed.
@@ -41,15 +41,15 @@ pub struct SearchHit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileOffer {
     /// The other party.
-    pub nick: Text,
+    pub nick: NapText,
     /// Its address.
     pub ip: Ipv4Addr,
     /// Its data port; 0 in a 204 means "ask for a push".
     pub port: u16,
     /// File path.
-    pub path: Text,
+    pub path: NapText,
     /// Hash field (32 zeros when unknown).
-    pub md5: Text,
+    pub md5: NapText,
     /// The other party's speed.
     pub speed: LinkSpeed,
 }
@@ -58,15 +58,15 @@ pub struct FileOffer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeHit {
     /// Owner.
-    pub nick: Text,
+    pub nick: NapText,
     /// Address.
     pub ip: Ipv4Addr,
     /// Data port.
     pub port: u16,
     /// Path.
-    pub path: Text,
+    pub path: NapText,
     /// Hash field.
-    pub md5: Text,
+    pub md5: NapText,
     /// Bytes.
     pub size: u64,
     /// Speed.
@@ -77,9 +77,9 @@ pub struct ResumeHit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelMember {
     /// Channel.
-    pub channel: Text,
+    pub channel: NapText,
     /// Member.
-    pub nick: Text,
+    pub nick: NapText,
     /// Files shared.
     pub shared: u32,
     /// Speed.
@@ -90,18 +90,18 @@ pub struct ChannelMember {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelInfo {
     /// Channel.
-    pub channel: Text,
+    pub channel: NapText,
     /// Members.
     pub users: u32,
     /// Topic (rest of the line).
-    pub topic: Text,
+    pub topic: NapText,
 }
 
 /// `828 <channel> <users> <user-created 0/1> <level> <limit> "<topic>"`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelInfoExt {
     /// Channel.
-    pub channel: Text,
+    pub channel: NapText,
     /// Members.
     pub users: u32,
     /// Created by a user (not predefined).
@@ -111,18 +111,18 @@ pub struct ChannelInfoExt {
     /// User limit.
     pub limit: u32,
     /// Topic.
-    pub topic: Text,
+    pub topic: NapText,
 }
 
 /// `<target> <setter> "<reason>" <time> <timeout>`: 616 and 421.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BanEntry {
     /// Banned ip pattern or nick.
-    pub target: Text,
+    pub target: NapText,
     /// Who set it.
-    pub setter: Text,
+    pub setter: NapText,
     /// Reason.
-    pub reason: Text,
+    pub reason: NapText,
     /// Unix time it was set.
     pub time: u64,
     /// Seconds it lasts (0 = permanent).
@@ -137,30 +137,30 @@ pub struct WhoisMod {
     /// Total uploads (bytes).
     pub total_up: u64,
     /// Address as sent.
-    pub ip: Text,
+    pub ip: NapText,
     /// Connection port.
     pub conn_port: u32,
     /// Data port.
     pub data_port: u32,
     /// Email.
-    pub email: Text,
+    pub email: NapText,
     /// Server name (admins).
-    pub server: Option<Text>,
+    pub server: Option<NapText>,
 }
 
 /// `604`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Whois {
+pub struct NapWhois {
     /// Nick.
-    pub nick: Text,
+    pub nick: NapText,
     /// Level.
     pub level: Level,
     /// Seconds online.
     pub online_secs: u64,
     /// Channels the user is in.
-    pub channels: Vec<Text>,
+    pub channels: Vec<NapText>,
     /// `Active`, `Friend`, `Muzzled`, ...
-    pub status: Text,
+    pub status: NapText,
     /// Files shared.
     pub shared: u32,
     /// Downloads in progress.
@@ -170,7 +170,7 @@ pub struct Whois {
     /// Speed.
     pub speed: LinkSpeed,
     /// Client string.
-    pub client: Text,
+    pub client: NapText,
     /// Moderator extras.
     pub extra: Option<WhoisMod>,
 }
@@ -180,32 +180,32 @@ pub struct Whois {
 #[non_exhaustive]
 pub enum ServerMsg {
     /// 0.
-    Error(Text),
+    Error(NapText),
     /// 3.
     LoginAck {
         /// Registered or dummy address.
-        email: Text,
+        email: NapText,
     },
     /// 4.
-    VersionReply(Text),
+    VersionReply(NapText),
     /// 5 (clients ignore it).
-    Upgrade(Text),
+    Upgrade(NapText),
     /// 8.
     NickFree,
     /// 9.
     NickRegistered,
     /// 10.
-    NickInvalid(Text),
+    NickInvalid(NapText),
     /// 621.
-    Motd(Text),
+    Motd(NapText),
     /// 214.
     Stats(Stats),
     /// 404.
-    Notice(Text),
+    Notice(NapText),
     /// 316.
-    Disconnect(Text),
+    Disconnect(NapText),
     /// 748.
-    DuplicateLogin(Text),
+    DuplicateLogin(NapText),
     /// 201.
     SearchResult(SearchHit),
     /// 202.
@@ -219,59 +219,59 @@ pub enum ServerMsg {
     /// 607.
     UploadRequest {
         /// The downloader.
-        nick: Text,
+        nick: NapText,
         /// The file.
-        path: Text,
+        path: NapText,
         /// The downloader's speed, when relayed over a link.
         speed: Option<LinkSpeed>,
     },
     /// 620.
     LimitNotice {
         /// Uploader.
-        nick: Text,
+        nick: NapText,
         /// File.
-        path: Text,
+        path: NapText,
         /// Bytes.
         size: u64,
         /// Limit.
         limit: u32,
     },
     /// 626.
-    CantConnect(Text),
+    CantConnect(NapText),
     /// 205.
     PrivateMsg {
         /// Sender.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 209.
     UserOnline {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Speed.
         speed: LinkSpeed,
     },
     /// 210.
-    UserOffline(Text),
+    UserOffline(NapText),
     /// 601.
     SpeedReply {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Speed.
         speed: LinkSpeed,
     },
     /// 212.
     BrowseEntry {
         /// Owner.
-        nick: Text,
+        nick: NapText,
         /// The file.
-        file: ShareFile,
+        file: NapShareFile,
     },
     /// 213.
     BrowseEnd {
         /// Owner.
-        nick: Text,
+        nick: NapText,
         /// Owner's address when it shares files.
         ip: Option<Ipv4Addr>,
     },
@@ -280,29 +280,29 @@ pub enum ServerMsg {
     /// 217.
     ResumeEnd,
     /// 301.
-    HotlistAck(Text),
+    HotlistAck(NapText),
     /// 302.
-    HotlistError(Text),
+    HotlistError(NapText),
     /// 321.
-    IgnoreEntry(Text),
+    IgnoreEntry(NapText),
     /// 320.
     IgnoreListEnd(u32),
     /// 322.
-    IgnoreAdded(Text),
+    IgnoreAdded(NapText),
     /// 323.
-    IgnoreRemoved(Text),
+    IgnoreRemoved(NapText),
     /// 324.
-    NotIgnored(Text),
+    NotIgnored(NapText),
     /// 325.
-    AlreadyIgnored(Text),
+    AlreadyIgnored(NapText),
     /// 326.
     IgnoreCleared(u32),
     /// 110.
     Unshared(u32),
     /// 401.
-    PartEcho(Text),
+    PartEcho(NapText),
     /// 405.
-    ChannelJoinOk(Text),
+    ChannelJoinOk(NapText),
     /// 406.
     ChannelUserJoined(ChannelMember),
     /// 407.
@@ -310,31 +310,31 @@ pub enum ServerMsg {
     /// 408.
     ChannelMember(ChannelMember),
     /// 409.
-    ChannelMembersEnd(Text),
+    ChannelMembersEnd(NapText),
     /// 410.
     ChannelTopic {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Topic.
-        topic: Text,
+        topic: NapText,
     },
     /// 403.
     ChannelMessage {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Speaker.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 824.
     ChannelEmote {
         /// Channel.
-        channel: Text,
+        channel: NapText,
         /// Speaker.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 618.
     ChannelListEntry(ChannelInfo),
@@ -355,15 +355,15 @@ pub enum ServerMsg {
     /// 616.
     BanEntry(BanEntry),
     /// 629.
-    BanNickEntry(Text),
+    BanNickEntry(NapText),
     /// 615.
     BanListEnd,
     /// 604.
-    Whois(Whois),
+    Whois(NapWhois),
     /// 605.
     WhoisOffline {
         /// Nick.
-        nick: Text,
+        nick: NapText,
         /// Level.
         level: Level,
         /// Unix time last seen.
@@ -374,28 +374,28 @@ pub enum ServerMsg {
     /// 627.
     ModMessage {
         /// Sender.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 628.
     GlobalMessage {
         /// Sender.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 640: a user wants to browse you. `connect` is present when you are firewalled.
     DirectBrowse {
         /// The browser.
-        browser: Text,
+        browser: NapText,
         /// The browser's address and port for the back-connect.
         connect: Option<(Ipv4Addr, u16)>,
     },
     /// 641: connect here to browse.
     DirectBrowseAccepted {
         /// Target.
-        nick: Text,
+        nick: NapText,
         /// Its address.
         ip: Ipv4Addr,
         /// Its port.
@@ -404,12 +404,12 @@ pub enum ServerMsg {
     /// 642.
     DirectBrowseError {
         /// Target.
-        nick: Text,
+        nick: NapText,
         /// Text.
-        text: Text,
+        text: NapText,
     },
     /// 750 (echo, possibly with a server name).
-    PingServer(Text),
+    PingServer(NapText),
     /// 751.
     PingUser(PingMsg),
     /// 752.
@@ -417,17 +417,17 @@ pub enum ServerMsg {
     /// 821.
     Redirect {
         /// Host.
-        host: Text,
+        host: NapText,
         /// Port.
         port: u16,
     },
     /// 822.
     Reconnect {
         /// Metaserver host.
-        host: Text,
+        host: NapText,
     },
     /// A number not in the catalogue, preserved raw.
-    Unknown(Frame),
+    Unknown(NapFrame),
 }
 
 fn member(r: &mut Rd<'_>) -> Result<ChannelMember, Error> {
@@ -503,14 +503,14 @@ fn ban_out(b: &BanEntry) -> Bytes {
         .finish()
 }
 
-fn whois(r: &mut Rd<'_>) -> Result<Whois, Error> {
+fn whois(r: &mut Rd<'_>) -> Result<NapWhois, Error> {
     let nick = r.word("missing nick")?;
     let level = r.level()?;
     let online_secs = r.num("bad online time")?;
     let channels = Args::new(&r.field("missing channels")?)
         .collect_words()
         .into_iter()
-        .map(Text::from)
+        .map(NapText::from)
         .collect();
     let status = r.field("missing status")?;
     let shared = r.num32("bad shared count")?;
@@ -538,7 +538,7 @@ fn whois(r: &mut Rd<'_>) -> Result<Whois, Error> {
             server,
         })
     })();
-    Ok(Whois {
+    Ok(NapWhois {
         nick,
         level,
         online_secs,
@@ -553,7 +553,7 @@ fn whois(r: &mut Rd<'_>) -> Result<Whois, Error> {
     })
 }
 
-fn whois_out(w: &Whois) -> Bytes {
+fn whois_out(w: &NapWhois) -> Bytes {
     let mut chans = Vec::new();
     chans.push(b' ');
     for c in &w.channels {
@@ -612,8 +612,27 @@ impl ServerMsg {
     ///
     /// Numbers outside the catalogue decode to [`ServerMsg::Unknown`]; a known number whose
     /// payload does not parse is an error (clients treat it like an unknown frame).
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// A message that would change when it is encoded and decoded again (text a field cannot
+    /// carry, such as a quote that closes a quoted field early) is refused, so what a server
+    /// relays is what it received.
+    ///
+    /// # Errors
+    /// [`Error::Malformed`] when the payload does not parse or does not survive re-encoding.
     pub fn decode(ty: u16, payload: &[u8]) -> Result<Self, Error> {
+        let msg = Self::decode_raw(ty, payload)?;
+        let frame = msg.encode();
+        match Self::decode_raw(frame.ty, &frame.payload) {
+            Ok(again) if again == msg => Ok(msg),
+            _ => Err(Error::Malformed {
+                ty,
+                reason: "does not survive re-encoding",
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_raw(ty: u16, payload: &[u8]) -> Result<Self, Error> {
         let mut r = Rd::new(ty, payload);
         Ok(match ty {
             ty::ERROR => Self::Error(r.rest_unquoted()),
@@ -625,13 +644,13 @@ impl ServerMsg {
             ty::NICK_FREE => Self::NickFree,
             ty::NICK_REGISTERED => Self::NickRegistered,
             ty::NICK_INVALID => Self::NickInvalid(r.field_or_rest()),
-            ty::MOTD => Self::Motd(Text::copy(payload)),
+            ty::MOTD => Self::Motd(NapText::copy(payload)),
             ty::STATS => Self::Stats(stats(&mut r)?),
             ty::NOTICE => Self::Notice(r.rest_unquoted()),
             ty::DISCONNECT => Self::Disconnect(r.rest()),
             ty::DUPLICATE_LOGIN => Self::DuplicateLogin(r.rest()),
             ty::SEARCH_RESULT => {
-                let file = ShareFile::read(ty, &mut r.a)?;
+                let file = NapShareFile::read(ty, &mut r.a)?;
                 Self::SearchResult(SearchHit {
                     file,
                     nick: r.word("missing nick")?,
@@ -679,7 +698,7 @@ impl ServerMsg {
                 let nick = r.word("missing nick")?;
                 Self::BrowseEntry {
                     nick,
-                    file: ShareFile::read(ty, &mut r.a)?,
+                    file: NapShareFile::read(ty, &mut r.a)?,
                 }
             }
             ty::BROWSE_END => {
@@ -794,23 +813,23 @@ impl ServerMsg {
             ty::RECONNECT => Self::Reconnect {
                 host: r.word("missing host")?,
             },
-            _ => Self::Unknown(Frame::new(ty, Bytes::copy_from_slice(payload))),
+            _ => Self::Unknown(NapFrame::new(ty, Bytes::copy_from_slice(payload))),
         })
     }
 
     /// The frame for this message.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn encode(&self) -> Frame {
+    pub fn encode(&self) -> NapFrame {
         let o = Out::new;
-        let f = Frame::new;
+        let f = NapFrame::new;
         match self {
             Self::Error(t) => f(ty::ERROR, o().rest(t).finish()),
             Self::LoginAck { email } => f(ty::LOGIN_ACK, o().rest(email).finish()),
             Self::VersionReply(t) => f(ty::VERSION_CHECK, o().rest(t).finish()),
             Self::Upgrade(t) => f(ty::UPGRADE, o().rest(t).finish()),
-            Self::NickFree => Frame::empty(ty::NICK_FREE),
-            Self::NickRegistered => Frame::empty(ty::NICK_REGISTERED),
+            Self::NickFree => NapFrame::empty(ty::NICK_FREE),
+            Self::NickRegistered => NapFrame::empty(ty::NICK_REGISTERED),
             Self::NickInvalid(t) => f(ty::NICK_INVALID, o().rest(t).finish()),
             Self::Motd(t) => f(ty::MOTD, Bytes::copy_from_slice(t)),
             Self::Stats(s) => f(
@@ -829,7 +848,7 @@ impl ServerMsg {
                     .num(h.speed.as_u8())
                     .finish(),
             ),
-            Self::SearchEnd => Frame::empty(ty::SEARCH_END),
+            Self::SearchEnd => NapFrame::empty(ty::SEARCH_END),
             Self::DownloadAck(x) => f(ty::DOWNLOAD_ACK, offer_out(x)),
             Self::Push(x) => f(ty::PUSH, offer_out(x)),
             Self::DownloadError(n) => f(ty::DOWNLOAD_ERROR, nick_path_out(n)),
@@ -878,7 +897,7 @@ impl ServerMsg {
                     .num(h.speed.as_u8())
                     .finish(),
             ),
-            Self::ResumeEnd => Frame::empty(ty::RESUME_END),
+            Self::ResumeEnd => NapFrame::empty(ty::RESUME_END),
             Self::HotlistAck(n) => f(ty::HOTLIST_ACK, o().word(n).finish()),
             Self::HotlistError(n) => f(ty::HOTLIST_ERROR, o().word(n).finish()),
             Self::IgnoreEntry(n) => f(ty::IGNORE_ENTRY, o().word(n).finish()),
@@ -918,7 +937,7 @@ impl ServerMsg {
                 ty::CHANNEL_LIST_ENTRY,
                 o().word(&c.channel).num(c.users).rest(&c.topic).finish(),
             ),
-            Self::ChannelListEnd => Frame::empty(ty::CHANNEL_LIST),
+            Self::ChannelListEnd => NapFrame::empty(ty::CHANNEL_LIST),
             Self::ChannelListExtEntry(c) => f(
                 ty::CHANNEL_LIST_EXT_ENTRY,
                 o().word(&c.channel)
@@ -929,14 +948,14 @@ impl ServerMsg {
                     .quoted(&c.topic)
                     .finish(),
             ),
-            Self::ChannelListExtEnd => Frame::empty(ty::CHANNEL_LIST_EXT),
+            Self::ChannelListExtEnd => NapFrame::empty(ty::CHANNEL_LIST_EXT),
             Self::ChannelUserEntry(m) => f(ty::CHANNEL_USER_ENTRY, member_out(m)),
-            Self::ChannelUsersEnd => Frame::empty(ty::CHANNEL_USERS),
+            Self::ChannelUsersEnd => NapFrame::empty(ty::CHANNEL_USERS),
             Self::ChannelBanEntry(b) => f(ty::CHANNEL_BAN_ENTRY, ban_out(b)),
-            Self::ChannelBanListEnd => Frame::empty(ty::CHANNEL_BAN_LIST),
+            Self::ChannelBanListEnd => NapFrame::empty(ty::CHANNEL_BAN_LIST),
             Self::BanEntry(b) => f(ty::BAN_ENTRY, ban_out(b)),
             Self::BanNickEntry(n) => f(ty::BAN_NICK_ENTRY, o().word(n).finish()),
-            Self::BanListEnd => Frame::empty(ty::BAN_LIST),
+            Self::BanListEnd => NapFrame::empty(ty::BAN_LIST),
             Self::Whois(w) => f(ty::WHOIS_REPLY, whois_out(w)),
             Self::WhoisOffline {
                 nick,

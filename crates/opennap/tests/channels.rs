@@ -233,18 +233,10 @@ async fn moderated_voice_muzzle_topic_lock_and_wallop() {
 #[tokio::test]
 async fn predefined_channels_and_clear() {
     let srv = start_with(|c| {
-        c.channels.push(ChannelDef {
-            name: "#lounge".into(),
-            level: Level::User,
-            limit: 0,
-            topic: "welcome".into(),
-        });
-        c.channels.push(ChannelDef {
-            name: "#staff".into(),
-            level: Level::Moderator,
-            limit: 0,
-            topic: "staff only".into(),
-        });
+        c.channels.push(ChannelDef::new("#lounge", "welcome"));
+        let mut staff = ChannelDef::new("#staff", "staff only");
+        staff.level = Level::Moderator;
+        c.channels.push(staff);
     })
     .await;
     let a = srv.local_addr();

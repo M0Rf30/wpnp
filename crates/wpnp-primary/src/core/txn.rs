@@ -10,20 +10,20 @@ use tracing::debug;
 use wpnp_cipher::udp_token_valid;
 use wpnp_proto::Payload;
 use wpnp_proto::secondary::{
-    BrowseDone, BrowseEntry, PmAck, PmDelivery, PmStatus, PrimaryMessage as ToSecondary,
-    RenameQueued, SendPm, WhoisFailed, WhoisReply,
+    BrowseDone, BrowseEntry, PmAck, PmDelivery, PmStatus, RenameQueued, SecondaryWhoisReply,
+    SendPm, WhoisFailed,
 };
+use wpnp_proto::session::FromPrimary as ToSecondary;
 use wpnp_proto::types::{PeerId, RawString, SharedFile, UserName};
 use wpnp_proto::udp::tx::{
     BrowseChunk, BrowseChunkRequest, BrowseOpen, BrowseOpened, Family, MAX_CHUNK_REQUEST,
     PmRequest, PmStatusReply, Step, TxPacket, pack_chunks, unpack_chunk,
 };
-use wpnp_proto::udp::whois::{OFFLINE_TEXT, RenameNotice, Whois};
+use wpnp_proto::udp::whois::{OFFLINE_TEXT, RenameNotice, UdpWhois};
 use wpnp_proto::udp::{Token, UdpMessage};
 
-use super::sessions::UserRef;
-use super::{Core, SessionId, lossy};
-use crate::events::{Metrics, NodeEvent};
+use super::{Core, SessionId};
+use crate::events::NodeMetrics;
 
 /// Pending records per family (04-primary §11.1).
 const MAX_PM_BROWSE: usize = 64;
@@ -159,18 +159,19 @@ impl Core {
         user: &UserName,
         now: Instant,
     ) {
-        Metrics::inc(&self.metrics().whois_relayed);
-        let Some((ip, port)) = peer.addr() else {
+        NodeMetrics::inc(&self.metrics().whois_relayed);
+        let Some(addr_) = peer.addr() else {
             self.whois_failed(id, peer, user, OFFLINE_TEXT);
             return;
         };
+        let (ip, port) = (*addr_.ip(), addr_.port());
         if Some(ip) == self.own_ip {
             match self
                 .lookup_user(user.0.as_bytes())
                 .and_then(|u| self.user_info(u, now))
             {
                 Some(i) => {
-                    let msg = ToSecondary::WhoisReply(WhoisReply {
+                    let msg = ToSecondary::WhoisReply(SecondaryWhoisReply {
                         peer: peer.clone(),
                         user: user.clone(),
                         line_type: i.line_type,
@@ -201,7 +202,7 @@ impl Core {
         );
         self.send_udp(
             SocketAddrV4::new(ip, port),
-            &UdpMessage::Whois(Whois::Request {
+            &UdpMessage::Whois(UdpWhois::Request {
                 token,
                 user: user.clone(),
             }),
@@ -218,9 +219,9 @@ impl Core {
     }
 
     /// A UDP `K`.
-    pub(super) fn on_whois(&mut self, from: SocketAddrV4, w: Whois, now: Instant) {
+    pub(super) fn on_whois(&mut self, from: SocketAddrV4, w: UdpWhois, now: Instant) {
         match w {
-            Whois::Request { token, user } => {
+            UdpWhois::Request { token, user } => {
                 if !udp_token_valid(&token) {
                     return;
                 }
@@ -228,21 +229,21 @@ impl Core {
                     .lookup_user(user.0.as_bytes())
                     .and_then(|u| self.user_info(u, now))
                 {
-                    Some(i) => Whois::Reply {
+                    Some(i) => UdpWhois::Reply {
                         token,
                         line_type: i.line_type,
                         online_secs: i.online_secs,
                         files: i.files,
                         info: i.status,
                     },
-                    None => Whois::NotFound {
+                    None => UdpWhois::NotFound {
                         token,
                         message: Self::raw(OFFLINE_TEXT),
                     },
                 };
                 self.send_udp(from, &UdpMessage::Whois(reply));
             }
-            Whois::Reply {
+            UdpWhois::Reply {
                 token,
                 line_type,
                 online_secs,
@@ -252,7 +253,7 @@ impl Core {
                 let Some(rec) = self.take_whois(token, from) else {
                     return;
                 };
-                let msg = ToSecondary::WhoisReply(WhoisReply {
+                let msg = ToSecondary::WhoisReply(SecondaryWhoisReply {
                     peer: rec.peer,
                     user: rec.user,
                     line_type,
@@ -262,7 +263,7 @@ impl Core {
                 });
                 self.send_to_secondary(rec.session, &msg);
             }
-            Whois::NotFound { token, message } => {
+            UdpWhois::NotFound { token, message } => {
                 let Some(rec) = self.take_whois(token, from) else {
                     return;
                 };
@@ -298,11 +299,12 @@ impl Core {
         let Some(sender) = self.session_user(id).map(|l| l.name.clone()) else {
             return;
         };
-        Metrics::inc(&self.metrics().pms_relayed);
-        let Some((ip, port)) = p.peer.addr() else {
+        NodeMetrics::inc(&self.metrics().pms_relayed);
+        let Some(addr_) = p.peer.addr() else {
             self.pm_status(id, &p.peer, &p.user, OFFLINE_TEXT);
             return;
         };
+        let (ip, port) = (*addr_.ip(), addr_.port());
         if Some(ip) == self.own_ip {
             self.local_pm(id, &sender, p, now);
             return;
@@ -353,14 +355,7 @@ impl Core {
     fn local_pm(&mut self, sender_id: SessionId, sender: &UserName, p: &SendPm, now: Instant) {
         match self.lookup_user(p.user.0.as_bytes()) {
             None => self.pm_status(sender_id, &p.peer, &p.user, OFFLINE_TEXT),
-            Some(UserRef::Own) => {
-                self.emit(NodeEvent::PrivateMessage {
-                    from: lossy(sender.0.as_bytes()),
-                    text: p.text.as_bytes().to_vec(),
-                });
-                self.pm_status(sender_id, &p.peer, &p.user, "SENT");
-            }
-            Some(UserRef::Session(target)) => {
+            Some(target) => {
                 let mut message_id = [0u8; 12];
                 rand::RngExt::fill(&mut rand::rng(), &mut message_id);
                 let msg = ToSecondary::PmDelivery(PmDelivery {
@@ -516,21 +511,16 @@ impl Core {
     }
 
     /// Shared files of a local user, in path order.
-    fn user_files(&self, user: UserRef) -> Vec<SharedFile> {
-        match user {
-            UserRef::Session(id) => {
-                let Some(s) = self.sessions.get(&id) else {
-                    return Vec::new();
-                };
-                let mut files: Vec<_> = s.index.iter().collect();
-                files.sort_by(|a, b| a.path.cmp(&b.path));
-                files
-                    .into_iter()
-                    .filter_map(super::super::index::IndexedFile::to_shared)
-                    .collect()
-            }
-            UserRef::Own => Vec::new(),
-        }
+    fn user_files(&self, id: SessionId) -> Vec<SharedFile> {
+        let Some(s) = self.sessions.get(&id) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = s.index.iter().collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        files
+            .into_iter()
+            .filter_map(super::super::index::IndexedFile::to_shared)
+            .collect()
     }
 
     pub(super) fn on_browse_request(
@@ -540,11 +530,12 @@ impl Core {
         user: &UserName,
         now: Instant,
     ) {
-        Metrics::inc(&self.metrics().browses_relayed);
-        let Some((ip, port)) = peer.addr() else {
+        NodeMetrics::inc(&self.metrics().browses_relayed);
+        let Some(addr_) = peer.addr() else {
             self.browse_done(id, peer, user);
             return;
         };
+        let (ip, port) = (*addr_.ip(), addr_.port());
         if Some(ip) == self.own_ip {
             let files = self
                 .lookup_user(user.0.as_bytes())
@@ -879,20 +870,13 @@ impl Core {
         };
         match self.lookup_user(req.to.0.as_bytes()) {
             None => status(self, OFFLINE_TEXT),
-            Some(UserRef::Own) => {
-                self.emit(NodeEvent::PrivateMessage {
-                    from: lossy(req.from.0.as_bytes()),
-                    text: req.text.as_bytes().to_vec(),
-                });
-                status(self, "SENT");
-            }
-            Some(UserRef::Session(target)) => {
+            Some(target) => {
                 let mut message_id = [0u8; 12];
                 message_id[..6].copy_from_slice(&tok1);
                 message_id[6..].copy_from_slice(&tok2);
                 let msg = ToSecondary::PmDelivery(PmDelivery {
                     message_id,
-                    peer: PeerId::new(*src.ip(), src.port()),
+                    peer: PeerId::new(src),
                     user: req.from.clone(),
                     text: req.text.clone(),
                 });

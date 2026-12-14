@@ -23,8 +23,10 @@ collaborator is named in the doc comment.
 - A config is a plain struct passed **by value** (`fn connect(cfg: Config)`); a function that
   needs it again clones it. A reference is accepted only on hot paths that must not clone.
 - It implements `Default` (or has a `new` with the required fields), is `#[non_exhaustive]`
-  when it is public and may grow, and exposes every field. Callers use struct update syntax
-  (`Config { port: 6699, ..Config::new(name) }`) or the `with_*` setters when they are chained.
+  when it is public and may grow, and exposes every field. Outside the crate a `#[non_exhaustive]` struct cannot be written as a
+  literal or with `..base`: callers build it with `Config::new(..)` or `Default` and assign the
+  fields (`let mut cfg = Config::new(name); cfg.port = 6699;`), or use the `with_*` setters when
+  they are chained.
 - Every timer and limit has a documented default that matches the specification.
 
 ## Handles, events, channels
@@ -87,9 +89,12 @@ types stay short and are reached through their module path.
 | `Error`, `Result` | every crate | exempt: always imported by module path (`wpnp_net::Error`) |
 
 The `Nap*` prefix is the OpenNap side; the WPN crates are named by their role (`Secondary*`,
-`Chat*`, `Node*`) when a name is shared. The renames are not applied in 0.1.0: they are the
-agreed targets for the next breaking release, and until then both names are reached through
-their own crate path.
+`Chat*`, `Node*`) when a name is shared. The renames are applied in `wpnp-chat`, `wpnp-share`
+(`ChatClient`, `ChatEvent`, `ChatAccount`, `ShareQuery`, …) and `wpnp-proto` (`SecondaryWhoisReply`,
+`UdpWhois`; `Login` and `Keepalive` are reached by module path), in `wpnp-net` (`SecondaryEvent`,
+`SecondaryEvents`, `SecondaryDisconnect`, `SecondarySessionInfo`, `SecondarySearchStream`,
+`SecondaryBrowseStream`) and in `wpnp-primary` (`NodeMetrics`, `NodeMetricsSnapshot`); a type of
+another crate in the table keeps its old name until that crate applies its rename.
 
 ## Documentation and lints
 

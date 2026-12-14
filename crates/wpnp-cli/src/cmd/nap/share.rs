@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use opennap::client::Event;
+use opennap::client::NapEvent;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use wpnp_share::share::ShareIndex;
 
@@ -83,17 +83,17 @@ pub async fn run(s: &Settings, l: &Login, index: &ShareIndex, a: &NapShareArgs) 
             () = &mut ctrl_c => break,
             ev = conn.events.recv() => {
                 let reason = match ev {
-                    Some(Event::Disconnected(d)) => lost_reason(&d),
+                    Some(NapEvent::Disconnected(d)) => lost_reason(&d),
                     None => "the session ended".to_owned(),
-                    Some(Event::Transfer(t)) => {
+                    Some(NapEvent::Transfer(t)) => {
                         print_transfer(&t);
                         continue;
                     }
-                    Some(Event::Notice(t)) => {
+                    Some(NapEvent::Notice(t)) => {
                         println!("{} server: {}", ts(), clean(&t));
                         continue;
                     }
-                    Some(Event::Redirect { host, port }) => {
+                    Some(NapEvent::Redirect { host, port }) => {
                         println!("{} the server suggests {}:{port}; staying here", ts(), clean(&host));
                         continue;
                     }

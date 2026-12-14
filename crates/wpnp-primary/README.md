@@ -6,10 +6,11 @@ A WinMX primary node: serves secondary clients and other primaries over TCP and 
 
 ```rust,no_run
 use wpnp_primary::{NodeConfig, PrimaryNode};
+use wpnp_proto::types::RawString;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let node = PrimaryNode::builder(NodeConfig::new("mynode")).bind().await?;
+    let node = PrimaryNode::builder(NodeConfig::new(RawString::new("mynode")?)).bind().await?;
     node.run().await?;
     Ok(())
 }

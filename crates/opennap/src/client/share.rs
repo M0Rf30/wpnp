@@ -7,8 +7,8 @@ use wpnp_share::share::{ShareFile as LocalFile, Snapshot};
 
 use super::config::ShareStyle;
 use crate::proto::{
-    AudioInfo, ClientMsg, DirFile, Frame, MAX_SEND_PAYLOAD, MediaType, ShareDir, ShareFile,
-    ShareTyped, Text, winmx_hash_field,
+    AudioInfo, ClientMsg, DirFile, MAX_SEND_PAYLOAD, MediaType, NapFrame, NapShareFile, NapText,
+    ShareDir, ShareTyped, winmx_hash_field,
 };
 
 /// The drive prefix WinMX puts in front of every virtual path (07 §3.2).
@@ -16,11 +16,11 @@ pub const DRIVE_PREFIX: &[u8] = b"C:\\";
 
 /// The path of a local file as announced: `C:\` plus its virtual path.
 #[must_use]
-pub fn wire_path(f: &LocalFile) -> Text {
+pub fn wire_path(f: &LocalFile) -> NapText {
     let mut p = Vec::with_capacity(DRIVE_PREFIX.len() + f.path.len());
     p.extend_from_slice(DRIVE_PREFIX);
     p.extend_from_slice(f.path.as_bytes());
-    Text::from(p)
+    NapText::from(p)
 }
 
 /// The virtual path of an announced path: the inverse of [`wire_path`]. Paths without the drive
@@ -43,10 +43,10 @@ fn audio(f: &LocalFile) -> AudioInfo {
 
 /// The share line of a local file in WinMX style: `C:\` path, `<hash>-<size>` hash field.
 #[must_use]
-pub fn proto_file(f: &LocalFile) -> ShareFile {
-    ShareFile {
+pub fn proto_file(f: &LocalFile) -> NapShareFile {
+    NapShareFile {
         path: wire_path(f),
-        md5: Text::from(winmx_hash_field(&f.hash.digest, f.size)),
+        md5: NapText::from(winmx_hash_field(&f.hash.digest, f.size)),
         size: f.size,
         audio: audio(f),
     }
@@ -69,9 +69,24 @@ fn typed_class(path: &[u8]) -> Option<MediaType> {
     }
 }
 
-/// The `100` / `870` / `10300` frames that announce `files`.
+/// Whether a file can be announced: the quoted path of a share line has no escaping (07 §1.1),
+/// so a name with `"` would end the field early and forge the fields after it.
+fn announceable(f: &LocalFile) -> bool {
+    !f.path.as_bytes().contains(&b'"')
+}
+
+/// The `100` / `870` / `10300` frames that announce `files`. Files whose path contains `"`
+/// cannot be expressed on the wire and are skipped.
 #[must_use]
-pub fn announce_frames(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<Frame> {
+pub fn announce_frames(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<NapFrame> {
+    if files.iter().all(|f| announceable(f)) {
+        return announce_all(files, style);
+    }
+    let ok: Vec<Arc<LocalFile>> = files.iter().filter(|f| announceable(f)).cloned().collect();
+    announce_all(&ok, style)
+}
+
+fn announce_all(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<NapFrame> {
     match style {
         ShareStyle::Legacy100 => files
             .iter()
@@ -98,14 +113,14 @@ pub fn announce_frames(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<Frame
 }
 
 /// `870` frames: consecutive files of one directory share a frame while it fits 2044 bytes.
-fn batched(files: &[Arc<LocalFile>]) -> Vec<Frame> {
+fn batched(files: &[Arc<LocalFile>]) -> Vec<NapFrame> {
     let mut out = Vec::new();
     let mut cur: Option<ShareDir> = None;
     for f in files {
         let p = proto_file(f);
         let (dir, name) = match p.path.iter().rposition(|&b| b == b'\\') {
-            Some(i) => (Text::copy(&p.path[..i]), Text::copy(&p.path[i + 1..])),
-            None => (Text::default(), p.path.clone()),
+            Some(i) => (NapText::copy(&p.path[..i]), NapText::copy(&p.path[i + 1..])),
+            None => (NapText::default(), p.path.clone()),
         };
         let entry = DirFile {
             name,
@@ -146,14 +161,20 @@ fn batched(files: &[Arc<LocalFile>]) -> Vec<Frame> {
 /// files and for files whose content changed (a repeated path is refused as a duplicate), then
 /// the announcement of added and changed ones.
 #[must_use]
-pub fn diff_frames(old: &Snapshot, new: &Snapshot, style: ShareStyle) -> Vec<Frame> {
+pub fn diff_frames(old: &Snapshot, new: &Snapshot, style: ShareStyle) -> Vec<NapFrame> {
     let mut frames = Vec::new();
     let mut add = Vec::new();
     for o in old.files() {
         match new.get(o.path.as_bytes()) {
-            None => frames.push(ClientMsg::ShareRemove(wire_path(o)).encode()),
+            None => {
+                if announceable(o) {
+                    frames.push(ClientMsg::ShareRemove(wire_path(o)).encode());
+                }
+            }
             Some(n) if **n != **o => {
-                frames.push(ClientMsg::ShareRemove(wire_path(o)).encode());
+                if announceable(o) {
+                    frames.push(ClientMsg::ShareRemove(wire_path(o)).encode());
+                }
                 add.push(Arc::clone(n));
             }
             Some(_) => {}

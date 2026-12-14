@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, Sleep};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::search::MediaCode;
@@ -23,6 +24,7 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Filters and timing of one search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// Drop results of users with a lower line type; [`LineType::Unknown`] = no restriction.
     pub min_line_type: LineType,
@@ -31,6 +33,35 @@ pub struct SearchOptions {
     /// The primary sends no end-of-search message, so a search ends this long after it started
     /// (the original client waits 15–20 s).
     pub timeout: Duration,
+}
+
+impl SearchOptions {
+    /// The defaults: no line-type restriction, any media, 20 s.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop results of users with a lower line type.
+    #[must_use]
+    pub fn min_line_type(mut self, line_type: LineType) -> Self {
+        self.min_line_type = line_type;
+        self
+    }
+
+    /// Media selection of a keyword search.
+    #[must_use]
+    pub fn media(mut self, media: MediaCode) -> Self {
+        self.media = media;
+        self
+    }
+
+    /// How long the search runs.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 impl Default for SearchOptions {
@@ -117,14 +148,19 @@ impl SearchLimiter {
     }
 }
 
-/// Why a [`SearchStream`] ended, see [`SearchStream::end`].
+/// Why a [`SecondarySearchStream`] ended, see [`SecondarySearchStream::end`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SearchEnd {
     /// The search timeout passed: the primary has no end-of-search message, so this is how every
     /// search that runs to completion ends.
     Timeout,
     /// The session ended (or its task stopped) before the timeout.
     SessionEnded,
+    /// A newer search took this one's place: only a few searches run at once
+    /// ([`max_active_searches`](super::SecondaryConfig::max_active_searches)) and starting one
+    /// more halts the oldest.
+    Displaced,
 }
 
 /// The results of one search, as a `Stream` of [`SearchResult`]s.
@@ -133,9 +169,10 @@ pub enum SearchEnd {
 /// session ends. Dropping it halts the search: the primary is told with `0x1775` and later
 /// results for the ID are ignored. Duplicates across primaries can occur (03-secondary §8.5).
 #[derive(Debug)]
-pub struct SearchStream {
+pub struct SecondarySearchStream {
     id: u32,
-    rx: UnboundedReceiver<SearchResult>,
+    rx: Receiver<SearchResult>,
+    dropped: Arc<AtomicU64>,
     deadline: Pin<Box<Sleep>>,
     shared: Arc<Shared>,
     done: bool,
@@ -143,16 +180,18 @@ pub struct SearchStream {
     received: usize,
 }
 
-impl SearchStream {
+impl SecondarySearchStream {
     pub(crate) fn new(
         id: u32,
-        rx: UnboundedReceiver<SearchResult>,
+        rx: Receiver<SearchResult>,
+        dropped: Arc<AtomicU64>,
         timeout: Duration,
         shared: Arc<Shared>,
     ) -> Self {
         Self {
             id,
             rx,
+            dropped,
             deadline: Box::pin(tokio::time::sleep(timeout)),
             shared,
             done: false,
@@ -174,6 +213,13 @@ impl SearchStream {
         self.received
     }
 
+    /// Results dropped so far because the stream was not read fast enough
+    /// ([`result_queue`](super::SecondaryConfig::result_queue) results wait at most).
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Acquire)
+    }
+
     /// The search ID sent to the primary.
     #[must_use]
     pub fn id(&self) -> u32 {
@@ -188,12 +234,13 @@ impl SearchStream {
     fn finish(&mut self) {
         if !self.done {
             self.done = true;
+            self.shared.take_displaced(self.id);
             self.shared.finish_search(self.id);
         }
     }
 }
 
-impl Stream for SearchStream {
+impl Stream for SecondarySearchStream {
     type Item = SearchResult;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SearchResult>> {
@@ -207,7 +254,11 @@ impl Stream for SearchStream {
                 return Poll::Ready(Some(r));
             }
             Poll::Ready(None) => {
-                this.end = Some(SearchEnd::SessionEnded);
+                this.end = Some(if this.shared.take_displaced(this.id) {
+                    SearchEnd::Displaced
+                } else {
+                    SearchEnd::SessionEnded
+                });
                 this.finish();
                 return Poll::Ready(None);
             }
@@ -222,7 +273,7 @@ impl Stream for SearchStream {
     }
 }
 
-impl Drop for SearchStream {
+impl Drop for SecondarySearchStream {
     fn drop(&mut self) {
         self.finish();
     }

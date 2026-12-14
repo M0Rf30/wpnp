@@ -20,15 +20,47 @@ const CHUNK: usize = 32 * 1024;
 /// Open a shared file for sending. The path is resolved again and must still lie inside the share
 /// folder it was indexed under (a symlink swapped in after the scan cannot lead out of it), and
 /// the file must be a regular file of a size that can be shared.
+///
+/// The check is made twice, around the `open`: the path is resolved, the file opened, and the
+/// path resolved again. The file that was opened must be the one the path names after the open
+/// (same device and inode on Unix) and still lie inside the share, so a path component swapped
+/// for a link between the check and the `open` cannot lead out of the share.
 pub async fn open_shared(file: &ShareFile) -> io::Result<(File, u64)> {
     let real = tokio::fs::canonicalize(&file.real).await?;
-    if !real.starts_with(&file.root) {
+    inside(&real, &file.root)?;
+    let (f, len) = open_regular(&real).await?;
+    let after = tokio::fs::canonicalize(&real).await?;
+    inside(&after, &file.root)?;
+    if !same_file(&f, &after).await? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "file is outside its share",
+            "file changed while it was opened",
         ));
     }
-    open_regular(&real).await
+    Ok((f, len))
+}
+
+fn inside(real: &Path, root: &Path) -> io::Result<()> {
+    if real.starts_with(root) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is outside its share",
+        ))
+    }
+}
+
+#[cfg(unix)]
+async fn same_file(f: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (f.metadata().await?, tokio::fs::metadata(path).await?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(not(unix))]
+async fn same_file(_f: &File, _path: &Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 async fn open_regular(path: &Path) -> io::Result<(File, u64)> {
@@ -147,13 +179,12 @@ pub async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
                         );
                         inbox.drain(..RangeRecord::LEN);
                         match rec.action() {
-                            RangeAction::Ignore => {}
                             RangeAction::Clear => queue.clear(),
-                            RangeAction::Request => {
-                                if queue.len() < MAX_OUTSTANDING_RANGES {
-                                    queue.push_back(rec);
-                                }
+                            RangeAction::Request if queue.len() < MAX_OUTSTANDING_RANGES => {
+                                queue.push_back(rec);
                             }
+                            // `Ignore`, a request beyond the limit, and any action a later revision adds.
+                            _ => {}
                         }
                     }
                     if !queue.is_empty() {

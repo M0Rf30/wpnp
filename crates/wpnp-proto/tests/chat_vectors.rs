@@ -1,7 +1,7 @@
 //! Drives `docs/spec/vectors/chat.json`: message framing, channel names, user-name rules,
 //! channel list messages and the `'G'` announce datagram.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::BytesMut;
 use serde_json::Value;
@@ -268,7 +268,10 @@ fn channel_name_vectors() {
         }
         let ip: Ipv4Addr = v["ip"].as_str().unwrap().parse().unwrap();
         let port = u16::try_from(v["port"].as_u64().unwrap()).unwrap();
-        let c = ChannelName::new(raw(v["base"].as_str().unwrap()), ip, port);
+        let c = ChannelName::new(
+            raw(v["base"].as_str().unwrap()),
+            SocketAddrV4::new(ip, port),
+        );
         let want = v["channel_name"].as_str().unwrap();
         assert_eq!(c.to_raw().as_bytes(), want.as_bytes());
         assert_eq!(ChannelName::parse(want.as_bytes()).unwrap(), c);
@@ -316,12 +319,12 @@ fn name_collisions() {
     assert!(!m.collides(b"Alice000_00001", b"Alicia000_00001"));
     // Bytes above 0x7F are not folded.
     assert!(!m.collides("\u{c9}x111_12345".as_bytes(), "\u{e9}x111_12345".as_bytes()));
-    let ignore9 = NameRules { uniqueness: 0, ..m };
+    let ignore9 = NameRules::new(m.shape, 0, m.display);
     assert!(ignore9.collides(b"Raps111_51899", b"Raps222_12345"));
-    let ignore0 = NameRules { uniqueness: 2, ..m };
+    let ignore0 = NameRules::new(m.shape, 2, m.display);
     assert!(ignore0.collides(b"x_12345", b"X_12345"));
     assert!(!ignore0.collides(b"x_12345", b"x_12346"));
-    assert!(NameRules { uniqueness: 3, ..m }.requires_same_ip());
+    assert!(NameRules::new(m.shape, 3, m.display).requires_same_ip());
 }
 
 #[test]
@@ -330,29 +333,18 @@ fn name_shapes_and_display() {
     assert!(d.valid_shape(b"Raps111_51899"));
     assert!(!d.valid_shape(b"Raps_51899"));
     // The shape setting is the minimum of the three settings.
-    let relaxed = NameRules {
-        shape: 1,
-        uniqueness: 1,
-        display: 1,
-    };
+    let relaxed = NameRules::new(1, 1, 1);
     assert!(relaxed.valid_shape(b"Raps_51899") && !relaxed.valid_shape(b"Raps_5189"));
-    assert!(
-        !NameRules {
-            shape: 1,
-            uniqueness: 0,
-            display: 1
-        }
-        .valid_shape(b"Raps_51899")
-    );
+    assert!(!NameRules::new(1, 0, 1).valid_shape(b"Raps_51899"));
     // Display: default drops six bytes (nick and digits stay), mode 0 drops nine.
     let none: [&[u8]; 0] = [];
     assert_eq!(d.display_name(b"Raps111_51899", none), b"Raps111");
     assert_eq!(
-        NameRules { display: 0, ..d }.display_name(b"Raps111_51899", none),
+        NameRules::new(d.shape, d.uniqueness, 0).display_name(b"Raps111_51899", none),
         b"Raps"
     );
     assert_eq!(
-        NameRules { display: 2, ..d }.display_name(b"Raps111_51899", none),
+        NameRules::new(d.shape, d.uniqueness, 2).display_name(b"Raps111_51899", none),
         b"Raps111_51899"
     );
     // A same-length name that shares more than the nick keeps the full name apart.

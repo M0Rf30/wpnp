@@ -3,20 +3,19 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use tokio::time::Instant;
-use tracing::debug;
 use wpnp_cipher::udp_token_valid;
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::transfer::relay::{
     Body, FailureBody, FileRequestBody, MAX_CHALLENGES, MAX_OUTSTANDING, MAX_RETRANSMITS, Packet,
     PushRequestBody, QueuePositionBody, ReadyBody,
 };
 use wpnp_proto::transfer::signal::REQUEST_TIMED_OUT;
-use wpnp_proto::transfer::{ClientMessage, PrimaryMessage, TransferFailure, UploadCancelled};
+use wpnp_proto::transfer::{TransferFailure, UploadCancelled};
 use wpnp_proto::types::{PeerId, RawString, UserName};
 use wpnp_proto::udp::{Token, UdpMessage};
 
-use super::sessions::UserRef;
 use super::{Core, SessionId};
-use crate::events::Metrics;
+use crate::events::NodeMetrics;
 
 /// What the initiator's secondary is told when its request is never answered.
 pub(crate) enum Fail {
@@ -57,19 +56,16 @@ pub(crate) struct MIn {
 
 impl Core {
     /// A transfer message of a local secondary (§2).
-    pub(super) fn on_transfer_request(&mut self, id: SessionId, msg: ClientMessage, now: Instant) {
+    pub(super) fn on_transfer_request(&mut self, id: SessionId, msg: ToPrimary, now: Instant) {
         let Some(l) = self.session_user(id) else {
             return;
         };
         let name = l.name.clone();
         let line_type = l.line_type;
         let port = l.tcp_port;
-        let ip = self
-            .sessions
-            .get(&id)
-            .map_or(Ipv4Addr::UNSPECIFIED, |s| *s.addr.ip());
+        let addr = SocketAddrV4::new(self.session_ip(id).unwrap_or(Ipv4Addr::UNSPECIFIED), port);
         let (node, body, fail) = match msg {
-            ClientMessage::RequestFile(r) => {
+            ToPrimary::RequestFile(r) => {
                 let body = Body::FileRequest(FileRequestBody::from_request(&r, name, line_type));
                 let fail = Fail::TimedOut {
                     session: id,
@@ -79,8 +75,8 @@ impl Core {
                 };
                 (r.node, body, Some(fail))
             }
-            ClientMessage::RequestPush(r) => {
-                let body = Body::PushRequest(PushRequestBody::from_request(&r, name, ip, port));
+            ToPrimary::RequestPush(r) => {
+                let body = Body::PushRequest(PushRequestBody::from_request(&r, name, addr));
                 let fail = Fail::TimedOut {
                     session: id,
                     node: r.node.clone(),
@@ -89,18 +85,18 @@ impl Core {
                 };
                 (r.node, body, Some(fail))
             }
-            ClientMessage::Refused(r) => (
+            ToPrimary::UploadRefused(r) => (
                 r.node.clone(),
                 Body::Failure(FailureBody::from_refusal(&r, name)),
                 None,
             ),
-            ClientMessage::Queued(q) => (
+            ToPrimary::UploadQueued(q) => (
                 q.node.clone(),
                 Body::QueuePosition(QueuePositionBody::from_queued(&q, name)),
                 None,
             ),
-            ClientMessage::Ready(r) => {
-                let body = Body::Ready(ReadyBody::from_ready(&r, name, ip, port));
+            ToPrimary::UploadReady(r) => {
+                let body = Body::Ready(ReadyBody::from_ready(&r, name, addr));
                 let fail = Fail::Cancelled {
                     session: id,
                     node: r.node.clone(),
@@ -109,12 +105,15 @@ impl Core {
                 };
                 (r.node, body, Some(fail))
             }
+            // Only the callers' transfer variants get here.
+            _ => return,
         };
-        Metrics::inc(&self.metrics().transfers_relayed);
-        let Some((tip, tport)) = node.addr() else {
+        NodeMetrics::inc(&self.metrics().transfers_relayed);
+        let Some(addr_) = node.addr() else {
             self.run_fail(fail);
             return;
         };
+        let (tip, tport) = (*addr_.ip(), addr_.port());
         if Some(tip) == self.own_ip {
             let source = self.own_peer_id();
             if !self.deliver_m(&body, source) {
@@ -156,13 +155,13 @@ impl Core {
                 user,
                 path,
             } => {
-                let msg = PrimaryMessage::Failure(TransferFailure {
+                let msg = FromPrimary::TransferFailure(TransferFailure {
                     node,
                     user,
                     path,
                     status: Self::raw(REQUEST_TIMED_OUT),
                 });
-                self.send_transfer_msg(session, &msg);
+                self.send_to_secondary(session, &msg);
             }
             Fail::Cancelled {
                 session,
@@ -170,8 +169,8 @@ impl Core {
                 user,
                 path,
             } => {
-                let msg = PrimaryMessage::Cancelled(UploadCancelled { node, user, path });
-                self.send_transfer_msg(session, &msg);
+                let msg = FromPrimary::UploadCancelled(UploadCancelled { node, user, path });
+                self.send_to_secondary(session, &msg);
             }
         }
     }
@@ -179,19 +178,16 @@ impl Core {
     /// Hand a body to the local user it addresses; `false` when there is no such user.
     fn deliver_m(&mut self, body: &Body, source: PeerId) -> bool {
         let (dst, msg) = match body {
-            Body::FileRequest(b) => (&b.dst, PrimaryMessage::UploadRequest(b.deliver(source))),
-            Body::PushRequest(b) => (&b.dst, PrimaryMessage::StartUpload(b.deliver(source))),
-            Body::Failure(b) => (&b.dst, PrimaryMessage::Failure(b.deliver(source))),
-            Body::Ready(b) => (&b.dst, PrimaryMessage::StartDownload(b.deliver(source))),
-            Body::QueuePosition(b) => (&b.dst, PrimaryMessage::QueuePosition(b.deliver(source))),
+            Body::FileRequest(b) => (&b.dst, FromPrimary::UploadRequest(b.deliver(source))),
+            Body::PushRequest(b) => (&b.dst, FromPrimary::StartUpload(b.deliver(source))),
+            Body::Failure(b) => (&b.dst, FromPrimary::TransferFailure(b.deliver(source))),
+            Body::Ready(b) => (&b.dst, FromPrimary::StartDownload(b.deliver(source))),
+            Body::QueuePosition(b) => (&b.dst, FromPrimary::QueuePosition(b.deliver(source))),
+            _ => return false,
         };
         match self.lookup_user(dst.0.as_bytes()) {
-            Some(UserRef::Session(sid)) => {
-                self.send_transfer_msg(sid, &msg);
-                true
-            }
-            Some(UserRef::Own) => {
-                debug!("transfer notice for the node's own user dropped");
+            Some(sid) => {
+                self.send_to_secondary(sid, &msg);
                 true
             }
             None => false,
@@ -265,7 +261,7 @@ impl Core {
                     self.send_udp(from, &UdpMessage::Transfer(d));
                     return;
                 }
-                let source = PeerId::new(*from.ip(), from.port());
+                let source = PeerId::new(from);
                 if self.deliver_m(&body, source) {
                     if let Some(e) = self.m_in.get_mut(&(from, tok_a)) {
                         e.done = true;
@@ -282,6 +278,7 @@ impl Core {
                     self.m_out.remove(&key);
                 }
             }
+            _ => {}
         }
     }
 

@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use super::core::{Core, frame, notice};
 use super::{LinkId, UserId};
-use crate::proto::{Frame, Level, LinkMsg, Out, Text, ty};
+use crate::proto::{Level, LinkMsg, NapFrame, NapText, Out, ty};
 
 /// Answers for a client that travel inside a `10018` (refusals included: a bare relayed `404` is
 /// dropped by the reference); everything else crosses as
@@ -65,7 +65,7 @@ impl Core {
             payload.push(b' ');
             payload.extend_from_slice(rest);
         }
-        let f = Frame {
+        let f = NapFrame {
             ty,
             payload: Bytes::from(payload),
         };
@@ -92,7 +92,7 @@ impl Core {
         };
         if u.is_local() {
             let f = if ty == ty::NOTICE {
-                Frame {
+                NapFrame {
                     ty,
                     payload: Bytes::copy_from_slice(rest),
                 }
@@ -108,18 +108,18 @@ impl Core {
                     .word(format!(":{from}").as_bytes())
                     .word(nick.as_bytes())
                     .finish();
-                self.link_send(l, Frame { ty, payload: p });
+                self.link_send(l, NapFrame { ty, payload: p });
             } else if !ENCAPSULATED.contains(&ty) {
                 let p = Out::new()
                     .word(format!(":{from}").as_bytes())
                     .word(nick.as_bytes())
                     .rest(rest)
                     .finish();
-                self.link_send(l, Frame { ty, payload: p });
+                self.link_send(l, NapFrame { ty, payload: p });
             } else {
                 // answers for a client travel as the packet itself (07 §12.5, `10018`)
                 let inner = if ty == ty::NOTICE {
-                    Frame {
+                    NapFrame {
                         ty,
                         payload: Bytes::copy_from_slice(rest),
                     }
@@ -132,9 +132,9 @@ impl Core {
     }
 
     /// Send `inner` to the local client `nick` of the server behind `l`.
-    pub fn encapsulate(&mut self, l: LinkId, nick: &str, inner: &Frame) {
-        let me = Text::from(self.cfg.name.as_str());
-        if let Ok(m) = LinkMsg::encap(me, Text::from(nick), inner) {
+    pub fn encapsulate(&mut self, l: LinkId, nick: &str, inner: &NapFrame) {
+        let me = NapText::from(self.cfg.name.as_str());
+        if let Ok(m) = LinkMsg::encap(me, NapText::from(nick), inner) {
             self.link_send(l, m.encode());
         }
     }
@@ -152,7 +152,7 @@ impl Core {
         p.extend_from_slice(payload);
         self.link_send(
             l,
-            Frame {
+            NapFrame {
                 ty,
                 payload: Bytes::from(p),
             },

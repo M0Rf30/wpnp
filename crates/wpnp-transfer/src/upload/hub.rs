@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,17 +13,17 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 use wpnp_net::listener::Prefixed;
 use wpnp_proto::transfer::direct::{
-    GetRequest, Mode, PushReply, RANGE_MODE, SendRequest, size_text,
+    GetRequest, Mode, PushReply, RANGE_MODE, RangeRecord, SendRequest, size_text,
 };
 use wpnp_proto::transfer::{StartTransfer, UploadCancelled, UploadRequest};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
 use wpnp_share::rate::Flows;
 use wpnp_share::serve::{open_shared, send_from_offset, send_ranges};
 use wpnp_share::share::ShareIndex;
-use wpnp_share::stream::{LineError, connect_and_greet, read_line, timed_out};
+use wpnp_share::stream::{LineError, connect_and_greet, read_line_prefix, timed_out};
 
 use super::sched::{Claim, Out, Scheduler};
-use super::{UploadConfig, UploadInfo};
+use super::{Admission, UploadConfig, UploadInfo, UploadPolicy};
 use crate::event::{EventSink, UploadEvent};
 use crate::manager::Signal;
 
@@ -35,6 +35,7 @@ const REPLY_SETTLE: Duration = Duration::from_millis(100);
 pub(crate) struct UploadHub {
     cfg: UploadConfig,
     sched: Mutex<Scheduler>,
+    policy: RwLock<Option<Arc<dyn UploadPolicy>>>,
     signal: Arc<dyn Signal>,
     events: EventSink,
     share: ShareIndex,
@@ -55,6 +56,7 @@ impl UploadHub {
     ) -> Arc<Self> {
         Arc::new(Self {
             sched: Mutex::new(Scheduler::new(cfg.clone())),
+            policy: RwLock::new(cfg.policy.clone()),
             cfg,
             signal,
             events,
@@ -130,7 +132,28 @@ impl UploadHub {
     pub(crate) fn on_request(&self, req: &UploadRequest) {
         let file = self.share.snapshot().get(req.path.as_bytes()).cloned();
         let now = Instant::now();
-        self.apply(|s, out| s.request(now, req, file, out));
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let admission = match (&policy, &file) {
+            (Some(p), Some(f)) => p.admit(req, f),
+            _ => Admission::Allow,
+        };
+        match admission {
+            Admission::Allow => self.apply(|s, out| s.request(now, req, file, false, out)),
+            Admission::Queue => self.apply(|s, out| s.request(now, req, file, true, out)),
+            Admission::NotShared => self.apply(|s, out| s.reject(req, true, out)),
+            // `Busy`, and any decision a later version adds that this one cannot honour: the
+            // safe answer is a refusal.
+            _ => self.apply(|s, out| s.reject(req, false, out)),
+        }
+    }
+
+    /// Replace the upload policy.
+    pub(crate) fn set_policy(&self, policy: Option<Arc<dyn UploadPolicy>>) {
+        *self.policy.write().unwrap_or_else(PoisonError::into_inner) = policy;
     }
 
     /// `0x1FAE`: the downloader withdrew.
@@ -254,17 +277,21 @@ impl UploadHub {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let req = match read_line(&mut stream, self.cfg.request_timeout, GetRequest::parse).await {
-            Ok(r) => r,
-            Err(LineError::Invalid) => {
-                invalid_request(&mut stream).await;
-                return;
-            }
-            Err(LineError::Io(e)) => {
-                tracing::debug!(error = %e, "GET: no request line");
-                return;
-            }
-        };
+        let (req, early) =
+            match read_line_prefix(&mut stream, self.cfg.request_timeout, parse_get).await {
+                Ok(r) => r,
+                Err(LineError::Invalid) => {
+                    invalid_request(&mut stream).await;
+                    return;
+                }
+                Err(LineError::Io(e)) => {
+                    tracing::debug!(error = %e, "GET: no request line");
+                    return;
+                }
+            };
+        // Range records that came in the same read as the line are the start of the record
+        // stream (05-transfer §4.2).
+        let mut stream = Prefixed::new(Bytes::from(early), stream);
         let Some(claim) = self.apply(|s, _| s.claim(&req.name, &req.path)) else {
             tracing::debug!(user = %req.name, path = %req.path, "GET without a reserved slot");
             invalid_request(&mut stream).await;
@@ -364,7 +391,7 @@ impl UploadHub {
     {
         let offset = match mode {
             Mode::Offset(o) => o,
-            Mode::Ranges => 0,
+            _ => 0,
         };
         self.events
             .upload(claim.id, user, path, UploadEvent::Started { offset, size });
@@ -387,7 +414,8 @@ impl UploadHub {
                 Mode::Offset(o) => {
                     send_from_offset(&mut stream, &mut file, o, size, idle, &flow, on_bytes).await
                 }
-                Mode::Ranges => send_ranges(stream, &mut file, size, idle, &flow, on_bytes).await,
+                // `Ranges`: the only other mode the protocol has.
+                _ => send_ranges(stream, &mut file, size, idle, &flow, on_bytes).await,
             }
         };
         tokio::select! {
@@ -415,6 +443,30 @@ async fn invalid_request<W: AsyncWrite + Unpin>(w: &mut W) {
         .write_all(wpnp_proto::transfer::direct::INVALID_REQUEST)
         .await;
     let _ = w.flush().await;
+}
+
+/// Parse the line after `GET`, and find where it ends: in range mode the first records may follow
+/// the `M` in the same read, and the plain parser would take them for part of the token.
+fn parse_get(buf: &[u8]) -> wpnp_proto::Result<(GetRequest, usize)> {
+    if let Some(end) = range_line_end(buf) {
+        return GetRequest::parse(&buf[..end]).map(|r| (r, end));
+    }
+    GetRequest::parse(buf).map(|r| (r, buf.len()))
+}
+
+/// The length of a `NAME "PATH" M` line that has bytes after the `M`, or `None` when the buffer
+/// is anything else (offset mode, an unfinished line, an `M` followed only by padding of the
+/// kind [`GetRequest::parse`] ignores: shorter than one 8-byte record and made of space, CR, LF
+/// or NUL).
+fn range_line_end(buf: &[u8]) -> Option<usize> {
+    let sp = buf.iter().position(|&b| b == b' ')?;
+    let rest = buf[sp + 1..].strip_prefix(b"\"")?;
+    let quote = rest.iter().position(|&b| b == b'"')?;
+    let token = rest[quote + 1..].strip_prefix(b" ")?;
+    let (&mode, extra) = token.split_first()?;
+    let padding = extra.len() < RangeRecord::LEN
+        && extra.iter().all(|b| matches!(b, b' ' | b'\r' | b'\n' | 0));
+    (mode == RANGE_MODE && !extra.is_empty() && !padding).then(|| buf.len() - extra.len())
 }
 
 /// Read the downloader's answer to a `SEND`: the start offset as decimal digits, or `M`. Bytes that

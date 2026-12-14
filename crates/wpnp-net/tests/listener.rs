@@ -53,7 +53,7 @@ async fn key_block_carries_its_id_and_continues_into_the_handshake() {
     for (id, pair) in [
         (0x52, HandshakePair::Secondary),
         (0x50, HandshakePair::Primary),
-        (0x57, HandshakePair::Alt),
+        (0x57, HandshakePair::Chat),
     ] {
         let block = conn::random_block(id);
         let (incoming, mut wire) = classify_bytes(&block.0).await;
@@ -133,10 +133,7 @@ async fn early_close_and_silence_are_errors() {
 #[tokio::test(start_paused = true)]
 async fn silent_connector_times_out() {
     let (a, _wire) = duplex(4096);
-    let opts = ClassifyOptions {
-        timeout: Duration::from_secs(8),
-        ..ClassifyOptions::default()
-    };
+    let opts = ClassifyOptions::default().with_timeout(Duration::from_secs(8));
     let err = classify(a, &opts).await.expect_err("timeout");
     assert!(matches!(err, Error::Timeout(_)));
 }

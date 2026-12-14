@@ -6,7 +6,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::Stream;
-use tokio::sync::mpsc::UnboundedReceiver;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::mpsc::Receiver;
 use tokio::time::{Instant, Sleep};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::types::SharedFile;
@@ -22,11 +24,14 @@ use crate::error::Error;
 /// A failure arrives as one final `Err` item, then the stream ends:
 /// [`Error::Timeout`] when the overall browse deadline passes, [`Error::TooLarge`] past
 /// `max_browse_entries`, [`Error::AlreadyBrowsing`] when that user is being browsed already and
-/// [`Error::SessionClosed`] when the session ends. Dropping the stream early cancels the browse
+/// [`Error::SessionClosed`] when the session ends, and [`Error::QueueFull`] when the reader
+/// fell more than [`result_queue`](super::SecondaryConfig::result_queue) entries behind (the
+/// browse is cancelled). Dropping the stream early cancels the browse
 /// and tells the primary to stop sending (`0x1B5A`).
 #[derive(Debug)]
-pub struct BrowseStream {
-    rx: UnboundedReceiver<BrowseMsg>,
+pub struct SecondaryBrowseStream {
+    rx: Receiver<BrowseMsg>,
+    overflow: Arc<AtomicBool>,
     deadline: Pin<Box<Sleep>>,
     shared: Arc<Shared>,
     key: Vec<u8>,
@@ -37,9 +42,10 @@ pub struct BrowseStream {
     finished: bool,
 }
 
-impl BrowseStream {
+impl SecondaryBrowseStream {
     pub(crate) fn new(
-        rx: UnboundedReceiver<BrowseMsg>,
+        rx: Receiver<BrowseMsg>,
+        overflow: Arc<AtomicBool>,
         timeout: Duration,
         max: usize,
         key: Vec<u8>,
@@ -48,6 +54,7 @@ impl BrowseStream {
     ) -> Self {
         Self {
             rx,
+            overflow,
             deadline: Box::pin(tokio::time::sleep_until(Instant::now() + timeout)),
             shared,
             key,
@@ -87,7 +94,7 @@ impl BrowseStream {
     }
 }
 
-impl Stream for BrowseStream {
+impl Stream for SecondaryBrowseStream {
     type Item = Result<SharedFile, Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -98,7 +105,12 @@ impl Stream for BrowseStream {
         match this.rx.poll_recv(cx) {
             Poll::Ready(None) => {
                 this.finished = true;
-                return Poll::Ready(Some(Err(Error::SessionClosed)));
+                let err = if this.overflow.load(Ordering::Acquire) {
+                    Error::QueueFull("browse")
+                } else {
+                    Error::SessionClosed
+                };
+                return Poll::Ready(Some(Err(err)));
             }
             Poll::Ready(Some(BrowseMsg::Entry(f))) => {
                 if this.count >= this.max {
@@ -127,7 +139,7 @@ impl Stream for BrowseStream {
     }
 }
 
-impl Drop for BrowseStream {
+impl Drop for SecondaryBrowseStream {
     fn drop(&mut self) {
         self.abort();
     }

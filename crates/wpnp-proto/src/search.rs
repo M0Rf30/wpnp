@@ -4,7 +4,7 @@
 use bytes::{BufMut, BytesMut};
 
 use crate::error::Result;
-use crate::types::LineType;
+use crate::types::{LineType, Unassigned};
 use crate::wire::Reader;
 
 /// Bitrate ladder in kbit/s used by the bitrate media codes (03-secondary §8.3).
@@ -42,8 +42,8 @@ pub struct BitrateFilter {
     pub format: BitrateFormat,
     /// Comparison.
     pub cmp: BitrateCmp,
-    /// Index into [`BITRATE_LADDER`] (0–13).
-    pub index: u8,
+    /// Index into [`BITRATE_LADDER`] (0–13), so out of range values cannot exist.
+    index: u8,
 }
 
 impl BitrateFilter {
@@ -52,6 +52,12 @@ impl BitrateFilter {
     pub fn new(format: BitrateFormat, cmp: BitrateCmp, kbps: u16) -> Option<Self> {
         let index = BITRATE_LADDER.iter().position(|&l| l == kbps)? as u8;
         Some(Self { format, cmp, index })
+    }
+
+    /// Index into [`BITRATE_LADDER`] (0–13).
+    #[must_use]
+    pub fn index(&self) -> u8 {
+        self.index
     }
 
     /// The ladder bitrate in kbit/s.
@@ -75,10 +81,11 @@ impl BitrateFilter {
     }
 
     fn matches(self, ext: &[u8], bitrate: u16) -> bool {
+        let is = |want: &[u8]| ext.eq_ignore_ascii_case(want);
         let format_ok = match self.format {
-            BitrateFormat::Mp3 => ext == b"mp3",
-            BitrateFormat::Mp3OrOgg => ext == b"mp3" || ext == b"ogg",
-            BitrateFormat::Ogg => ext == b"ogg",
+            BitrateFormat::Mp3 => is(b"mp3"),
+            BitrateFormat::Mp3OrOgg => is(b"mp3") || is(b"ogg"),
+            BitrateFormat::Ogg => is(b"ogg"),
         };
         let l = self.kbps();
         format_ok
@@ -93,6 +100,7 @@ impl BitrateFilter {
 /// Media code of a keyword search (03-secondary §8.3). Everything but codes 0, 1 and 3 is
 /// **UNVERIFIED** live.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
 pub enum MediaCode {
     /// 0 — any file.
     #[default]
@@ -124,7 +132,7 @@ pub enum MediaCode {
     /// 13–54, 60–143 — format with a bitrate comparison.
     Bitrate(BitrateFilter),
     /// A code the spec leaves undefined (7–11, 144–255); the original primary matches nothing.
-    Other(u8),
+    Other(Unassigned),
 }
 
 impl MediaCode {
@@ -161,7 +169,7 @@ impl MediaCode {
             59 => Self::Ogg,
             60..=101 => bitrate(BitrateFormat::Mp3OrOgg, 60),
             102..=143 => bitrate(BitrateFormat::Ogg, 102),
-            v => Self::Other(v),
+            v => Self::Other(Unassigned::new(v)),
         }
     }
 
@@ -183,7 +191,7 @@ impl MediaCode {
             Self::Archive => 58,
             Self::Ogg => 59,
             Self::Bitrate(b) => BitrateFilter::base(b.format, b.cmp) + b.index,
-            Self::Other(v) => v,
+            Self::Other(v) => v.get(),
         }
     }
 
@@ -194,37 +202,40 @@ impl MediaCode {
     /// file's metadata bitrate, [`MediaInfo::NONE`](crate::types::MediaInfo::NONE) when absent.
     #[must_use]
     pub fn matches(&self, path: &[u8], bitrate_kbps: u16) -> bool {
-        let ext = extension_lower(path);
-        let ext = ext.as_slice();
-        let one_of = |set: &[&[u8]]| set.contains(&ext);
+        let ext = extension(path);
+        let is = |want: &[u8]| ext.eq_ignore_ascii_case(want);
+        let one_of = |set: &[&[u8]]| set.iter().any(|w| is(w));
         match self {
             Self::Any => true,
-            Self::NotMp3 => ext != b"mp3",
-            Self::Mp3 => ext == b"mp3",
+            Self::NotMp3 => !is(b"mp3"),
+            Self::Mp3 => is(b"mp3"),
             Self::Video => one_of(&[b"avi", b"asf", b"mpg", b"mpeg"]),
             Self::Picture => one_of(&[b"jpg", b"jpeg", b"gif", b"png"]),
             Self::Html => one_of(&[b"htm", b"html"]),
             Self::Text => one_of(&[b"txt", b"rtf"]),
             Self::Audio => one_of(&[b"wav", b"au", b"aif", b"aiff", b"mpc", b"mid", b"midi"]),
-            Self::Wsx => ext == b"wsx",
-            Self::Clr => ext == b"clr",
+            Self::Wsx => is(b"wsx"),
+            Self::Clr => is(b"clr"),
             Self::Mp3OrOgg => one_of(&[b"mp3", b"ogg"]),
             Self::Archive => {
                 one_of(&[b"iso", b"exe", b"zip", b"rar"])
-                    || (ext.len() == 3 && ext[0] == b'r' && ext[1..].iter().all(u8::is_ascii_digit))
+                    || (ext.len() == 3
+                        && ext[0].eq_ignore_ascii_case(&b'r')
+                        && ext[1..].iter().all(u8::is_ascii_digit))
             }
-            Self::Ogg => ext == b"ogg",
+            Self::Ogg => is(b"ogg"),
             Self::Bitrate(b) => b.matches(ext, bitrate_kbps),
             Self::Other(_) => false,
         }
     }
 }
 
-fn extension_lower(path: &[u8]) -> Vec<u8> {
+/// The text after the last `.` of the file name (the part after the last `\\`), as stored.
+fn extension(path: &[u8]) -> &[u8] {
     let name = path.rsplit(|&b| b == b'\\').next().unwrap_or(path);
     match name.iter().rposition(|&b| b == b'.') {
-        Some(dot) => name[dot + 1..].to_ascii_lowercase(),
-        None => Vec::new(),
+        Some(dot) => &name[dot + 1..],
+        None => &[],
     }
 }
 

@@ -7,23 +7,24 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use wpnp_share::share::Snapshot;
 
-use super::config::ClientConfig;
-use super::events::{Event, EventTx};
+use super::config::NapClientConfig;
+use super::events::{EventTx, NapEvent};
 use super::session::Cmd;
 use super::transfer::Transfers;
-use crate::proto::{ClientMsg, Stats, Text};
+use crate::proto::{ClientMsg, NapText, Stats};
 
 /// What the server told about itself since login.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ServerInfo {
     /// The e-mail address of the `3` answer.
-    pub email: Text,
+    pub email: NapText,
     /// The `VERSION <name> <version>` MOTD line, without the keyword.
-    pub version: Option<Text>,
+    pub version: Option<NapText>,
     /// The `SERVER <name>` MOTD line, without the keyword.
-    pub name: Option<Text>,
+    pub name: Option<NapText>,
     /// MOTD lines received so far.
-    pub motd: Vec<Text>,
+    pub motd: Vec<NapText>,
     /// The latest `214`.
     pub stats: Option<Stats>,
 }
@@ -43,9 +44,9 @@ struct Uplink {
 /// (07 §9; see [`DataServer`](super::DataServer)).
 pub(crate) struct Data {
     /// The configuration the data side runs with (share index, limits, data timeouts).
-    pub cfg: ClientConfig,
+    pub cfg: NapClientConfig,
     /// The nick the list greeting carries.
-    pub nick: Text,
+    pub nick: NapText,
     /// The data port announced at login (0 = firewalled).
     pub port: u16,
     pub transfers: Arc<Transfers>,
@@ -57,7 +58,7 @@ pub(crate) struct Data {
 }
 
 impl Data {
-    pub fn new(cfg: ClientConfig, port: u16) -> Self {
+    pub fn new(cfg: NapClientConfig, port: u16) -> Self {
         let transfers = Arc::new(Transfers::new(cfg.max_upload_rate, cfg.max_download_rate));
         Self {
             nick: cfg.nick.clone(),
@@ -100,7 +101,7 @@ impl Data {
     }
 
     /// Tell the attached session's events (dropped without a session).
-    pub fn emit(&self, e: Event) {
+    pub fn emit(&self, e: NapEvent) {
         if let Some(u) = self.uplink().as_ref() {
             u.events.emit(e);
         }
@@ -142,9 +143,11 @@ impl Data {
 }
 
 pub(crate) struct Shared {
-    pub cfg: ClientConfig,
+    pub cfg: NapClientConfig,
     /// The nick sent at login.
-    pub nick: Text,
+    pub nick: NapText,
+    /// The password the client invented because the configuration had none.
+    pub generated_password: Option<NapText>,
     pub info: Mutex<ServerInfo>,
     /// The data side this session is attached to.
     pub data: Arc<Data>,
@@ -175,7 +178,7 @@ impl Shared {
         self.info.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn emit(&self, e: Event) {
+    pub fn emit(&self, e: NapEvent) {
         self.events.emit(e);
     }
 }

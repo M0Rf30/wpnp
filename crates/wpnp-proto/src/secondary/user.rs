@@ -1,6 +1,6 @@
 //! Whois and private messages (03-secondary §9, §10).
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::Payload;
 use crate::error::Result;
@@ -17,7 +17,7 @@ pub struct Whois {
 }
 
 impl Payload for Whois {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("Whois", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
@@ -34,7 +34,7 @@ impl Payload for Whois {
 
 /// `0x138A` whois reply, P→S (03-secondary §9.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct WhoisReply {
+pub struct SecondaryWhoisReply {
     /// Echo of the query (at most 63 bytes).
     pub peer: PeerId,
     /// Echo of the query (at most 61 bytes).
@@ -49,8 +49,8 @@ pub struct WhoisReply {
     pub queue_status: QueueStatus,
 }
 
-impl Payload for WhoisReply {
-    fn decode(payload: &[u8]) -> Result<Self> {
+impl Payload for SecondaryWhoisReply {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("WhoisReply", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
@@ -92,12 +92,11 @@ pub struct WhoisFailed {
 }
 
 impl Payload for WhoisFailed {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("WhoisFailed", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let message = r.cstr("message")?;
-        r.finish()?;
         Ok(Self {
             peer,
             user,
@@ -125,12 +124,11 @@ pub struct SendPm {
 }
 
 impl Payload for SendPm {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("SendPm", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let text = r.cstr("text")?;
-        r.finish()?;
         Ok(Self { peer, user, text })
     }
 
@@ -156,13 +154,12 @@ pub struct PmDelivery {
 }
 
 impl Payload for PmDelivery {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PmDelivery", payload);
         let message_id = r.array("message ID")?;
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let text = r.cstr("text")?;
-        r.finish()?;
         Ok(Self {
             message_id,
             peer,
@@ -207,13 +204,12 @@ pub struct PmAck {
 }
 
 impl Payload for PmAck {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PmAck", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let message_id = r.array("message ID")?;
         let status = r.cstr("status")?;
-        r.finish()?;
         Ok(Self {
             peer,
             user,
@@ -243,12 +239,11 @@ pub struct PmStatus {
 }
 
 impl Payload for PmStatus {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("PmStatus", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let status = r.cstr("status")?;
-        r.finish()?;
         Ok(Self { peer, user, status })
     }
 

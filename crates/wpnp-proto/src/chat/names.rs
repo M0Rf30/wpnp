@@ -3,6 +3,7 @@
 /// The three independent name settings of the original host (06-chat §3.4). The defaults are
 /// shape 0, uniqueness 1 and display 1.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub struct NameRules {
     /// 0: strict shape (`DDD_DDDDD` at the end); non-zero: relaxed shape (`_DDDDD`). The
     /// effective value is the minimum of the three settings.
@@ -21,6 +22,18 @@ impl Default for NameRules {
             shape: 0,
             uniqueness: 1,
             display: 1,
+        }
+    }
+}
+
+impl NameRules {
+    /// Rules with the three settings given explicitly.
+    #[must_use]
+    pub const fn new(shape: u8, uniqueness: u8, display: u8) -> Self {
+        Self {
+            shape,
+            uniqueness,
+            display,
         }
     }
 }

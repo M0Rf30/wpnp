@@ -8,6 +8,18 @@
 //! | `server` | `server` | server with server-to-server links |
 //!
 //! Both features are on by default; `default-features = false` leaves the pure protocol layer.
+//!
+//! # Scope
+//!
+//! The protocol is IPv4 only: addresses travel as 32-bit numbers (07 §1.3), so the server
+//! refuses IPv6 peers and the client connects to a `SocketAddrV4`.
+//!
+//! The optional parts of the specification that are not implemented: the metaserver
+//! registration, the SlavaNap extensions (`8112`, `8113`) and the link messages
+//! `10301`–`10304`.
+//!
+//! The client identifies itself as `opennap-rs <version>`; servers that only accept WinMX
+//! clients need [`client::WINMX_CLIENT_INFO`] (see `NapClientConfig::client_info`).
 
 #[cfg(feature = "client")]
 pub mod client;

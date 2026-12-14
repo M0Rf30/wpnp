@@ -1,21 +1,24 @@
 //! The task that owns a session's connection.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::{
-    BrowseEnd, Keepalive, PmAck, PrimaryMessage, SearchResult, SecondaryMessage, StopSearch,
-    WhoisReply,
+    BrowseEnd, BrowseEntry, Keepalive, PmAck, SearchResult, SecondaryWhoisReply, StopSearch,
 };
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::types::{PeerId, RawString, SharedFile, UserName};
 
-use super::events::{Disconnect, Event, PrivateMessage, UserRef};
+use super::events::{PrivateMessage, SecondaryDisconnect, SecondaryEvent, UserRef};
 use crate::conn::{FrameReader, FrameWriter};
 use crate::error::{Error, Result};
 
@@ -25,6 +28,67 @@ pub(crate) enum BrowseMsg {
     Entry(Box<SharedFile>),
     Done,
     Busy,
+}
+
+/// Where the results of one search go: a bounded queue; a result that finds it full is dropped
+/// and counted.
+#[derive(Debug)]
+pub(crate) struct SearchSink {
+    pub tx: Sender<SearchResult>,
+    pub dropped: Arc<AtomicU64>,
+}
+
+/// Where the entries of one browse go. The queue has one slot more than the entries may use:
+/// the end marker always fits.
+#[derive(Debug)]
+pub(crate) struct BrowseSink {
+    pub tx: Sender<BrowseMsg>,
+    /// Set by the actor when the reader fell too far behind and the browse was cut off.
+    pub overflow: Arc<AtomicBool>,
+}
+
+/// The bounded queue of [`SecondaryEvent`]s. One slot is kept back for the final
+/// `Disconnected`, and events that find the rest full are counted instead of queued.
+#[derive(Debug)]
+pub(crate) struct EventSink {
+    pub tx: Sender<SecondaryEvent>,
+    pub lagged: Arc<AtomicU64>,
+}
+
+impl EventSink {
+    fn emit(&self, event: SecondaryEvent) {
+        if self.tx.capacity() > 1 {
+            // A dropped receiver is fine: nobody is interested.
+            let _ = self.tx.try_send(event);
+        } else {
+            self.lagged.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn finish(&self, reason: SecondaryDisconnect) {
+        let _ = self.tx.try_send(SecondaryEvent::Disconnected(reason));
+    }
+}
+
+/// Pending-waiter maps above this many keys are swept for waiters whose caller gave up.
+const PRUNE_KEYS: usize = 64;
+
+/// Queue a waiter under `key`. Waiters whose caller gave up (timeout or dropped future) are
+/// removed on the way, so unanswered requests cannot pile up for the life of the session.
+fn push_waiter<T>(
+    map: &mut HashMap<Vec<u8>, VecDeque<oneshot::Sender<T>>>,
+    key: Vec<u8>,
+    waiter: oneshot::Sender<T>,
+) {
+    let queue = map.entry(key).or_default();
+    queue.retain(|w| !w.is_closed());
+    queue.push_back(waiter);
+    if map.len() > PRUNE_KEYS {
+        map.retain(|_, q| {
+            q.retain(|w| !w.is_closed());
+            !q.is_empty()
+        });
+    }
 }
 
 /// Requests from the handle to the actor.
@@ -37,13 +101,13 @@ pub(crate) enum Command {
     StartSearch {
         id: u32,
         frame: Frame,
-        tx: UnboundedSender<SearchResult>,
+        sink: SearchSink,
     },
     StopSearch(u32),
     Whois {
         key: Vec<u8>,
         frame: Frame,
-        reply: oneshot::Sender<Result<WhoisReply>>,
+        reply: oneshot::Sender<Result<SecondaryWhoisReply>>,
     },
     Pm {
         key: Vec<u8>,
@@ -53,7 +117,7 @@ pub(crate) enum Command {
     Browse {
         key: Vec<u8>,
         frame: Frame,
-        tx: UnboundedSender<BrowseMsg>,
+        sink: BrowseSink,
     },
     /// A browse gave up waiting: forget it and tell the primary (`0x1B5A`).
     AbortBrowse {
@@ -76,18 +140,22 @@ pub(crate) struct Timers {
 pub(crate) struct Actor<S> {
     pub reader: FrameReader<S>,
     pub writer: FrameWriter<S>,
-    pub commands: UnboundedReceiver<Command>,
-    pub events: UnboundedSender<Event>,
+    pub commands: Receiver<Command>,
+    pub events: EventSink,
     pub timers: Timers,
     pub index_queue: VecDeque<Frame>,
+    /// Index frames queued by the handle or the initial share and not sent yet.
+    pub index_pending: Arc<AtomicUsize>,
+    /// Acknowledge private messages as they arrive.
+    pub auto_ack_pm: bool,
 }
 
 #[derive(Default)]
 struct Pending {
-    searches: HashMap<u32, UnboundedSender<SearchResult>>,
-    whois: HashMap<Vec<u8>, VecDeque<oneshot::Sender<Result<WhoisReply>>>>,
+    searches: HashMap<u32, SearchSink>,
+    whois: HashMap<Vec<u8>, VecDeque<oneshot::Sender<Result<SecondaryWhoisReply>>>>,
     pms: HashMap<Vec<u8>, VecDeque<oneshot::Sender<RawString>>>,
-    browses: HashMap<Vec<u8>, UnboundedSender<BrowseMsg>>,
+    browses: HashMap<Vec<u8>, BrowseSink>,
 }
 
 /// The key that pairs a reply with its request: the primary's canonical peer ID (the primary
@@ -96,7 +164,7 @@ struct Pending {
 /// enough.
 pub(crate) fn route_key(peer: &PeerId, user: &UserName) -> Vec<u8> {
     let mut key = match peer.addr() {
-        Some((ip, port)) => PeerId::new(ip, port).as_bytes().to_vec(),
+        Some(addr) => PeerId::new(addr).as_bytes().to_vec(),
         None => peer.as_bytes().to_vec(),
     };
     key.push(0);
@@ -144,17 +212,17 @@ where
         let reason = loop {
             let keepalive_at = last_sent + self.timers.keepalive;
             let idle_at = last_recv + self.timers.idle;
-            let step: Result<Option<Disconnect>> = tokio::select! {
+            let step: Result<Option<SecondaryDisconnect>> = tokio::select! {
                 cmd = self.commands.recv() => match cmd {
-                    None => Ok(Some(Disconnect::Shutdown)),
+                    None => Ok(Some(SecondaryDisconnect::Shutdown)),
                     Some(Command::Shutdown(ack)) => {
                         shutdown_ack = Some(ack);
-                        Ok(Some(Disconnect::Shutdown))
+                        Ok(Some(SecondaryDisconnect::Shutdown))
                     }
                     Some(cmd) => self.command(cmd, &mut pending, &mut last_sent).await.map(|()| None),
                 },
                 frame = self.reader.next() => match frame {
-                    None => Ok(Some(Disconnect::PeerClosed)),
+                    None => Ok(Some(SecondaryDisconnect::PeerClosed)),
                     Some(Err(e)) => Err(e),
                     Some(Ok(frame)) => {
                         last_recv = Instant::now();
@@ -172,7 +240,7 @@ where
             match step {
                 Ok(None) => {}
                 Ok(Some(reason)) => break reason,
-                Err(e) => break Disconnect::Error(e),
+                Err(e) => break SecondaryDisconnect::Error(e),
             }
         };
 
@@ -180,7 +248,7 @@ where
         let _ = timeout(self.timers.write, self.writer.close()).await;
         // Pending requests fail when their senders drop here.
         drop(pending);
-        let _ = self.events.send(Event::Disconnected(reason));
+        self.events.finish(reason);
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(());
         }
@@ -195,13 +263,14 @@ where
     }
 
     async fn keepalive(&mut self, last_sent: &mut Instant) -> Result<()> {
-        let frame = SecondaryMessage::Keepalive(Keepalive).to_frame()?;
+        let frame = ToPrimary::Keepalive(Keepalive).to_frame()?;
         self.write(frame, last_sent).await
     }
 
     async fn index_batch(&mut self, last_sent: &mut Instant) -> Result<()> {
         let n = self.index_queue.len().min(self.timers.index_batch.max(1));
         for frame in self.index_queue.drain(..n) {
+            self.index_pending.fetch_sub(1, Ordering::AcqRel);
             timeout(self.timers.write, self.writer.feed(frame))
                 .await
                 .map_err(|_| Error::Timeout("write"))??;
@@ -222,35 +291,35 @@ where
         match cmd {
             Command::Send(frame) => self.write(frame, last_sent).await,
             Command::Index(frame) => {
+                // Counted in `index_pending` by the handle when it queued the command.
                 self.index_queue.push_back(frame);
                 Ok(())
             }
-            Command::StartSearch { id, frame, tx } => {
-                pending.searches.insert(id, tx);
+            Command::StartSearch { id, frame, sink } => {
+                pending.searches.insert(id, sink);
                 self.write(frame, last_sent).await
             }
             Command::StopSearch(id) => {
                 if pending.searches.remove(&id).is_some() {
-                    let frame =
-                        SecondaryMessage::StopSearch(StopSearch { search_id: id }).to_frame()?;
+                    let frame = ToPrimary::StopSearch(StopSearch { search_id: id }).to_frame()?;
                     self.write(frame, last_sent).await?;
                 }
                 Ok(())
             }
             Command::Whois { key, frame, reply } => {
-                pending.whois.entry(key).or_default().push_back(reply);
+                push_waiter(&mut pending.whois, key, reply);
                 self.write(frame, last_sent).await
             }
             Command::Pm { key, frame, reply } => {
-                pending.pms.entry(key).or_default().push_back(reply);
+                push_waiter(&mut pending.pms, key, reply);
                 self.write(frame, last_sent).await
             }
-            Command::Browse { key, frame, tx } => {
-                if pending.browses.get(&key).is_some_and(|t| !t.is_closed()) {
-                    let _ = tx.send(BrowseMsg::Busy);
+            Command::Browse { key, frame, sink } => {
+                if pending.browses.get(&key).is_some_and(|b| !b.tx.is_closed()) {
+                    let _ = sink.tx.try_send(BrowseMsg::Busy);
                     return Ok(());
                 }
-                pending.browses.insert(key, tx);
+                pending.browses.insert(key, sink);
                 self.write(frame, last_sent).await
             }
             Command::AbortBrowse { key, end } => {
@@ -263,9 +332,43 @@ where
         }
     }
 
-    fn emit(&self, event: Event) {
-        // A dropped `Events` is fine: nobody is interested.
-        let _ = self.events.send(event);
+    fn emit(&self, event: SecondaryEvent) {
+        self.events.emit(event);
+    }
+
+    /// A browse entry for the waiting reader; a reader that is gone, or too slow, ends the browse.
+    async fn browse_entry(
+        &mut self,
+        e: BrowseEntry,
+        pending: &mut Pending,
+        last_sent: &mut Instant,
+    ) -> Result<()> {
+        let key = route_key(&e.peer, &e.user);
+        if let Some(sink) = pending.browses.get(&key) {
+            // The last slot is for the end marker.
+            let gone = if sink.tx.capacity() > 1 {
+                sink.tx
+                    .try_send(BrowseMsg::Entry(Box::new(e.file)))
+                    .is_err()
+            } else {
+                sink.overflow.store(true, Ordering::Release);
+                true
+            };
+            if !gone {
+                return Ok(());
+            }
+            // The receiver is gone (dropped, given up or too slow): stop the primary,
+            // whether or not its own abort command has been processed yet. Dropping
+            // the sink tells the reader.
+            pending.browses.remove(&key);
+            let end = ToPrimary::BrowseEnd(BrowseEnd {
+                peer: e.peer,
+                user: e.user,
+            })
+            .to_frame()?;
+            self.write(end, last_sent).await?;
+        }
+        Ok(())
     }
 
     async fn incoming(
@@ -274,7 +377,7 @@ where
         pending: &mut Pending,
         last_sent: &mut Instant,
     ) -> Result<()> {
-        let msg = match PrimaryMessage::from_frame(frame) {
+        let msg = match FromPrimary::from_frame(frame) {
             Ok(m) => m,
             Err(e) => {
                 tracing::warn!(id = format_args!("{:#06x}", frame.id), error = %e, "ignoring malformed message");
@@ -282,73 +385,69 @@ where
             }
         };
         match msg {
-            PrimaryMessage::SearchResult(r) => {
+            FromPrimary::SearchResult(r) => {
                 let id = r.search_id;
-                let Some(tx) = pending.searches.get(&id) else {
+                let Some(sink) = pending.searches.get(&id) else {
                     return Ok(());
                 };
-                if tx.send(r).is_err() {
-                    // The stream is gone and its halt request is queued behind us.
-                    pending.searches.remove(&id);
-                    let stop =
-                        SecondaryMessage::StopSearch(StopSearch { search_id: id }).to_frame()?;
-                    self.write(stop, last_sent).await?;
+                match sink.tx.try_send(r) {
+                    Ok(()) => {}
+                    // A reader that cannot keep up loses results, not the session.
+                    Err(TrySendError::Full(_)) => {
+                        sink.dropped.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        // The stream is gone and its halt request is queued behind us.
+                        pending.searches.remove(&id);
+                        let stop =
+                            ToPrimary::StopSearch(StopSearch { search_id: id }).to_frame()?;
+                        self.write(stop, last_sent).await?;
+                    }
                 }
             }
-            PrimaryMessage::WhoisReply(r) => {
+            FromPrimary::WhoisReply(r) => {
                 let key = route_key(&r.peer, &r.user);
                 if let Some(Ok(r)) = deliver(&mut pending.whois, &key, Ok(r)) {
-                    self.emit(Event::Message(PrimaryMessage::WhoisReply(r)));
+                    self.emit(SecondaryEvent::Message(FromPrimary::WhoisReply(r)));
                 }
             }
-            PrimaryMessage::WhoisFailed(f) => {
+            FromPrimary::WhoisFailed(f) => {
                 let key = route_key(&f.peer, &f.user);
                 let err = Err(Error::WhoisFailed(f.message.clone()));
                 if deliver(&mut pending.whois, &key, err).is_some() {
-                    self.emit(Event::Message(PrimaryMessage::WhoisFailed(f)));
+                    self.emit(SecondaryEvent::Message(FromPrimary::WhoisFailed(f)));
                 }
             }
-            PrimaryMessage::PmStatus(s) => {
+            FromPrimary::PmStatus(s) => {
                 let key = route_key(&s.peer, &s.user);
                 if deliver(&mut pending.pms, &key, s.status.clone()).is_some() {
-                    self.emit(Event::PmStatus(s));
+                    self.emit(SecondaryEvent::PmStatus(s));
                 }
             }
-            PrimaryMessage::PmDelivery(d) => {
-                let ack = SecondaryMessage::PmAck(PmAck {
-                    peer: d.peer.clone(),
-                    user: d.user.clone(),
-                    message_id: d.message_id,
-                    status: RawString::try_from("SENT")?,
-                })
-                .to_frame()?;
-                self.write(ack, last_sent).await?;
-                self.emit(Event::PrivateMessage(PrivateMessage {
+            FromPrimary::PmDelivery(d) => {
+                if self.auto_ack_pm {
+                    let ack = ToPrimary::PmAck(PmAck {
+                        peer: d.peer.clone(),
+                        user: d.user.clone(),
+                        message_id: d.message_id,
+                        status: RawString::try_from("SENT")?,
+                    })
+                    .to_frame()?;
+                    self.write(ack, last_sent).await?;
+                }
+                self.emit(SecondaryEvent::PrivateMessage(PrivateMessage {
                     from: UserRef::new(d.peer, d.user),
                     text: d.text,
                     message_id: d.message_id,
+                    auto_acked: self.auto_ack_pm,
+                    received: tokio::time::Instant::now(),
                 }));
             }
-            PrimaryMessage::BrowseEntry(e) => {
-                let key = route_key(&e.peer, &e.user);
-                if let Some(tx) = pending.browses.get(&key)
-                    && tx.send(BrowseMsg::Entry(Box::new(e.file))).is_err()
-                {
-                    // The receiver is gone (dropped or given up): stop the primary, whether or
-                    // not its own abort command has been processed yet.
-                    pending.browses.remove(&key);
-                    let end = SecondaryMessage::BrowseEnd(BrowseEnd {
-                        peer: e.peer,
-                        user: e.user,
-                    })
-                    .to_frame()?;
-                    self.write(end, last_sent).await?;
-                }
-            }
-            PrimaryMessage::BrowseFinished(d) | PrimaryMessage::BrowseFinishedAlt(d) => {
-                if let Some(tx) = pending.browses.remove(&route_key(&d.peer, &d.user)) {
-                    let _ = tx.send(BrowseMsg::Done);
-                    let end = SecondaryMessage::BrowseEnd(BrowseEnd {
+            FromPrimary::BrowseEntry(e) => self.browse_entry(e, pending, last_sent).await?,
+            FromPrimary::BrowseFinished(d) | FromPrimary::BrowseFinishedAlt(d) => {
+                if let Some(sink) = pending.browses.remove(&route_key(&d.peer, &d.user)) {
+                    let _ = sink.tx.try_send(BrowseMsg::Done);
+                    let end = ToPrimary::BrowseEnd(BrowseEnd {
                         peer: d.peer,
                         user: d.user,
                     })
@@ -356,10 +455,12 @@ where
                     self.write(end, last_sent).await?;
                 }
             }
-            PrimaryMessage::AltPrimaries(a) => self.emit(Event::AltPrimaries(a.nodes)),
-            PrimaryMessage::PrimaryRenamed(r) => self.emit(Event::PrimaryRenamed(r)),
-            PrimaryMessage::Keepalive(_) | PrimaryMessage::ClientId(_) => {}
-            m @ PrimaryMessage::Unknown(_) => self.emit(Event::Message(m)),
+            FromPrimary::AltPrimaries(a) => self.emit(SecondaryEvent::AltPrimaries(a.nodes)),
+            FromPrimary::PrimaryRenamed(r) => self.emit(SecondaryEvent::PrimaryRenamed(r)),
+            FromPrimary::Keepalive(_) | FromPrimary::ClientId(_) => {}
+            // Transfer signalling, channel list entries and IDs nobody defines: the application
+            // decides what they mean.
+            m => self.emit(SecondaryEvent::Message(m)),
         }
         Ok(())
     }

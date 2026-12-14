@@ -1,8 +1,8 @@
 //! Search messages (03-secondary §8).
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::limits;
 use crate::Payload;
@@ -73,13 +73,12 @@ impl KeywordSearch {
 }
 
 impl Payload for KeywordSearch {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("KeywordSearch", payload);
         let search_id = r.u32("search ID")?;
         let filter = SearchFilter::read(&mut r)?;
         let keywords = r.cstr("keywords")?;
         let second = r.cstr("second string")?;
-        r.finish()?;
         let m = Self {
             search_id,
             filter,
@@ -112,7 +111,7 @@ pub struct HashSearch {
 }
 
 impl Payload for HashSearch {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         if payload.len() != 24 {
             return Err(Error::BadLength {
                 msg: "HashSearch",
@@ -148,10 +147,9 @@ pub struct StopSearch {
 }
 
 impl Payload for StopSearch {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("StopSearch", payload);
         let search_id = r.u32("search ID")?;
-        r.finish()?;
         Ok(Self { search_id })
     }
 
@@ -165,6 +163,7 @@ impl Payload for StopSearch {
 ///
 /// Bytes after the queue-status string are ignored when decoding.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct SearchResult {
     /// The search ID from the query.
     pub search_id: u32,
@@ -189,8 +188,42 @@ pub struct SearchResult {
     pub queue_status: QueueStatus,
 }
 
+impl SearchResult {
+    /// A result for `file` owned by `user`, whose primary is at `primary` (IP and UDP port) and
+    /// whose own address is `owner_ip`. The relay tag is zero, the line type unknown, the flags 0;
+    /// set those fields afterwards.
+    #[must_use]
+    pub fn new(
+        search_id: u32,
+        primary: SocketAddrV4,
+        file: SharedFile,
+        owner_ip: Ipv4Addr,
+        user: UserName,
+        queue_status: QueueStatus,
+    ) -> Self {
+        Self {
+            search_id,
+            primary_ip: *primary.ip(),
+            primary_udp_port: primary.port(),
+            relay_tag: [0; 5],
+            file,
+            line_type: LineType::Unknown,
+            line_flags: 0,
+            owner_ip,
+            user,
+            queue_status,
+        }
+    }
+
+    /// The owner's primary: its IP and UDP port.
+    #[must_use]
+    pub fn primary_addr(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.primary_ip, self.primary_udp_port)
+    }
+}
+
 impl Payload for SearchResult {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("SearchResult", payload);
         let search_id = r.u32("search ID")?;
         let primary_ip = r.ipv4("primary IP")?;

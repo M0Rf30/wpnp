@@ -1,11 +1,22 @@
 //! UDP datagram cipher (§8) and UDP token (§9).
 
+use alloc::vec::Vec;
+
 use crate::{
     Error,
     tables::{UA, UAI, UB, UC},
 };
 
 const PASSES: usize = 17;
+
+/// Largest payload the original client sends in one datagram (§8; a buffer size, **UNVERIFIED**
+/// as a network limit). [`udp_encode`] does not enforce it: the caller decides.
+pub const MAX_UDP_SEND_PAYLOAD: usize = 4050;
+
+/// Datagrams longer than this are discarded by the original client (§8; a buffer size,
+/// **UNVERIFIED** as a network limit). [`udp_decode_in_place`] does not enforce it: each call
+/// costs 17 passes over the datagram, so a receiver SHOULD drop longer ones before decoding.
+pub const MAX_UDP_RECV_DATAGRAM: usize = 2048;
 
 /// Encodes `buf` = 4 prefix bytes ‖ payload in place (§8). The prefix should be random.
 ///

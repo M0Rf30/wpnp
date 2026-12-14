@@ -1,0 +1,118 @@
+[package]
+name = "wpnp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz targets for the wpnp decoders (not published)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+tokio-util = { version = "0.7", features = ["codec"] }
+opennap = { path = "../crates/opennap", default-features = false }
+wpnp-cipher = { path = "../crates/wpnp-cipher" }
+wpnp-proto = { path = "../crates/wpnp-proto" }
+
+# Independent of the workspace: cargo-fuzz builds with nightly and its own lockfile.
+[workspace]
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_to_primary"
+path = "fuzz_targets/session_to_primary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_from_primary"
+path = "fuzz_targets/session_from_primary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_messages"
+path = "fuzz_targets/chat_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_message"
+path = "fuzz_targets/udp_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plink"
+path = "fuzz_targets/plink.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "direct_transfer"
+path = "fuzz_targets/direct_transfer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_data"
+path = "fuzz_targets/cache_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_text"
+path = "fuzz_targets/search_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wpnp_cipher"
+path = "fuzz_targets/wpnp_cipher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nap_client_msg"
+path = "fuzz_targets/nap_client_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nap_server_msg"
+path = "fuzz_targets/nap_server_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nap_link_msg"
+path = "fuzz_targets/nap_link_msg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nap_framing"
+path = "fuzz_targets/nap_framing.rs"
+test = false
+doc = false
+bench = false

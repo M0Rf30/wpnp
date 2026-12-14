@@ -14,10 +14,8 @@ homepage.workspace = true
 authors.workspace = true
 include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
-[dependencies]
-thiserror.workspace = true
-
 [dev-dependencies]
+proptest = "1.12.0"
 serde_json.workspace = true
 
 [lints]

@@ -12,7 +12,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
+include = ["src/**", "examples/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
 [dependencies]
 wpnp-cipher.workspace = true
@@ -24,6 +24,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]
 hex.workspace = true

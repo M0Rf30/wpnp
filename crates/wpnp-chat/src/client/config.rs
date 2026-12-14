@@ -8,7 +8,8 @@ use wpnp_proto::types::{LineType, UserName};
 
 /// Parameters of a chat client. Every timer defaults to the value of the spec.
 #[derive(Clone, Debug)]
-pub struct ClientConfig {
+#[non_exhaustive]
+pub struct ChatClientConfig {
     /// The full WPN user name, `<nick>DDD_DDDDD` (06-chat §3.4): what the primary assigned.
     pub user_name: UserName,
     /// Connection speed announced in the login.
@@ -31,11 +32,18 @@ pub struct ClientConfig {
     /// Give up on a write that makes no progress for this long and close the connection (a
     /// host that stopped reading).
     pub write_timeout: Duration,
-    /// Redirects followed by [`Client::connect`](super::Client::connect) while joining.
+    /// Redirects followed by [`ChatClient::connect`](super::ChatClient::connect) while joining.
     pub max_redirects: usize,
+    /// Size of the event queue of [`ChatEvents`](super::ChatEvents). The user list of the
+    /// channel arrives as events before the join completes, so it must be larger than the
+    /// number of users a channel can have; see there for what happens when it is full.
+    pub event_capacity: usize,
+    /// Size of the queue of frames [`ChatClient`](super::ChatClient) has accepted but not yet
+    /// written; a full queue makes the send methods fail with [`Error::QueueFull`](crate::Error::QueueFull).
+    pub send_capacity: usize,
 }
 
-impl ClientConfig {
+impl ChatClientConfig {
     /// A configuration for the user `user_name` with unknown address and no shared files.
     #[must_use]
     pub fn new(user_name: UserName) -> Self {
@@ -51,6 +59,8 @@ impl ClientConfig {
             idle_timeout: Duration::from_secs(360),
             write_timeout: Duration::from_secs(30),
             max_redirects: 3,
+            event_capacity: 4096,
+            send_capacity: 256,
         }
     }
 }

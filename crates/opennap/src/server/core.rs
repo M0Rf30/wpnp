@@ -22,7 +22,7 @@ use super::index::{FileIndex, IndexConfig, UserFiles};
 use super::link::{Link, PendingSearch, ServerInfo};
 use super::store::UserStore;
 use super::{LinkId, ServerEvent, UserId};
-use crate::proto::{Frame, Level, Out, Text, ty};
+use crate::proto::{Level, NapFrame, NapText, Out, ty};
 
 /// Notice classes a moderator can subscribe to with `10203` (07 §8).
 pub mod mode {
@@ -81,7 +81,7 @@ pub mod mode {
 
 /// Counters readable without the state lock.
 #[derive(Debug, Default)]
-pub struct Metrics {
+pub struct ServerMetrics {
     /// TCP connections accepted.
     pub connections: AtomicU64,
     /// Successful logins.
@@ -104,37 +104,37 @@ pub struct Metrics {
     pub links: AtomicU64,
 }
 
-/// A point-in-time copy of [`Metrics`].
+/// A point-in-time copy of [`ServerMetrics`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MetricsSnapshot {
-    /// See [`Metrics::connections`].
+pub struct ServerMetricsSnapshot {
+    /// See [`ServerMetrics::connections`].
     pub connections: u64,
-    /// See [`Metrics::logins`].
+    /// See [`ServerMetrics::logins`].
     pub logins: u64,
-    /// See [`Metrics::login_failures`].
+    /// See [`ServerMetrics::login_failures`].
     pub login_failures: u64,
-    /// See [`Metrics::users`].
+    /// See [`ServerMetrics::users`].
     pub users: u64,
-    /// See [`Metrics::files`].
+    /// See [`ServerMetrics::files`].
     pub files: u64,
-    /// See [`Metrics::searches`].
+    /// See [`ServerMetrics::searches`].
     pub searches: u64,
-    /// See [`Metrics::frames_in`].
+    /// See [`ServerMetrics::frames_in`].
     pub frames_in: u64,
-    /// See [`Metrics::frames_out`].
+    /// See [`ServerMetrics::frames_out`].
     pub frames_out: u64,
-    /// See [`Metrics::dropped`].
+    /// See [`ServerMetrics::dropped`].
     pub dropped: u64,
-    /// See [`Metrics::links`].
+    /// See [`ServerMetrics::links`].
     pub links: u64,
 }
 
-impl Metrics {
+impl ServerMetrics {
     /// Read all counters.
     #[must_use]
-    pub fn snapshot(&self) -> MetricsSnapshot {
+    pub fn snapshot(&self) -> ServerMetricsSnapshot {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        MetricsSnapshot {
+        ServerMetricsSnapshot {
             connections: g(&self.connections),
             logins: g(&self.logins),
             login_failures: g(&self.login_failures),
@@ -151,7 +151,7 @@ impl Metrics {
 
 /// Local connection state of a user.
 pub(crate) struct Conn {
-    pub tx: mpsc::Sender<Frame>,
+    pub tx: mpsc::Sender<NapFrame>,
     pub peer: IpAddr,
     pub last_rx: Instant,
     pub ping_sent: Option<Instant>,
@@ -164,17 +164,44 @@ pub(crate) struct Conn {
     pub share_warned: bool,
 }
 
+/// A plaintext password held for the link login; wiped when dropped and never printed.
+#[derive(Default)]
+pub(crate) struct Secret(zeroize::Zeroizing<String>);
+
+impl Secret {
+    pub fn new(password: &[u8]) -> Self {
+        Self(zeroize::Zeroizing::new(
+            String::from_utf8_lossy(password).into_owned(),
+        ))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
 /// A user, local or learned over a link.
 pub(crate) struct User {
     pub nick: String,
-    /// The password as typed at login (relayed to peers, as the link login requires).
-    pub secret: String,
+    /// The password as typed at login, kept only while links are configured: the link login
+    /// (07 §12.2) carries it to peers. Empty otherwise.
+    pub secret: Secret,
     /// The client's source port as its own server saw it.
     pub src_port: u16,
     pub level: Level,
     pub speed: u8,
     pub port: u16,
-    pub client: Text,
+    pub client: NapText,
     pub email: String,
     pub ip: Ipv4Addr,
     pub connect_time: u64,
@@ -238,7 +265,7 @@ pub(crate) struct WhoWas {
     pub ip: Ipv4Addr,
     pub server: String,
     pub time: u64,
-    pub client: Text,
+    pub client: NapText,
 }
 
 /// Per-address bookkeeping.
@@ -251,6 +278,10 @@ pub(crate) struct IpState {
     pub accounts: usize,
     pub bad_logins: VecDeque<Instant>,
 }
+
+/// Link requests waiting for the accept loop; one more than this is dropped (the next
+/// housekeeping tick retries `auto_link` peers).
+pub(crate) const DIAL_QUEUE: usize = 64;
 
 /// A request to the accept loop to open an outgoing link.
 pub(crate) struct DialRequest {
@@ -265,20 +296,20 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 pub(crate) fn lossy(b: &[u8]) -> String {
-    Text::copy(b).to_string_lossy().into_owned()
+    NapText::copy(b).to_string_lossy().into_owned()
 }
 
 /// Build a frame from a payload builder.
-pub(crate) fn frame(ty: u16, out: Out) -> Frame {
-    Frame {
+pub(crate) fn frame(ty: u16, out: Out) -> NapFrame {
+    NapFrame {
         ty,
         payload: out.finish(),
     }
 }
 
 /// A `404` notice.
-pub(crate) fn notice(text: impl AsRef<[u8]>) -> Frame {
-    Frame {
+pub(crate) fn notice(text: impl AsRef<[u8]>) -> NapFrame {
+    NapFrame {
         ty: ty::NOTICE,
         payload: Bytes::copy_from_slice(text.as_ref()),
     }
@@ -327,8 +358,8 @@ pub(crate) struct Core {
     pub doomed: Vec<UserId>,
     pub doomed_links: Vec<LinkId>,
     pub events: broadcast::Sender<ServerEvent>,
-    pub metrics: Arc<Metrics>,
-    pub dial: mpsc::UnboundedSender<DialRequest>,
+    pub metrics: Arc<ServerMetrics>,
+    pub dial: mpsc::Sender<DialRequest>,
     pub listen_port: u16,
     pub shutting_down: bool,
     pub stop_requested: bool,
@@ -337,6 +368,12 @@ pub(crate) struct Core {
     pub dial_state: HashMap<String, Instant>,
     pub last_stats: Instant,
     pub last_expire: Instant,
+    /// The argon2 hash of the password in the frame being handled (`701`, `753`, `10200`),
+    /// computed by the connection task before it took the lock.
+    pub prehashed: Option<String>,
+    /// The result of checking the password of the link login being handled against the
+    /// account hash it was checked with, computed before the lock was taken.
+    pub link_verdict: Option<(String, bool)>,
 }
 
 impl Core {
@@ -344,8 +381,8 @@ impl Core {
         cfg: ServerConfig,
         store: Box<dyn UserStore>,
         events: broadcast::Sender<ServerEvent>,
-        metrics: Arc<Metrics>,
-        dial: mpsc::UnboundedSender<DialRequest>,
+        metrics: Arc<ServerMetrics>,
+        dial: mpsc::Sender<DialRequest>,
     ) -> Self {
         let index = FileIndex::new(IndexConfig {
             path_depth: cfg.index_path_depth,
@@ -393,6 +430,8 @@ impl Core {
             dial_state: HashMap::new(),
             last_stats: Instant::now(),
             last_expire: Instant::now(),
+            prehashed: None,
+            link_verdict: None,
         };
         core.create_predefined_channels();
         core
@@ -461,7 +500,7 @@ impl Core {
     // ---- sending ----
 
     /// Queue a frame for a local user; a user whose queue is full is scheduled for removal.
-    pub fn send(&mut self, id: UserId, f: Frame) {
+    pub fn send(&mut self, id: UserId, f: NapFrame) {
         let Some(c) = self.users.get(&id).and_then(|u| u.conn.as_ref()) else {
             return;
         };
@@ -482,11 +521,11 @@ impl Core {
     }
 
     pub fn send_empty(&mut self, id: UserId, ty: u16) {
-        self.send(id, Frame::empty(ty));
+        self.send(id, NapFrame::empty(ty));
     }
 
     /// Frames to every local user for which `pick` is true.
-    pub fn broadcast_local(&mut self, f: &Frame, mut pick: impl FnMut(&User) -> bool) {
+    pub fn broadcast_local(&mut self, f: &NapFrame, mut pick: impl FnMut(&User) -> bool) {
         let ids: Vec<UserId> = self
             .users
             .iter()
@@ -609,7 +648,7 @@ impl Core {
     /// Disconnect a local user: optional `316`, then removal.
     pub fn disconnect(&mut self, id: UserId, say_bye: bool) {
         if say_bye {
-            self.send(id, Frame::new(ty::DISCONNECT, Bytes::from_static(b"0")));
+            self.send(id, NapFrame::new(ty::DISCONNECT, Bytes::from_static(b"0")));
         }
         self.remove_user(id, true);
     }

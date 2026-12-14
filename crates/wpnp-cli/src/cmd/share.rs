@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use wpnp_net::listener::{ClassifyOptions, classify};
-use wpnp_net::secondary::{Disconnect, Event, Secondary};
+use wpnp_net::secondary::{Secondary, SecondaryDisconnect as Disconnect, SecondaryEvent as Event};
 use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::{
     DownloadEvent, TransferConfig, TransferEvent, TransferManager, UploadConfig, UploadEvent,
@@ -28,7 +28,7 @@ use crate::util::{clean, human_size, shutdown_signal, spawn_stdin, ts};
 /// A login to the primary, with the events of its session.
 struct Session {
     sec: Secondary,
-    events: mpsc::UnboundedReceiver<Event>,
+    events: mpsc::Receiver<Event>,
 }
 
 type Current = Arc<Mutex<Option<TransferManager>>>;
@@ -48,7 +48,7 @@ async fn login(
     port: u16,
     index: &ShareIndex,
     current: &Current,
-    transfers: &mpsc::UnboundedSender<TransferEvent>,
+    transfers: &mpsc::Sender<TransferEvent>,
 ) -> Result<Session> {
     let mut cfg = net::secondary_config(s, port)?;
     cfg.share = index.snapshot().index_entries();
@@ -61,22 +61,17 @@ async fn login(
     if let Some(slots) = a.slots {
         upload.slots = slots.max(1);
     }
-    let (mgr, mut tevents) = TransferManager::attach(
-        TransferConfig {
-            port,
-            upload,
-            rescan_interval: (!a.rescan.is_zero()).then_some(a.rescan),
-            ..TransferConfig::default()
-        },
-        &sec,
-        index.clone(),
-    );
+    let mut transfer = TransferConfig::default();
+    transfer.port = port;
+    transfer.upload = upload;
+    transfer.rescan_interval = (!a.rescan.is_zero()).then_some(a.rescan);
+    let (mgr, mut tevents) = TransferManager::attach(transfer, &sec, index.clone());
     let events = mgr.spawn_event_pump(events);
     let transfers = transfers.clone();
     tokio::spawn(async move {
         // Ends when the manager and its transfers are gone.
         while let Some(ev) = tevents.recv().await {
-            if transfers.send(ev).is_err() {
+            if transfers.send(ev).await.is_err() {
                 break;
             }
         }
@@ -136,6 +131,7 @@ fn lost_reason(ev: Option<&Event>) -> Option<String> {
             Disconnect::Shutdown => "the session was closed".to_owned(),
             Disconnect::PeerClosed => "the primary closed the connection".to_owned(),
             Disconnect::Error(e) => e.to_string(),
+            _ => "the session ended".to_owned(),
         }),
         Some(_) => None,
     }
@@ -165,7 +161,7 @@ pub async fn run(s: &Settings, a: ShareArgs) -> Result<()> {
         spawn_accept(listener, Arc::clone(&current));
     }
 
-    let (transfers, mut transfer_events) = mpsc::unbounded_channel();
+    let (transfers, mut transfer_events) = mpsc::channel(256);
     // The first login must work: a wrong address or no network is for the user to see.
     let first = login(s, &a, port, &index, &current, &transfers).await?;
     announce(&first.sec, total, port, "sharing");
@@ -276,11 +272,10 @@ pub fn build_index(
         // A cache that cannot be created only costs rehashing next time.
         let _ = std::fs::create_dir_all(dir);
     }
-    Ok(ShareIndex::new(ShareConfig {
-        roots,
-        cache_file,
-        include_hidden,
-    })?)
+    let mut config = ShareConfig::new(roots);
+    config.cache_file = cache_file;
+    config.include_hidden = include_hidden;
+    Ok(ShareIndex::new(config)?)
 }
 
 pub async fn scan(index: &ShareIndex) -> Result<()> {
@@ -302,7 +297,7 @@ pub async fn scan(index: &ShareIndex) -> Result<()> {
         "scanned {} file(s), {} hash(es) from cache, {} skipped",
         diff.added.len(),
         diff.cache_hits,
-        diff.skipped
+        diff.skipped_count()
     );
     Ok(())
 }
@@ -402,6 +397,7 @@ impl EventLog {
                     }
                     UploadEvent::Cancelled => "cancelled".to_owned(),
                     UploadEvent::Expired => "expired, nobody connected".to_owned(),
+                    _ => return,
                 };
                 println!("{t} upload #{id} {} {}: {what}", clean(user), clean(path));
             }
@@ -439,6 +435,7 @@ impl EventLog {
                         self.decile.remove(&(false, *id));
                         format!("failed: {e}")
                     }
+                    _ => return,
                 };
                 println!("{t} download #{id} {} {}: {what}", clean(user), clean(path));
             }
@@ -446,6 +443,9 @@ impl EventLog {
                 "{t} rescan: {} added, {} changed, {} removed, {} shared",
                 sum.added, sum.changed, sum.removed, sum.total
             ),
+            TransferEvent::Lagged { missed } => {
+                println!("{t} {missed} transfer event(s) were dropped (slow output)");
+            }
             _ => {}
         }
     }

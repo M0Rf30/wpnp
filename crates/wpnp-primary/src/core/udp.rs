@@ -6,18 +6,33 @@ use tokio::time::Instant;
 use tracing::{debug, trace};
 use wpnp_cipher::udp_token_valid;
 use wpnp_proto::Payload;
+use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::id::SEARCH_RESULT;
 use wpnp_proto::udp::link::{
     LinkChallenge, LinkConfirm, LinkConnect, LinkNoSlot, LinkProbe, MAX_NODES,
 };
 use wpnp_proto::udp::result::{ResultDatagram, to_search_result};
-use wpnp_proto::udp::{Token, UdpMessage};
+use wpnp_proto::udp::seed::MAX_UPLOAD_BYTES;
+use wpnp_proto::udp::{SeedAnswer, SeedQuery, SeedUpload, Token, UdpMessage};
 
 use super::Core;
-use crate::events::{Metrics, NodeEvent, SeedKind};
+use crate::events::{NodeEvent, NodeMetrics, SeedKind};
 use crate::index::MAX_RESULTS;
 use crate::table::{Filter, Touch};
+
+/// Smallest seed-query divisor a seed may set (04-primary §7.5).
+const MIN_SEED_DIVISOR: u32 = 1801;
+
+/// The divisor after a seed's `R` with `reply`: a reply below 1801 is ignored and the previous
+/// divisor stays (04-primary §7.5).
+fn next_divisor(current: u32, reply: u32) -> u32 {
+    if reply >= MIN_SEED_DIVISOR {
+        reply
+    } else {
+        current
+    }
+}
 
 /// Responder records kept at most (04-primary §7.2).
 const MAX_PENDING: usize = 4091;
@@ -63,7 +78,9 @@ impl Core {
                 };
                 self.on_probe(from, probe, true, now);
             }
-            UdpMessage::LegacyConfirm(c) | UdpMessage::LinkConfirm(c) => self.on_confirm(from, c, now),
+            UdpMessage::LegacyConfirm(c) | UdpMessage::LinkConfirm(c) => {
+                self.on_confirm(from, c, now);
+            }
             UdpMessage::LinkChallenge(b) => self.on_challenge(from, b),
             UdpMessage::LinkNoSlot(d) => self.on_no_slot(from, d, now),
             UdpMessage::LinkConnect(e) => self.on_connect_reply(from, e, now),
@@ -74,8 +91,8 @@ impl Core {
             UdpMessage::Whois(w) => self.on_whois(from, w, now),
             UdpMessage::Rename(r) => {
                 self.emit(NodeEvent::Renamed {
-                    old_name: super::lossy(r.old_name.0.as_bytes()),
-                    new_name: super::lossy(r.new_name.0.as_bytes()),
+                    old_name: r.old_name,
+                    new_name: r.new_name,
                     from,
                 });
             }
@@ -89,21 +106,70 @@ impl Core {
             // `'n'` channel query is not answered: it would be an unauthenticated reflector; channel
             // queries come as P-frames.
             UdpMessage::SeedQuery(_) => self.seed_datagram(from, SeedKind::Query),
-            UdpMessage::SeedAnswer(_) => self.seed_datagram(from, SeedKind::Answer),
+            UdpMessage::SeedAnswer(a) => {
+                self.seed_datagram(from, SeedKind::Answer);
+                self.on_seed_answer(from, &a, now);
+            }
             UdpMessage::SeedUpload(_) => self.seed_datagram(from, SeedKind::Upload),
-            UdpMessage::Heartbeat { .. }
-            | UdpMessage::NodeAddrs(_)
-            // `'2'` and `'4'` only answer a `'5'` this node never sends.
-            | UdpMessage::LegacyChallenge(_)
-            | UdpMessage::LegacyNodes(_)
-            | UdpMessage::Ping
-            | UdpMessage::Opaque(_) => {}
+            // Heartbeats, node address lists, `'2'`/`'4'` (they only answer a `'5'` this node never
+            // sends), pings, opaque datagrams and kinds added to the protocol crate later.
+            _ => {}
         }
     }
 
     fn seed_datagram(&self, from: SocketAddrV4, kind: SeedKind) {
-        Metrics::inc(&self.metrics().seed_in);
+        NodeMetrics::inc(&self.metrics().seed_in);
         self.emit(NodeEvent::SeedDatagram { from, kind });
+    }
+
+    // -- seed exchange (04-primary §7.5) --------------------------------------------------------
+
+    /// Maybe send a `'Q'` to one of the configured seeds: at most once per
+    /// [`Timers::seed_query`](crate::Timers::seed_query), and then only with probability
+    /// 1 / `seed_divisor` per tick.
+    fn tick_seeds(&mut self, now: Instant) {
+        let wait = self.env.cfg.timers.probe_reply;
+        self.seeds_out
+            .retain(|_, (_, sent)| now.saturating_duration_since(*sent) < wait);
+        if self.env.cfg.seeds.is_empty() || now < self.next_seed_query {
+            return;
+        }
+        if Self::rand_below(usize::try_from(self.seed_divisor).unwrap_or(usize::MAX)) != 0 {
+            return;
+        }
+        let seed = self.env.cfg.seeds[Self::rand_below(self.env.cfg.seeds.len())];
+        let token = Self::new_token();
+        self.seeds_out.insert(seed, (token, now));
+        self.next_seed_query = now + self.env.cfg.timers.seed_query;
+        self.send_udp(seed, &UdpMessage::SeedQuery(SeedQuery { token }));
+    }
+
+    /// The answer of a seed to our `'Q'`: it must come from the address asked, echo the token and
+    /// carry a valid second token, or it is dropped. `'R'` ends the exchange (its interval is the
+    /// new divisor when at least 1801); `'S'` is answered with a `'T'` carrying this node's list.
+    fn on_seed_answer(&mut self, from: SocketAddrV4, a: &SeedAnswer, now: Instant) {
+        let Some((token, _)) = self.seeds_out.get(&from) else {
+            return;
+        };
+        if *token != a.echo || !udp_token_valid(&a.token) {
+            return;
+        }
+        self.seeds_out.remove(&from);
+        if !a.wants_upload {
+            self.seed_divisor = next_divisor(self.seed_divisor, a.interval);
+            return;
+        }
+        let mut echo = [0u8; 12];
+        echo[..6].copy_from_slice(&a.echo);
+        echo[6..].copy_from_slice(&a.token);
+        let nodes = self.node_records(Filter::Any, MAX_UPLOAD_BYTES / NodeRecord::LEN, &[], now);
+        let count = nodes.len();
+        self.send_udp(from, &UdpMessage::SeedUpload(SeedUpload { echo, nodes }));
+        NodeMetrics::inc(&self.metrics().seeds_uploaded);
+        self.emit(NodeEvent::SeedUploaded {
+            seed: from,
+            nodes: count,
+        });
     }
 
     // -- initiator ----------------------------------------------------------------------------
@@ -321,6 +387,7 @@ impl Core {
     }
 
     pub(super) fn tick_udp(&mut self, now: Instant) {
+        self.tick_seeds(now);
         let t = &self.env.cfg.timers;
         self.probes_out.retain(|_, p| {
             let age = now.saturating_duration_since(p.started);
@@ -356,9 +423,9 @@ impl Core {
             return;
         }
         seen.0 += 1;
-        let payload = to_search_result(raw, search_id, *from.ip(), from.port());
+        let payload = to_search_result(raw, search_id, from);
         if self.send_frame(session, Frame::new(SEARCH_RESULT, payload)) {
-            Metrics::inc(&self.metrics().results_delivered);
+            NodeMetrics::inc(&self.metrics().results_delivered);
             self.emit(NodeEvent::ResultDelivered {
                 secondary: self.session_name(session),
                 search_id,
@@ -375,5 +442,18 @@ impl Core {
                 r
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod divisor_tests {
+    use super::next_divisor;
+
+    #[test]
+    fn a_small_reply_keeps_the_previous_divisor() {
+        assert_eq!(next_divisor(36_000, 1800), 36_000);
+        assert_eq!(next_divisor(5000, 0), 5000);
+        assert_eq!(next_divisor(36_000, 1801), 1801);
+        assert_eq!(next_divisor(1801, 90_000), 90_000);
     }
 }

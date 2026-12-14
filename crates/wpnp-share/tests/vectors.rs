@@ -91,3 +91,32 @@ fn hash_of_a_file_that_shrank_is_an_error_not_a_wrong_hash() {
     std::fs::write(&p, generate(1000)).unwrap();
     assert!(hash_file(&p, 5000).is_err());
 }
+
+#[test]
+fn hashing_stops_when_cancelled() {
+    use std::sync::atomic::AtomicBool;
+    let data = generate(656_360);
+    let stop = AtomicBool::new(true);
+    let err =
+        wpnp_share::hash::hash_reader_until(&mut Cursor::new(&data), 656_360, &stop).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    let go = AtomicBool::new(false);
+    assert_eq!(
+        wpnp_share::hash::hash_reader_until(&mut Cursor::new(&data), 656_360, &go).unwrap(),
+        hash_reader(&mut Cursor::new(&data), 656_360).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn async_file_hash_equals_the_blocking_one() {
+    let data = generate(300_000);
+    let mut p = std::env::temp_dir();
+    p.push(format!("wpnp-share-asynchash-{}", std::process::id()));
+    std::fs::write(&p, &data).unwrap();
+    let a = wpnp_share::hash::file_hash(&p, data.len() as u64)
+        .await
+        .unwrap();
+    let b = hash_file(&p, data.len() as u64).unwrap();
+    let _ = std::fs::remove_file(&p);
+    assert_eq!(a, b);
+}

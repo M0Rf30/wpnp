@@ -1,7 +1,7 @@
 //! Behaviour not covered by captured vectors: framing edge cases, limits, search model, name rules,
 //! metadata blocks, blocklist parsing.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use bytes::{Bytes, BytesMut};
 use wpnp_proto::cache::{BlockRange, Blocklist, CacheSession, NodeRecord};
@@ -11,8 +11,9 @@ use wpnp_proto::search::{
 };
 use wpnp_proto::secondary::{
     BrowseDone, BrowseEntry, IndexAddFile, IndexAddFolder, IndexFolderFile, IndexRemoveFile,
-    KeywordSearch, Login, PrimaryMessage, SearchResult, SecondaryMessage, SetQueueStatus,
+    KeywordSearch, Login, SearchResult, SecondaryWhoisReply, SetQueueStatus,
 };
+use wpnp_proto::session::{FromPrimary, ToPrimary};
 use wpnp_proto::types::{
     FileHash, FileInfo, LineType, MediaInfo, PeerId, QueueStatus, RawString, SharedFile, UserName,
 };
@@ -65,14 +66,20 @@ fn frame_length_limit() {
     let mut b = BytesMut::new();
     assert!(matches!(
         too_big.encode(&mut b),
-        Err(Error::PayloadTooLong { len: 4000 })
+        Err(Error::PayloadTooLong {
+            len: 4000,
+            max: 3999
+        })
     ));
     assert!(b.is_empty());
 
     let mut hdr = BytesMut::from(&[0x01, 0x00, 0xA0, 0x0F][..]);
     assert!(matches!(
         Frame::decode(&mut hdr),
-        Err(Error::FrameTooLong { len: 4000 })
+        Err(Error::FrameTooLong {
+            len: 4000,
+            max: 3999
+        })
     ));
 }
 
@@ -92,22 +99,22 @@ fn codec_roundtrip() {
 
 #[test]
 fn unknown_ids_are_passed_through() {
-    let f = Frame::new(0x1F41, Bytes::from_static(b"\x01\x02"));
-    let m = SecondaryMessage::from_frame(&f).unwrap();
-    assert!(matches!(&m, SecondaryMessage::Unknown(u) if *u == f));
+    let f = Frame::new(0x1F40, Bytes::from_static(b"\x01\x02"));
+    let m = ToPrimary::from_frame(&f).unwrap();
+    assert!(matches!(&m, ToPrimary::Unknown(u) if *u == f));
     assert_eq!(m.to_frame().unwrap(), f);
-    let m = PrimaryMessage::from_frame(&f).unwrap();
-    assert!(matches!(&m, PrimaryMessage::Unknown(u) if *u == f));
+    let m = FromPrimary::from_frame(&f).unwrap();
+    assert!(matches!(&m, FromPrimary::Unknown(u) if *u == f));
     // A secondary-only ID is unknown to the P→S dispatcher.
-    let login = SecondaryMessage::Login(Login {
+    let login = ToPrimary::Login(Login {
         name: rs("Abc123"),
         line_type: LineType::Dsl,
         port: 6699,
     });
     let fr = login.to_frame().unwrap();
     assert!(matches!(
-        PrimaryMessage::from_frame(&fr).unwrap(),
-        PrimaryMessage::Unknown(_)
+        FromPrimary::from_frame(&fr).unwrap(),
+        FromPrimary::Unknown(_)
     ));
 }
 
@@ -181,10 +188,11 @@ fn queue_status_limits_and_helpers() {
 }
 
 #[test]
-fn keepalive_must_be_empty() {
+fn keepalive_ignores_its_payload() {
     use wpnp_proto::secondary::Keepalive;
     assert!(Keepalive::decode(&[]).is_ok());
-    assert!(Keepalive::decode(&[0]).is_err());
+    assert!(Keepalive::decode(&[0, 1]).is_ok());
+    assert!(Keepalive.to_bytes().unwrap().is_empty());
 }
 
 #[test]
@@ -241,12 +249,15 @@ fn user_name_assignment_rules() {
 
 #[test]
 fn peer_id_encoding() {
-    let id = PeerId::new(Ipv4Addr::new(173, 25, 117, 74), 0xB170);
+    let id = PeerId::new(SocketAddrV4::new(Ipv4Addr::new(173, 25, 117, 74), 0xB170));
     assert_eq!(id.as_bytes(), b"WinMX 4a7519adb170");
-    assert_eq!(id.addr(), Some((Ipv4Addr::new(173, 25, 117, 74), 0xB170)));
+    assert_eq!(
+        id.addr(),
+        Some(SocketAddrV4::new(Ipv4Addr::new(173, 25, 117, 74), 0xB170))
+    );
     // Default UDP port 6257 prints as 1871.
     assert_eq!(
-        PeerId::new(Ipv4Addr::new(1, 2, 3, 4), 6257).as_bytes(),
+        PeerId::new(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6257)).as_bytes(),
         b"WinMX 040302011871"
     );
     assert_eq!(PeerId(rs("garbage")).addr(), None);
@@ -259,7 +270,7 @@ fn line_type_values() {
         assert_eq!(LineType::from_u8(v).to_u8(), v);
     }
     assert_eq!(LineType::from_u8(8).label(), Some("DSL"));
-    assert_eq!(LineType::from_u8(11), LineType::Other(11));
+    assert!(matches!(LineType::from_u8(11), LineType::Other(u) if u.get() == 11));
     assert_eq!(LineType::from_u16(300), LineType::Unknown);
 }
 
@@ -271,8 +282,8 @@ fn media_code_roundtrip_and_layout() {
         assert_eq!(MediaCode::from_u8(v).to_u8(), v, "code {v}");
     }
     assert_eq!(MediaCode::from_u8(3), MediaCode::Video);
-    assert_eq!(MediaCode::from_u8(7), MediaCode::Other(7));
-    assert_eq!(MediaCode::from_u8(144), MediaCode::Other(144));
+    assert!(matches!(MediaCode::from_u8(7), MediaCode::Other(u) if u.get() == 7));
+    assert!(matches!(MediaCode::from_u8(144), MediaCode::Other(u) if u.get() == 144));
     // Spot checks of the three bitrate groups.
     let f = |format, cmp, kbps| MediaCode::Bitrate(BitrateFilter::new(format, cmp, kbps).unwrap());
     assert_eq!(f(BitrateFormat::Mp3, BitrateCmp::AtLeast, 32).to_u8(), 13);
@@ -318,7 +329,7 @@ fn media_code_matching() {
         BitrateFilter::new(BitrateFormat::Mp3OrOgg, BitrateCmp::AtMost, 96).unwrap(),
     );
     assert!(le96.matches(b"a.ogg", 64) && le96.matches(mp3, 96) && !le96.matches(mp3, 128));
-    assert!(!MediaCode::Other(9).matches(mp3, 128));
+    assert!(!MediaCode::from_u8(9).matches(mp3, 128));
 }
 
 #[test]
@@ -424,18 +435,17 @@ fn search_result_with_metadata_block() {
         frequency: 44100,
         duration: 215,
     };
-    let r = SearchResult {
-        search_id: 9,
-        primary_ip: Ipv4Addr::new(1, 2, 3, 4),
-        primary_udp_port: 6257,
-        relay_tag: [1, 2, 3, 4, 5],
-        file: sample_file(Some(media)),
-        line_type: LineType::Dsl,
-        line_flags: 0x10,
-        owner_ip: Ipv4Addr::new(5, 6, 7, 8),
-        user: UserName(rs("u123_5")),
-        queue_status: QueueStatus::available(1, 1),
-    };
+    let mut r = SearchResult::new(
+        9,
+        SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6257),
+        sample_file(Some(media)),
+        Ipv4Addr::new(5, 6, 7, 8),
+        UserName(rs("u123_5")),
+        QueueStatus::available(1, 1),
+    );
+    r.relay_tag = [1, 2, 3, 4, 5];
+    r.line_type = LineType::Dsl;
+    r.line_flags = 0x10;
     let b = r.to_bytes().unwrap();
     // meta length 11, tag 'M', bitrate, frequency, duration (little-endian).
     let at = b
@@ -569,7 +579,7 @@ fn to_frame_rejects_oversized_payload() {
             },
         })
         .collect();
-    let m = SecondaryMessage::IndexAddFolder(IndexAddFolder {
+    let m = ToPrimary::IndexAddFolder(IndexAddFolder {
         folder: rs("F"),
         files,
     });
@@ -584,24 +594,17 @@ fn node_record_layout_and_helpers() {
     let r = NodeRecord::from_bytes(&bytes);
     assert_eq!(r.ip, Ipv4Addr::new(10, 1, 2, 3));
     assert_eq!((r.udp_port, r.tcp_port, r.age_s), (6257, 6699, 0x1234));
-    assert_eq!(r.clamped().c1, NodeRecord::COUNTER_MAX);
+    assert_eq!(r.clamped().spare_primary, NodeRecord::SPARE_MAX);
     assert_eq!(r.to_array(), bytes);
     assert!(r.is_usable());
-    assert!(
-        !NodeRecord {
-            tcp_port: 65535,
-            ..r
-        }
-        .is_usable()
-    );
-    assert!(
-        !NodeRecord {
-            ip: Ipv4Addr::UNSPECIFIED,
-            ..r
-        }
-        .is_usable()
-    );
-    assert!(!NodeRecord { udp_port: 0, ..r }.is_usable());
+    let with = |f: fn(&mut NodeRecord)| {
+        let mut x = r;
+        f(&mut x);
+        x
+    };
+    assert!(!with(|x| x.tcp_port = 65535).is_usable());
+    assert!(!with(|x| x.ip = Ipv4Addr::UNSPECIFIED).is_usable());
+    assert!(!with(|x| x.udp_port = 0).is_usable());
     assert!(NodeRecord::decode(&bytes[..11]).is_err());
     // A trailing partial record is ignored in lists.
     let mut two = bytes.to_vec();
@@ -659,16 +662,16 @@ fn blocklist_extremes() {
 
 #[test]
 fn whois_messages_ignore_trailing_bytes() {
-    use wpnp_proto::secondary::{Whois, WhoisReply};
+    use wpnp_proto::secondary::Whois;
     let whois = Whois {
-        peer: PeerId::new(Ipv4Addr::new(1, 2, 3, 4), 6257),
+        peer: PeerId::new(SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 6257)),
         user: UserName(rs("alice123_10001")),
     };
     let mut bytes = whois.to_bytes().unwrap().to_vec();
     bytes.extend_from_slice(&[0, 9, 9]);
     assert_eq!(Whois::decode(&bytes).unwrap(), whois);
 
-    let reply = WhoisReply {
+    let reply = SecondaryWhoisReply {
         peer: whois.peer.clone(),
         user: whois.user.clone(),
         line_type: LineType::from_u8(6),
@@ -678,5 +681,5 @@ fn whois_messages_ignore_trailing_bytes() {
     };
     let mut bytes = reply.to_bytes().unwrap().to_vec();
     bytes.extend_from_slice(b"extra");
-    assert_eq!(WhoisReply::decode(&bytes).unwrap(), reply);
+    assert_eq!(SecondaryWhoisReply::decode(&bytes).unwrap(), reply);
 }

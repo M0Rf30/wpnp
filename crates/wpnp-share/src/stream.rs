@@ -58,12 +58,29 @@ pub enum LineError {
 
 /// Read bytes until `parse` accepts them. The acceptor does one read after the keyword, so a
 /// complete line normally arrives at once; a line that stops early (`Truncated`) is completed by
-/// further reads, up to 2048 bytes and the given time limit.
+/// further reads, up to 2048 bytes and the given time limit. Bytes that arrive after the line
+/// are dropped; see [`read_line_prefix`] to keep them.
 pub async fn read_line<S, T>(
     stream: &mut S,
     limit: Duration,
     parse: impl Fn(&[u8]) -> wpnp_proto::Result<T>,
 ) -> Result<T, LineError>
+where
+    S: AsyncRead + Unpin,
+{
+    read_line_prefix(stream, limit, |b| parse(b).map(|v| (v, b.len())))
+        .await
+        .map(|(v, _)| v)
+}
+
+/// [`read_line`] for a parser that reports how many bytes the line took: what was read beyond
+/// that (the start of what follows the line, in the same read) is returned with the value, in
+/// order, for the caller to process before it reads from the stream again.
+pub async fn read_line_prefix<S, T>(
+    stream: &mut S,
+    limit: Duration,
+    parse: impl Fn(&[u8]) -> wpnp_proto::Result<(T, usize)>,
+) -> Result<(T, Vec<u8>), LineError>
 where
     S: AsyncRead + Unpin,
 {
@@ -74,7 +91,7 @@ where
             let n = stream.read(&mut buf[len..]).await.map_err(LineError::Io)?;
             len += n;
             match parse(&buf[..len]) {
-                Ok(v) => return Ok(v),
+                Ok((v, used)) => return Ok((v, buf[used.min(len)..len].to_vec())),
                 Err(wpnp_proto::Error::Truncated { .. }) if n != 0 && len < buf.len() => {}
                 Err(_) => return Err(LineError::Invalid),
             }

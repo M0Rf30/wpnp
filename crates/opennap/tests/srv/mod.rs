@@ -6,12 +6,12 @@
     clippy::assigning_clones
 )]
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use opennap::proto::{Frame, NapCodec, ty};
+use opennap::proto::{NapCodec, NapFrame, ty};
 use opennap::server::{MemoryStore, Server, ServerConfig};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -23,7 +23,7 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 pub fn cfg(name: &str) -> ServerConfig {
     let mut c = ServerConfig::default();
     c.name = name.to_owned();
-    c.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    c.bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     c.max_clones = 50;
     c.login_timeout = Duration::from_secs(5);
     c.login_interval = Duration::ZERO;
@@ -35,7 +35,7 @@ pub fn cfg(name: &str) -> ServerConfig {
 pub async fn start_with(tweak: impl FnOnce(&mut ServerConfig)) -> Server {
     let mut c = cfg("nsrv.nap");
     tweak(&mut c);
-    Server::start(c, Box::new(MemoryStore::new(0)))
+    Server::start(c, MemoryStore::new(0))
         .await
         .expect("server starts")
 }
@@ -51,7 +51,7 @@ pub struct Raw {
 }
 
 impl Raw {
-    pub async fn connect(addr: SocketAddr) -> Self {
+    pub async fn connect(addr: SocketAddrV4) -> Self {
         let s = TcpStream::connect(addr).await.expect("connect");
         Self {
             io: Framed::new(s, NapCodec::default()),
@@ -61,7 +61,10 @@ impl Raw {
 
     pub async fn send(&mut self, ty: u16, payload: &str) {
         self.io
-            .send(Frame::new(ty, Bytes::copy_from_slice(payload.as_bytes())))
+            .send(NapFrame::new(
+                ty,
+                Bytes::copy_from_slice(payload.as_bytes()),
+            ))
             .await
             .expect("send");
     }
@@ -179,12 +182,12 @@ impl Raw {
     }
 
     /// Log in as `nick` (registering it on the fly) with a WinMX-style client string.
-    pub async fn login(addr: SocketAddr, nick: &str) -> Self {
+    pub async fn login(addr: SocketAddrV4, nick: &str) -> Self {
         Self::login_with(addr, nick, "pw", 6699, 8).await
     }
 
     pub async fn login_with(
-        addr: SocketAddr,
+        addr: SocketAddrV4,
         nick: &str,
         pass: &str,
         port: u16,
@@ -203,7 +206,7 @@ impl Raw {
     }
 
     /// Log in and expect an error text back instead.
-    pub async fn login_fail(addr: SocketAddr, payload: &str) -> String {
+    pub async fn login_fail(addr: SocketAddrV4, payload: &str) -> String {
         let mut c = Self::connect(addr).await;
         c.send(ty::LOGIN, payload).await;
         let (t, p) = c.next().await;

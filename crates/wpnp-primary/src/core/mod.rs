@@ -19,6 +19,7 @@ use bytes::Bytes;
 use rand::RngExt;
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, interval};
 use tracing::{debug, trace};
 use wpnp_cipher::{udp_encode, udp_token_generate};
@@ -27,15 +28,19 @@ use wpnp_proto::cache::{Blocklist, NodeRecord};
 use wpnp_proto::chat::ChannelAnnouncer;
 use wpnp_proto::frame::Frame;
 use wpnp_proto::plink::{self, PFrame, PHeader};
-use wpnp_proto::secondary::PrimaryMessage as ToSecondary;
-use wpnp_proto::types::{QueueStatus, UserName};
+use wpnp_proto::session::FromPrimary as ToSecondary;
 use wpnp_proto::udp::{Token, UdpMessage};
 
 use crate::config::{NodeConfig, SlotLimits, Tuning};
-use crate::events::{LinkInfo, Metrics, NodeEvent, NodeStatus, SecondaryInfo};
+use crate::events::{LinkInfo, NodeEvent, NodeMetrics, NodeStatus, SecondaryInfo};
 use crate::queue::LinkQueue;
 use crate::session::WindowCounter;
 use crate::table::{Filter, NodeTable};
+
+/// How often the node-table snapshot for `NodeHandle::node_source` is refreshed.
+const NODE_SNAPSHOT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Most records of that snapshot.
+const NODE_SNAPSHOT_MAX: usize = 512;
 
 /// Equal consecutive `D`/`E` reports needed to adopt an own address (§3.4).
 const OWN_IP_REPORTS: u8 = 3;
@@ -47,11 +52,6 @@ pub(crate) fn adoptable(ip: Ipv4Addr, allow_private: bool) -> bool {
         return false;
     }
     allow_private || !(ip.is_private() || ip.is_loopback() || ip.is_link_local())
-}
-
-/// A name or text from the wire, for events and logs.
-pub(crate) fn lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 pub(crate) type LinkId = u64;
@@ -71,6 +71,8 @@ pub(crate) enum Msg {
     AdmitSession {
         peer: SocketAddrV4,
         out: mpsc::Sender<Frame>,
+        /// The node's own user (in-process connection).
+        local: bool,
         reply: oneshot::Sender<Admission>,
     },
     /// The handshake of a link finished.
@@ -120,7 +122,9 @@ pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<NodeEvent>,
     pub(crate) status: watch::Sender<NodeStatus>,
     pub(crate) tuning: watch::Sender<Tuning>,
-    pub(crate) metrics: Arc<Metrics>,
+    /// Snapshot of the node table for [`NodeHandle::node_source`](crate::NodeHandle::node_source).
+    pub(crate) nodes: watch::Sender<Arc<Vec<NodeRecord>>>,
+    pub(crate) metrics: Arc<NodeMetrics>,
 }
 
 /// Static facts of the node.
@@ -136,12 +140,6 @@ pub(crate) struct Env {
     pub(crate) blocklist: Option<watch::Receiver<Arc<Blocklist>>>,
 }
 
-/// The node's own user (04-primary §12).
-pub(crate) struct OwnUser {
-    pub(crate) name: UserName,
-    pub(crate) since: Instant,
-}
-
 pub(crate) struct Core {
     pub(crate) env: Env,
     pub(crate) rx: mpsc::Receiver<Msg>,
@@ -155,7 +153,6 @@ pub(crate) struct Core {
     pub(crate) own_ip_fixed: bool,
     /// The address `D`/`E` replies reported last and how many times in a row (§3.4).
     pub(crate) own_ip_reports: Option<(Ipv4Addr, u8)>,
-    pub(crate) own_user: OwnUser,
     pub(crate) table: NodeTable,
     pub(crate) counter: u32,
     pub(crate) next_id: u64,
@@ -170,6 +167,13 @@ pub(crate) struct Core {
     pub(crate) next_purge: Instant,
     pub(crate) next_fetch: Instant,
     pub(crate) fetching: bool,
+    pub(crate) next_snapshot: Instant,
+    /// Outgoing seed queries awaiting an answer: the token sent and when.
+    pub(crate) seeds_out: HashMap<SocketAddrV4, (Token, Instant)>,
+    pub(crate) next_seed_query: Instant,
+    pub(crate) seed_divisor: u32,
+    /// Background tasks the core started (link connects, cache fetches); they end with it.
+    pub(crate) tasks: JoinSet<()>,
 
     pub(crate) sessions: HashMap<SessionId, sessions::Session>,
     pub(crate) by_name: HashMap<Vec<u8>, SessionId>,
@@ -210,26 +214,16 @@ impl Core {
             .cfg
             .advertised_ip
             .or(env.bound_ip.filter(|ip| adoptable(*ip, allow_private)));
-        let id = rand::rng().random_range(10_000..65_000u16);
-        let name = {
-            let base = wpnp_proto::types::RawString::new(
-                env.cfg
-                    .name
-                    .as_bytes()
-                    .iter()
-                    .copied()
-                    .filter(|&b| b != 0)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap_or(wpnp_proto::types::RawString::EMPTY);
-            UserName::assign(&base, id, |lo, hi| rand::rng().random_range(lo..=hi))
-        };
         Self {
-            own_user: OwnUser { name, since: now },
+            seeds_out: HashMap::new(),
+            next_seed_query: now,
+            seed_divisor: env.cfg.seed_divisor.max(1),
+            tasks: JoinSet::new(),
             table: NodeTable::new(t.node_ttl, env.cfg.max_table_entries),
             next_z: now + t.z_frame,
             next_purge: now + t.purge,
             next_fetch: now,
+            next_snapshot: now,
             env,
             rx,
             tx,
@@ -274,6 +268,7 @@ impl Core {
         for rec in self.env.cfg.peers.clone() {
             self.add_peer(rec);
         }
+        self.publish_status(Instant::now());
         loop {
             tokio::select! {
                 msg = self.rx.recv() => match msg {
@@ -298,11 +293,16 @@ impl Core {
                 };
                 let _ = reply.send(a);
             }
-            Msg::AdmitSession { peer, out, reply } => {
-                let a = if self.blocked(*peer.ip()) {
+            Msg::AdmitSession {
+                peer,
+                out,
+                local,
+                reply,
+            } => {
+                let a = if !local && self.blocked(*peer.ip()) {
                     Admission::Refuse
                 } else {
-                    self.admit_session(peer, out, now)
+                    self.admit_session(peer, out, local, now)
                 };
                 let _ = reply.send(a);
             }
@@ -344,19 +344,8 @@ impl Core {
                 let _ = reply.send(v);
             }
             Query::Nodes(max, reply) => {
-                let mut v: Vec<NodeRecord> = self
-                    .table
-                    .entries(now)
-                    .map(|e| NodeRecord {
-                        ip: e.ip,
-                        udp_port: e.udp_port,
-                        tcp_port: e.tcp_port,
-                        c1: e.spare_primary,
-                        c2: e.spare_secondary,
-                        age_s: u16::try_from(now.saturating_duration_since(e.touched).as_secs())
-                            .unwrap_or(u16::MAX),
-                    })
-                    .collect();
+                let mut v: Vec<NodeRecord> =
+                    self.table.entries(now).map(|e| e.record(now)).collect();
                 v.sort_by_key(|r| r.ip);
                 v.truncate(max);
                 let _ = reply.send(v);
@@ -381,6 +370,7 @@ impl Core {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        while self.tasks.try_join_next().is_some() {}
         self.tick_links(now);
         self.tick_sessions(now);
         self.tick_udp(now);
@@ -388,6 +378,7 @@ impl Core {
         self.tick_transfer(now);
         self.tick_periodic(now);
         self.tick_maintenance(now);
+        self.publish_nodes(now);
         self.publish_status(now);
     }
 
@@ -434,7 +425,7 @@ impl Core {
         let _ = self.shared.events.send(event);
     }
 
-    pub(crate) fn metrics(&self) -> &Metrics {
+    pub(crate) fn metrics(&self) -> &NodeMetrics {
         &self.shared.metrics
     }
 
@@ -477,10 +468,10 @@ impl Core {
     }
 
     pub(crate) fn own_peer_id(&self) -> wpnp_proto::types::PeerId {
-        wpnp_proto::types::PeerId::new(
+        wpnp_proto::types::PeerId::new(SocketAddrV4::new(
             self.own_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
             self.env.udp_port,
-        )
+        ))
     }
 
     pub(crate) fn new_token() -> Token {
@@ -505,7 +496,7 @@ impl Core {
             return;
         };
         match self.udp.try_send_to(&buf, SocketAddr::V4(to)) {
-            Ok(_) => Metrics::inc(&self.metrics().udp_out),
+            Ok(_) => NodeMetrics::inc(&self.metrics().udp_out),
             Err(e) => debug!(%to, error = %e, "udp send failed"),
         }
     }
@@ -546,20 +537,6 @@ impl Core {
         }
     }
 
-    pub(crate) fn send_transfer_msg(
-        &mut self,
-        id: SessionId,
-        msg: &wpnp_proto::transfer::PrimaryMessage,
-    ) -> bool {
-        match msg.to_frame() {
-            Ok(f) => self.send_frame(id, f),
-            Err(e) => {
-                debug!(error = %e, "transfer message not encodable");
-                false
-            }
-        }
-    }
-
     // -- P-frame creation -----------------------------------------------------------------------
 
     /// The next sequence number for a frame this node creates.
@@ -574,14 +551,11 @@ impl Core {
     pub(crate) fn frame_with(&self, sequence: u32, payload: impl Into<Bytes>) -> Option<PFrame> {
         let origin = self.own_ip?;
         Some(PFrame::new(
-            PHeader {
-                origin,
-                udp_port: self.env.udp_port,
-                tcp_port: self.env.tcp_port,
-                sequence,
-                hop: 0,
-                spare_primary: self.spare_primary(),
-                spare_secondary: self.spare_secondary(),
+            {
+                let mut h = PHeader::new(origin, self.env.udp_port, self.env.tcp_port, sequence);
+                h.spare_primary = self.spare_primary();
+                h.spare_secondary = self.spare_secondary();
+                h
             },
             payload,
         ))
@@ -629,6 +603,16 @@ impl Core {
         });
     }
 
+    /// Refresh the node-table snapshot read by `node_source` (every [`NODE_SNAPSHOT`]).
+    fn publish_nodes(&mut self, now: Instant) {
+        if now < self.next_snapshot {
+            return;
+        }
+        self.next_snapshot = now + NODE_SNAPSHOT;
+        let records = self.node_records(Filter::Any, NODE_SNAPSHOT_MAX, &[], now);
+        self.shared.nodes.send_replace(Arc::new(records));
+    }
+
     pub(crate) fn publish_status(&mut self, now: Instant) {
         let links: Vec<Ipv4Addr> = {
             let mut v: Vec<Ipv4Addr> = self
@@ -645,6 +629,8 @@ impl Core {
             secondaries: self.sessions.values().filter(|s| s.login.is_some()).count(),
             known_nodes: self.table.len(now),
             own_ip: self.own_ip,
+            spare_primary: self.spare_primary(),
+            spare_secondary: self.spare_secondary(),
         };
         self.shared.status.send_if_modified(|s| {
             if *s == status {
@@ -667,9 +653,14 @@ impl Core {
         self.table
             .records(filter, max, exclude, now, Self::rand_below)
     }
+}
 
-    /// The default queue status of the own user.
-    pub(crate) fn own_status() -> QueueStatus {
-        QueueStatus::available(1, 1)
+impl Drop for Core {
+    /// Dropping the core (the node's task was aborted or panicked) must not leave link writer
+    /// tasks parked on their queues.
+    fn drop(&mut self) {
+        for l in self.links.values() {
+            l.queue.close();
+        }
     }
 }

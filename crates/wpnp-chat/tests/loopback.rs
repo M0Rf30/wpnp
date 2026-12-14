@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use common::{client_cfg, join, raw, recv, start_host, system, text, until, user};
-use wpnp_chat::{Client, Error, Event, HostEvent, RejectReason};
+use wpnp_chat::{ChatClient, ChatEvent, Error, HostEvent, RejectReason};
 use wpnp_proto::chat::ChannelAnnouncer;
 use wpnp_proto::chat::InfoUpdate;
 use wpnp_proto::types::LineType;
@@ -25,33 +25,33 @@ async fn join_sequence_user_list_and_topic() {
 
     // Topic, MOTD, then the own join, which completes connect().
     assert!(
-        matches!(recv(&mut aev).await, Event::Topic(t) if t.as_bytes() == b"Welcome to the lobby")
+        matches!(recv(&mut aev).await, ChatEvent::Topic(t) if t.as_bytes() == b"Welcome to the lobby")
     );
-    assert!(matches!(recv(&mut aev).await, Event::Motd(t) if t.as_bytes() == b"Be nice"));
+    assert!(matches!(recv(&mut aev).await, ChatEvent::Motd(t) if t.as_bytes() == b"Be nice"));
     assert!(
-        matches!(recv(&mut aev).await, Event::UserJoined { entry, .. } if entry.name == user(ALICE))
+        matches!(recv(&mut aev).await, ChatEvent::UserJoined { entry, .. } if entry.name == user(ALICE))
     );
-    assert!(matches!(recv(&mut aev).await, Event::Joined));
+    assert!(matches!(recv(&mut aev).await, ChatEvent::Joined));
     assert_eq!(alice.topic().unwrap().as_bytes(), b"Welcome to the lobby");
 
     let (bob, mut bev) = join(&channel, BOB).await;
-    assert!(matches!(recv(&mut bev).await, Event::Topic(_)));
+    assert!(matches!(recv(&mut bev).await, ChatEvent::Topic(_)));
     // The user list: alice already there, then bob's own join.
     let listed = until(&mut bev, |e| match e {
-        Event::UserListed(u) => Some(u.name.clone()),
+        ChatEvent::UserListed(u) => Some(u.name.clone()),
         _ => None,
     })
     .await;
     assert_eq!(listed, user(ALICE));
-    assert!(matches!(recv(&mut bev).await, Event::Motd(_)));
+    assert!(matches!(recv(&mut bev).await, ChatEvent::Motd(_)));
     assert!(
-        matches!(recv(&mut bev).await, Event::UserJoined { entry, .. } if entry.name == user(BOB))
+        matches!(recv(&mut bev).await, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB))
     );
-    assert!(matches!(recv(&mut bev).await, Event::Joined));
+    assert!(matches!(recv(&mut bev).await, ChatEvent::Joined));
 
     // Alice is told about bob.
     let joined = until(&mut aev, |e| match e {
-        Event::UserJoined { entry, .. } if entry.name == user(BOB) => Some(entry.clone()),
+        ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB) => Some(entry.clone()),
         _ => None,
     })
     .await;
@@ -67,7 +67,7 @@ async fn text_action_rename_part() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (bob, mut bev) = join(&channel, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
 
@@ -82,7 +82,7 @@ async fn text_action_rename_part() {
     bob.send_text("/me waves").unwrap();
     for ev in [&mut aev, &mut bev] {
         let (name, what) = until(ev, |e| match e {
-            Event::Action { name, text } => Some((name.to_string(), text.to_string())),
+            ChatEvent::Action { name, text } => Some((name.to_string(), text.to_string())),
             _ => None,
         })
         .await;
@@ -100,7 +100,7 @@ async fn text_action_rename_part() {
     })
     .unwrap();
     let (old, new) = until(&mut aev, |e| match e {
-        Event::UserUpdated { old, new } => Some((old.clone(), new.clone())),
+        ChatEvent::UserUpdated { old, new } => Some((old.clone(), new.clone())),
         _ => None,
     })
     .await;
@@ -116,7 +116,7 @@ async fn text_action_rename_part() {
     // Part.
     bob.shutdown().await;
     let left = until(&mut aev, |e| match e {
-        Event::UserLeft(k) => Some(k.name.clone()),
+        ChatEvent::UserLeft(k) => Some(k.name.clone()),
         _ => None,
     })
     .await;
@@ -130,7 +130,7 @@ async fn topic_change_needs_operator() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (bob, mut bev) = join(&channel, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
 
@@ -142,7 +142,7 @@ async fn topic_change_needs_operator() {
     // Alice is raised above the op level: everybody sees the flag change (0x74).
     assert!(host.set_level(ALICE.as_bytes(), 150));
     let upd = until(&mut bev, |e| match e {
-        Event::UserUpdated { new, .. } if new.name == user(ALICE) => Some(new.clone()),
+        ChatEvent::UserUpdated { new, .. } if new.name == user(ALICE) => Some(new.clone()),
         _ => None,
     })
     .await;
@@ -151,7 +151,7 @@ async fn topic_change_needs_operator() {
     alice.send_text("/topic Operators rule").unwrap();
     for ev in [&mut aev, &mut bev] {
         let t = until(ev, |e| match e {
-            Event::Topic(t) => Some(t.clone()),
+            ChatEvent::Topic(t) => Some(t.clone()),
             _ => None,
         })
         .await;
@@ -162,14 +162,14 @@ async fn topic_change_needs_operator() {
     // more (06-chat §5.6); lines of everybody else do not.
     alice.send_text("hi").unwrap();
     let flag = until(&mut bev, |e| match e {
-        Event::Chat { flag, .. } => Some(*flag),
+        ChatEvent::Chat { flag, .. } => Some(*flag),
         _ => None,
     })
     .await;
     assert_eq!(flag, Some(true));
     bob.send_text("reply").unwrap();
     let flag = until(&mut aev, |e| match e {
-        Event::Chat { flag, sender, .. } if sender.as_bytes() == b"bob456" => Some(*flag),
+        ChatEvent::Chat { flag, sender, .. } if sender.as_bytes() == b"bob456" => Some(*flag),
         _ => None,
     })
     .await;
@@ -177,7 +177,7 @@ async fn topic_change_needs_operator() {
     assert!(host.set_level(ALICE.as_bytes(), 139));
     alice.send_text("quiet").unwrap();
     let flag = until(&mut bev, |e| match e {
-        Event::Chat { flag, text, .. } if text.as_bytes() == b"quiet" => Some(*flag),
+        ChatEvent::Chat { flag, text, .. } if text.as_bytes() == b"quiet" => Some(*flag),
         _ => None,
     })
     .await;
@@ -195,13 +195,13 @@ async fn full_names_for_high_viewers_and_unflagged_below_viewer_level() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (_bob, mut bev) = join(&channel, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
     // Level 65 is above the long-name level and below the flag viewer level.
     alice.send_text("hello").unwrap();
     let (sender, flag) = until(&mut bev, |e| match e {
-        Event::Chat { sender, flag, .. } => Some((sender.to_string(), *flag)),
+        ChatEvent::Chat { sender, flag, .. } => Some((sender.to_string(), *flag)),
         _ => None,
     })
     .await;
@@ -210,7 +210,7 @@ async fn full_names_for_high_viewers_and_unflagged_below_viewer_level() {
     assert!(host.set_level(BOB.as_bytes(), 55));
     alice.send_text("hello again").unwrap();
     let (sender, flag) = until(&mut bev, |e| match e {
-        Event::Chat { sender, flag, text } if text.as_bytes() == b"hello again" => {
+        ChatEvent::Chat { sender, flag, text } if text.as_bytes() == b"hello again" => {
             Some((sender.to_string(), *flag))
         }
         _ => None,
@@ -226,13 +226,13 @@ async fn kick_and_ban() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (_bob, mut bev) = join(&channel, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
     // Level 140 is enough for /kick, 155 for /banip.
     assert!(host.set_level(ALICE.as_bytes(), 140));
     until(&mut aev, |e| {
-        matches!(e, Event::UserUpdated { .. }).then_some(())
+        matches!(e, ChatEvent::UserUpdated { .. }).then_some(())
     })
     .await;
     alice.send_text("/banip 127.0.0.1").unwrap();
@@ -246,7 +246,7 @@ async fn kick_and_ban() {
     let line = until(&mut aev, system).await;
     assert_eq!(line, "bob456 was kicked by alice123");
     let left = until(&mut aev, |e| match e {
-        Event::UserLeft(k) => Some(k.name.clone()),
+        ChatEvent::UserLeft(k) => Some(k.name.clone()),
         _ => None,
     })
     .await;
@@ -256,7 +256,7 @@ async fn kick_and_ban() {
     until(&mut bev, system).await;
     assert!(matches!(
         until(&mut bev, |e| match e {
-            Event::Disconnected(d) => Some(format!("{d:?}")),
+            ChatEvent::Disconnected(d) => Some(format!("{d:?}")),
             _ => None,
         })
         .await
@@ -276,7 +276,7 @@ async fn kick_and_ban() {
     // A ban keeps the address out until it is lifted.
     alice.send_text("/banip 127.0.0.1 5").unwrap();
     until(&mut aev, system).await;
-    let err = Client::connect(channel.to_raw().as_bytes(), &client_cfg(BOB))
+    let err = ChatClient::connect(channel.to_raw().as_bytes(), client_cfg(BOB))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LoginRejected), "{err}");
@@ -304,7 +304,7 @@ async fn names_and_channels_are_validated() {
     let reject = |name: &'static str| {
         let channel = channel.clone();
         async move {
-            Client::connect(channel.to_raw().as_bytes(), &client_cfg(name))
+            ChatClient::connect(channel.to_raw().as_bytes(), client_cfg(name))
                 .await
                 .unwrap_err()
         }
@@ -328,7 +328,7 @@ async fn names_and_channels_are_validated() {
     // Other base name.
     let mut wrong = channel.clone();
     wrong.base = raw("Elsewhere");
-    let err = Client::connect(wrong.to_raw().as_bytes(), &client_cfg(BOB))
+    let err = ChatClient::connect(wrong.to_raw().as_bytes(), client_cfg(BOB))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LoginRejected));
@@ -365,7 +365,7 @@ async fn user_limit_and_voice_level() {
     .await;
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (_bob, _bev) = join(&channel, BOB).await;
-    let err = Client::connect(channel.to_raw().as_bytes(), &client_cfg("carol777_10003"))
+    let err = ChatClient::connect(channel.to_raw().as_bytes(), client_cfg("carol777_10003"))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LoginRejected | Error::Net(_)), "{err}");
@@ -388,43 +388,45 @@ async fn redirects() {
     let (alice, mut aev) = join(&chan_a, ALICE).await;
     let (_bob, mut bev) = join(&chan_a, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
 
     // An administrator redirects everybody else.
     assert!(host_a.set_level(ALICE.as_bytes(), 215));
     until(&mut aev, |e| {
-        matches!(e, Event::UserUpdated { .. }).then_some(())
+        matches!(e, ChatEvent::UserUpdated { .. }).then_some(())
     })
     .await;
     alice.send_text(format!("/redirect {chan_b}")).unwrap();
     let target = until(&mut bev, |e| match e {
-        Event::Redirect(c) => Some(c.clone()),
+        ChatEvent::Redirect(c) => Some(c.clone()),
         _ => None,
     })
     .await;
     assert_eq!(target, chan_b);
     let why = until(&mut bev, |e| match e {
-        Event::Disconnected(d) => Some(format!("{d:?}")),
+        ChatEvent::Disconnected(d) => Some(format!("{d:?}")),
         _ => None,
     })
     .await;
     assert!(why.starts_with("Redirected"), "{why}");
     let to = target;
     // Follow it with the redirect notice.
-    let (_carol, mut carol_ev) = Client::connect_redirected(&chan_a, &to, &client_cfg(BOB))
+    let (_carol, mut carol_ev) = ChatClient::connect_redirected(&chan_a, &to, client_cfg(BOB))
         .await
         .unwrap();
     assert!(matches!(
-        until(&mut carol_ev, |e| matches!(e, Event::Joined).then_some(())).await,
+        until(&mut carol_ev, |e| matches!(e, ChatEvent::Joined)
+            .then_some(()))
+        .await,
         ()
     ));
     assert_eq!(host_b.user_count(), 1);
 
     // A host that refuses incoming redirects closes such clients.
     let (host_c, _ec, chan_c) = start_host("RoomC", |c| c.allow_incoming_redirects = false).await;
-    let err = Client::connect_redirected(&chan_a, &chan_c, &client_cfg(BOB))
+    let err = ChatClient::connect_redirected(&chan_a, &chan_c, client_cfg(BOB))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LoginRejected));
@@ -442,7 +444,7 @@ async fn joining_client_is_redirected_and_followed() {
 
     let mut cfg = client_cfg(BOB);
     cfg.max_redirects = 0;
-    let err = Client::connect(chan_a.to_raw().as_bytes(), &cfg)
+    let err = ChatClient::connect(chan_a.to_raw().as_bytes(), cfg)
         .await
         .unwrap_err();
     assert!(matches!(err, Error::TooManyRedirects(0)), "{err}");
@@ -456,7 +458,7 @@ async fn flood_closes_the_connection() {
         let _ = alice.send_chat(format!("spam {i}"));
     }
     let why = until(&mut aev, |e| match e {
-        Event::Disconnected(d) => Some(format!("{d:?}")),
+        ChatEvent::Disconnected(d) => Some(format!("{d:?}")),
         _ => None,
     })
     .await;
@@ -508,7 +510,7 @@ async fn channel_rename_reaches_clients() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     host.set_base(b"NewName").unwrap();
     let ch = until(&mut aev, |e| match e {
-        Event::Renamed { channel, .. } => Some(channel.clone()),
+        ChatEvent::Renamed { channel, .. } => Some(channel.clone()),
         _ => None,
     })
     .await;
@@ -538,7 +540,7 @@ async fn base_names_are_cut_and_cleaned() {
         .send_text(format!("/setchannelname {}", "y".repeat(50)))
         .unwrap();
     let renamed = until(&mut aev, |e| match e {
-        Event::Renamed { base, .. } => Some(base.clone()),
+        ChatEvent::Renamed { base, .. } => Some(base.clone()),
         _ => None,
     })
     .await;
@@ -552,12 +554,12 @@ async fn kickall_by_level() {
     let (alice, mut aev) = join(&channel, ALICE).await;
     let (_bob, mut bev) = join(&channel, BOB).await;
     until(&mut aev, |e| {
-        matches!(e, Event::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
+        matches!(e, ChatEvent::UserJoined { entry, .. } if entry.name == user(BOB)).then_some(())
     })
     .await;
     assert!(host.set_level(ALICE.as_bytes(), 200));
     until(&mut aev, |e| {
-        matches!(e, Event::UserUpdated { .. }).then_some(())
+        matches!(e, ChatEvent::UserUpdated { .. }).then_some(())
     })
     .await;
     // The level must be below the issuer's own.
@@ -572,7 +574,7 @@ async fn kickall_by_level() {
         "Kicking all users with access level at or below 100."
     );
     until(&mut bev, |e| {
-        matches!(e, Event::Disconnected(_)).then_some(())
+        matches!(e, ChatEvent::Disconnected(_)).then_some(())
     })
     .await;
     assert_eq!(host.user_count(), 1);
@@ -592,14 +594,14 @@ async fn banip_spares_users_of_equal_or_higher_level() {
     // All three share 127.0.0.1: only the lower-level carol goes.
     alice.send_text("/banip 127.0.0.1").unwrap();
     until(&mut cev, |e| {
-        matches!(e, Event::Disconnected(_)).then_some(())
+        matches!(e, ChatEvent::Disconnected(_)).then_some(())
     })
     .await;
     assert_eq!(host.user_count(), 2);
     alice.send_text("/level").unwrap();
     until(&mut aev, system).await;
     while let Some(e) = bev.try_recv() {
-        assert!(!matches!(e, Event::Disconnected(_)));
+        assert!(!matches!(e, ChatEvent::Disconnected(_)));
     }
 }
 
@@ -637,7 +639,7 @@ async fn commands_obey_muzzle_and_flood_control() {
         let _ = alice.send_text("/level");
     }
     until(&mut aev, |e| {
-        matches!(e, Event::Disconnected(_)).then_some(())
+        matches!(e, ChatEvent::Disconnected(_)).then_some(())
     })
     .await;
 }
@@ -654,21 +656,17 @@ async fn flood_limit_above_thirty_is_enforced() {
         let _ = alice.send_chat(format!("spam {i}"));
     }
     until(&mut aev, |e| {
-        matches!(e, Event::Disconnected(_)).then_some(())
+        matches!(e, ChatEvent::Disconnected(_)).then_some(())
     })
     .await;
 }
 
 #[tokio::test]
 async fn failed_logins_are_throttled_and_passwords_stay_out_of_events() {
-    use wpnp_chat::Account;
+    use wpnp_chat::ChatAccount;
     let (host, mut hev, channel) = start_host("Lobby", |c| {
         c.login_attempts = 3;
-        c.accounts = vec![Account {
-            name: raw("root"),
-            password: raw("s3cret"),
-            level: 150,
-        }];
+        c.accounts = vec![ChatAccount::new(raw("root"), raw("s3cret"), 150)];
     })
     .await;
     let (alice, mut aev) = join(&channel, ALICE).await;

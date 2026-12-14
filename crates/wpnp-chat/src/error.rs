@@ -33,6 +33,10 @@ pub enum Error {
     /// More redirects than the configured limit.
     #[error("too many redirects ({0})")]
     TooManyRedirects(usize),
+    /// The queue of frames waiting to be written is full: the host reads slower than the caller
+    /// sends. Nothing was queued.
+    #[error("send queue full")]
+    QueueFull,
     /// The session task has ended.
     #[error("session closed")]
     SessionClosed,

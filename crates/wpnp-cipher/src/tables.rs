@@ -130,7 +130,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, string::String};
 
     use super::*;
 

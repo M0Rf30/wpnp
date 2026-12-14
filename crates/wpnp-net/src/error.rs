@@ -34,6 +34,9 @@ pub enum Error {
     /// A well-formed key block announces an ID this side does not serve or expect.
     #[error("peer sent key block with unexpected ID {0:#x}")]
     UnexpectedBlockId(u16),
+    /// The handshake pair has no stream cipher (the cache pair), so no session can start on it.
+    #[error("handshake pair {0:?} has no stream cipher")]
+    NoStreamCipher(wpnp_cipher::HandshakePair),
     /// A peer cache answered with no usable node record.
     #[error("cache returned no usable nodes")]
     NoNodes,
@@ -58,6 +61,14 @@ pub enum Error {
     /// The session task has ended (connection dropped or shut down).
     #[error("session closed")]
     SessionClosed,
+    /// A bounded queue of the session is full and the request was not queued. Retry later; the
+    /// text names the queue.
+    #[error("{0} queue full")]
+    QueueFull(&'static str),
+    /// A private message was acknowledged too late: the primary keeps the transaction only
+    /// about 30 s, so [`Secondary::ack_pm`](crate::secondary::Secondary::ack_pm) refuses after 25 s.
+    #[error("private message acknowledgement is too late")]
+    AckExpired,
     /// The client-side search rate limit is used up.
     #[error("search rate limit reached, retry in {retry_in:?}")]
     RateLimited {

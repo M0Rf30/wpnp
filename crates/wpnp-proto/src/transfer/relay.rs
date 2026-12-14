@@ -10,10 +10,10 @@
 //! socket; this module only gives the wire forms, the limits and the conversions between the
 //! S↔P messages of [`super::signal`] and the bodies.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use super::limits;
 use super::signal::{
@@ -59,6 +59,7 @@ pub mod subtype {
 
 /// One packet of the `M` exchange (§3.1).
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Packet {
     /// `A`: "I have a message for you" (8 bytes).
     Offer {
@@ -118,7 +119,7 @@ fn exact(len: usize, expected: usize, msg: &'static str) -> Result<()> {
 impl Payload for Packet {
     /// Parse a datagram payload. Packets whose length does not match the table of §3.1 are
     /// errors; receivers ignore them.
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MPacket", payload);
         if r.u8("type")? != TYPE_M {
             return Err(Error::Invalid {
@@ -156,7 +157,7 @@ impl Payload for Packet {
                 let tok_a = r.array("tokA")?;
                 let tok_b = r.array("tokB")?;
                 let subtype = r.u8("subtype")?;
-                let body = Body::decode(subtype, r.rest())?;
+                let body = Body::decode_bytes(subtype, &r.rest_shared())?;
                 Ok(Self::Message { tok_a, tok_b, body })
             }
             _ => Err(Error::Invalid {
@@ -201,6 +202,7 @@ impl Payload for Packet {
 
 /// The message carried by a `C` packet (§3.3–§3.6).
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Body {
     /// Subtype 1.
     FileRequest(FileRequestBody),
@@ -227,14 +229,14 @@ impl Body {
         }
     }
 
-    /// Parse the bytes after the subtype byte. An unknown subtype is an error.
-    pub fn decode(subtype: u8, body: &[u8]) -> Result<Self> {
+    /// Parse the bytes after the subtype byte, sharing `body`. An unknown subtype is an error.
+    pub fn decode_bytes(subtype: u8, body: &Bytes) -> Result<Self> {
         Ok(match subtype {
-            subtype::FILE_REQUEST => Self::FileRequest(FileRequestBody::decode(body)?),
-            subtype::PUSH_REQUEST => Self::PushRequest(PushRequestBody::decode(body)?),
-            subtype::FAILURE => Self::Failure(FailureBody::decode(body)?),
-            subtype::READY => Self::Ready(ReadyBody::decode(body)?),
-            subtype::QUEUE_POSITION => Self::QueuePosition(QueuePositionBody::decode(body)?),
+            subtype::FILE_REQUEST => Self::FileRequest(FileRequestBody::decode_bytes(body)?),
+            subtype::PUSH_REQUEST => Self::PushRequest(PushRequestBody::decode_bytes(body)?),
+            subtype::FAILURE => Self::Failure(FailureBody::decode_bytes(body)?),
+            subtype::READY => Self::Ready(ReadyBody::decode_bytes(body)?),
+            subtype::QUEUE_POSITION => Self::QueuePosition(QueuePositionBody::decode_bytes(body)?),
             _ => {
                 return Err(Error::Invalid {
                     msg: "MPacket C",
@@ -243,6 +245,11 @@ impl Body {
                 });
             }
         })
+    }
+
+    /// Parse the bytes after the subtype byte from a plain slice (copies it once).
+    pub fn decode(subtype: u8, body: &[u8]) -> Result<Self> {
+        Self::decode_bytes(subtype, &Bytes::copy_from_slice(body))
     }
 
     /// Append the body (without the subtype byte).
@@ -305,7 +312,7 @@ impl FileRequestBody {
         }
     }
 
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn decode_bytes(body: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MFileRequest", body);
         let queue = r.u8("option")? != 0;
         let line_type = r.u8("line type")?;
@@ -348,12 +355,12 @@ pub struct PushRequestBody {
 }
 
 impl PushRequestBody {
-    /// What PD sends for a `0x1F4A` of the secondary named `requester`, reachable at `ip:port`.
+    /// What PD sends for a `0x1F4A` of the secondary named `requester`, reachable at `addr`.
     #[must_use]
-    pub fn from_request(req: &RequestPush, requester: UserName, ip: Ipv4Addr, port: u16) -> Self {
+    pub fn from_request(req: &RequestPush, requester: UserName, addr: SocketAddrV4) -> Self {
         Self {
-            ip,
-            port,
+            ip: *addr.ip(),
+            port: addr.port(),
             src: requester,
             dst: req.user.clone(),
             path: req.path.clone(),
@@ -373,7 +380,7 @@ impl PushRequestBody {
         }
     }
 
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn decode_bytes(body: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MPushRequest", body);
         let ip = r.ipv4("ip")?;
         let port = r.u16("port")?;
@@ -437,7 +444,7 @@ impl FailureBody {
         }
     }
 
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn decode_bytes(body: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MFailure", body);
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
@@ -479,13 +486,13 @@ pub struct ReadyBody {
 }
 
 impl ReadyBody {
-    /// What PU sends for a `0x1F68` of the secondary named `uploader`, reachable at `ip:port`;
+    /// What PU sends for a `0x1F68` of the secondary named `uploader`, reachable at `addr`;
     /// the datagram goes to `ready.node`.
     #[must_use]
-    pub fn from_ready(ready: &UploadReady, uploader: UserName, ip: Ipv4Addr, port: u16) -> Self {
+    pub fn from_ready(ready: &UploadReady, uploader: UserName, addr: SocketAddrV4) -> Self {
         Self {
-            ip,
-            port,
+            ip: *addr.ip(),
+            port: addr.port(),
             src: uploader,
             dst: ready.user.clone(),
             path: ready.path.clone(),
@@ -505,7 +512,7 @@ impl ReadyBody {
         }
     }
 
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn decode_bytes(body: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MReady", body);
         let ip = r.ipv4("ip")?;
         let port = r.u16("port")?;
@@ -569,7 +576,7 @@ impl QueuePositionBody {
         }
     }
 
-    fn decode(body: &[u8]) -> Result<Self> {
+    fn decode_bytes(body: &Bytes) -> Result<Self> {
         let mut r = Reader::new("MQueuePosition", body);
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);

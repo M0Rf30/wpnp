@@ -11,7 +11,6 @@ use wpnp_proto::cache::NodeRecord;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Filter {
     /// Every node.
-    #[cfg(test)]
     Any,
     /// Spare primary slots ≠ 0.
     SparePrimary,
@@ -111,9 +110,18 @@ pub(crate) struct NodeEntry {
 }
 
 impl NodeEntry {
+    /// The entry as a list record, aged to `now`.
+    pub(crate) fn record(&self, now: Instant) -> NodeRecord {
+        let mut r = NodeRecord::new(self.ip, self.udp_port, self.tcp_port);
+        r.spare_primary = self.spare_primary;
+        r.spare_secondary = self.spare_secondary;
+        r.age_s = u16::try_from(now.saturating_duration_since(self.touched).as_secs())
+            .unwrap_or(u16::MAX);
+        r
+    }
+
     fn matches(&self, filter: Filter) -> bool {
         match filter {
-            #[cfg(test)]
             Filter::Any => true,
             Filter::SparePrimary => self.spare_primary != 0,
             Filter::SpareSecondary => self.spare_secondary != 0,
@@ -245,8 +253,8 @@ impl NodeTable {
             ip: r.ip,
             udp_port: r.udp_port,
             tcp_port: r.tcp_port,
-            spare_primary: r.c1,
-            spare_secondary: r.c2,
+            spare_primary: r.spare_primary,
+            spare_secondary: r.spare_secondary,
             touched: when,
             seen: SeenList::default(),
         });
@@ -254,8 +262,8 @@ impl NodeTable {
             // The sender's information is at least as fresh as ours.
             e.udp_port = r.udp_port;
             e.tcp_port = r.tcp_port;
-            e.spare_primary = r.c1;
-            e.spare_secondary = r.c2;
+            e.spare_primary = r.spare_primary;
+            e.spare_secondary = r.spare_secondary;
             e.touched = when;
         }
     }
@@ -288,17 +296,7 @@ impl NodeTable {
             all.swap(i, j);
         }
         all.truncate(n);
-        all.into_iter()
-            .map(|e| NodeRecord {
-                ip: e.ip,
-                udp_port: e.udp_port,
-                tcp_port: e.tcp_port,
-                c1: e.spare_primary,
-                c2: e.spare_secondary,
-                age_s: u16::try_from(now.saturating_duration_since(e.touched).as_secs())
-                    .unwrap_or(u16::MAX),
-            })
-            .collect()
+        all.into_iter().map(|e| e.record(now)).collect()
     }
 
     /// Live entries.
@@ -436,19 +434,17 @@ mod tests {
     fn list_records_inherit_their_age() {
         let base = Instant::now() + Duration::from_secs(1000);
         let mut tab = NodeTable::new(Duration::from_secs(180), 100);
-        let rec = NodeRecord {
-            ip: Ipv4Addr::new(9, 9, 9, 9),
-            udp_port: 6257,
-            tcp_port: 6699,
-            c1: 9,
-            c2: 1,
-            age_s: 170,
-        };
+        let mut rec = NodeRecord::new(Ipv4Addr::new(9, 9, 9, 9), 6257, 6699);
+        rec.spare_primary = 9;
+        rec.spare_secondary = 1;
+        rec.age_s = 170;
         tab.insert_record(&rec, base);
         let e = tab.get(rec.ip, base).unwrap();
         assert_eq!(e.spare_primary, 4, "counters are clamped");
         assert!(tab.get(rec.ip, t(base, 15)).is_none());
-        tab.insert_record(&NodeRecord { age_s: 180, ..rec }, base);
+        let mut stale = rec;
+        stale.age_s = 180;
+        tab.insert_record(&stale, base);
         assert!(!tab.contains(rec.ip, base));
     }
 }

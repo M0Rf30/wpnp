@@ -1,7 +1,7 @@
 //! Shared-file index upload, S→P (03-secondary §12). All of these travel in the primary's
 //! low-priority class.
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 use super::limits;
 use crate::Payload;
@@ -26,7 +26,7 @@ impl IndexAddFile {
 }
 
 impl Payload for IndexAddFile {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("IndexAddFile", payload);
         let path = r.cstr("path")?;
         let info = FileInfo::read(&mut r)?;
@@ -71,7 +71,7 @@ fn read_path_to_nul(payload: &[u8]) -> Result<RawString> {
 }
 
 impl Payload for IndexRemoveFile {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         Ok(Self {
             path: read_path_to_nul(payload)?,
         })
@@ -84,7 +84,7 @@ impl Payload for IndexRemoveFile {
 }
 
 impl Payload for IndexRemoveFolder {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         Ok(Self {
             path: read_path_to_nul(payload)?,
         })
@@ -136,7 +136,7 @@ impl IndexAddFolder {
 }
 
 impl Payload for IndexAddFolder {
-    fn decode(payload: &[u8]) -> Result<Self> {
+    fn decode_bytes(payload: &Bytes) -> Result<Self> {
         let mut r = Reader::new("IndexAddFolder", payload);
         let folder = r.cstr("folder")?;
         let mut files = Vec::new();

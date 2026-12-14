@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
+use wpnp_proto::session::ToPrimary;
 use wpnp_proto::transfer::{
-    ClientMessage, RefusalStatus, UploadQueued, UploadReady, UploadRefused, UploadRequest,
+    RefusalStatus, UploadQueued, UploadReady, UploadRefused, UploadRequest,
 };
 use wpnp_proto::types::{PeerId, RawString, UserName};
 use wpnp_share::share::ShareFile;
@@ -50,13 +51,13 @@ impl Record {
 }
 
 fn node_ip(node: &PeerId) -> Option<Ipv4Addr> {
-    node.addr().map(|(ip, _)| ip)
+    node.addr().map(|a| *a.ip())
 }
 
 /// Something the hub must do after a scheduler call.
 #[derive(Debug)]
 pub(crate) enum Out {
-    Msg(ClientMessage),
+    Msg(ToPrimary),
     Event {
         id: u64,
         user: UserName,
@@ -157,7 +158,7 @@ impl Scheduler {
         }
         let rec = self.records.remove(i);
         let n = self.queue_len().min(usize::from(u16::MAX)) as u16;
-        out.push(Out::Msg(ClientMessage::Refused(UploadRefused {
+        out.push(Out::Msg(ToPrimary::UploadRefused(UploadRefused {
             node: rec.node.clone(),
             user: rec.user.clone(),
             path: rec.path.clone(),
@@ -254,16 +255,16 @@ impl Scheduler {
         }
     }
 
-    fn ready_msg(rec: &Record) -> ClientMessage {
-        ClientMessage::Ready(UploadReady {
+    fn ready_msg(rec: &Record) -> ToPrimary {
+        ToPrimary::UploadReady(UploadReady {
             node: rec.node.clone(),
             user: rec.user.clone(),
             path: rec.path.clone(),
         })
     }
 
-    fn queued_msg(rec: &Record, position: u32) -> ClientMessage {
-        ClientMessage::Queued(UploadQueued {
+    fn queued_msg(rec: &Record, position: u32) -> ToPrimary {
+        ToPrimary::UploadQueued(UploadQueued {
             node: rec.node.clone(),
             user: rec.user.clone(),
             path: rec.path.clone(),
@@ -272,7 +273,7 @@ impl Scheduler {
     }
 
     fn refuse(req: &UploadRequest, status: RefusalStatus, out: &mut Vec<Out>) {
-        out.push(Out::Msg(ClientMessage::Refused(UploadRefused {
+        out.push(Out::Msg(ToPrimary::UploadRefused(UploadRefused {
             node: req.node.clone(),
             user: req.user.clone(),
             path: req.path.clone(),
@@ -286,12 +287,24 @@ impl Scheduler {
         });
     }
 
+    /// Answer a request with a refusal (the upload policy said no).
+    pub(crate) fn reject(&self, req: &UploadRequest, not_shared: bool, out: &mut Vec<Out>) {
+        let status = if not_shared {
+            RefusalStatus::NOT_SHARED
+        } else {
+            RefusalStatus::busy(self.queue_len().min(usize::from(u16::MAX)) as u16)
+        };
+        Self::refuse(req, status, out);
+    }
+
     /// Handle `0x1FB8`. `file` is the shared file the path resolved to (`None` = not shared).
+    /// With `defer` the request is queued even when a slot is free.
     pub(crate) fn request(
         &mut self,
         now: Instant,
         req: &UploadRequest,
         file: Option<Arc<ShareFile>>,
+        defer: bool,
         out: &mut Vec<Out>,
     ) {
         let Some(file) = file else {
@@ -325,7 +338,7 @@ impl Scheduler {
         };
         // Queued records are promoted as soon as they can start, so a free slot means nobody is
         // being overtaken.
-        if self.can_start(&req.user, &req.node, file.size) {
+        if !defer && self.can_start(&req.user, &req.node, file.size) {
             self.next_id += 1;
             self.records.push(Record {
                 state: State::Ready,

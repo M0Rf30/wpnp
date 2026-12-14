@@ -9,12 +9,9 @@ use opennap::server::{ChannelDef, ServerEvent};
 use srv::{Raw, cfg, start, start_with};
 
 fn def(name: &str, level: Level, topic: &str) -> ChannelDef {
-    ChannelDef {
-        name: name.into(),
-        level,
-        limit: 0,
-        topic: topic.into(),
-    }
+    let mut d = ChannelDef::new(name, topic);
+    d.level = level;
+    d
 }
 
 #[tokio::test]
@@ -67,7 +64,12 @@ async fn kick_disconnects_with_a_reason_and_fires_the_event() {
         }
     }
     assert_eq!(kill, Some(("bob".into(), "nsrv.nap".into())));
-    assert!(srv.kick("bob", "").unwrap_err().contains("not online"));
+    assert!(
+        srv.kick("bob", "")
+            .unwrap_err()
+            .to_string()
+            .contains("not online")
+    );
     srv.shutdown().await;
 }
 
@@ -98,7 +100,12 @@ async fn ban_and_unban_by_nick_and_address() {
     srv.unban("BOB").expect("unban");
     assert!(srv.bans().is_empty());
     let _bob = Raw::login(a, "bob").await;
-    assert!(srv.unban("bob").unwrap_err().contains("not banned"));
+    assert!(
+        srv.unban("bob")
+            .unwrap_err()
+            .to_string()
+            .contains("not banned")
+    );
 
     // an address ban kicks every matching user and refuses the next connection
     srv.ban("127.0.0.", "loopback", 3600).expect("ban");
@@ -191,6 +198,7 @@ async fn channels_can_be_created_and_removed_at_run_time() {
     assert!(
         srv.create_channel(def("#LOUNGE", Level::User, ""))
             .unwrap_err()
+            .to_string()
             .contains("exists")
     );
     assert!(srv.create_channel(def("nohash", Level::User, "")).is_err());
@@ -241,7 +249,7 @@ async fn reload_applies_limits_and_channels_and_reports_restart_only_settings() 
     new.bind = "127.0.0.1:1".parse().expect("addr");
     let restart = srv.reload(new);
     assert!(
-        restart.contains(&"name") && restart.contains(&"bind"),
+        restart.restart_required.contains(&"name") && restart.restart_required.contains(&"bind"),
         "{restart:?}"
     );
     assert_eq!(srv.name(), "nsrv.nap", "restart-only settings stay");

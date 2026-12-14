@@ -1,14 +1,16 @@
 //! Events a secondary session reports besides replies to its own requests.
 
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use futures_util::Stream;
-use tokio::sync::mpsc::UnboundedReceiver;
-use wpnp_proto::Payload;
+use tokio::sync::mpsc::Receiver;
 use wpnp_proto::cache::NodeRecord;
-use wpnp_proto::chat::{self, ListEntry as ChannelEntry};
-use wpnp_proto::secondary::{PmStatus, PrimaryMessage, PrimaryRenamed, SearchResult};
+use wpnp_proto::chat::ListEntry as ChannelEntry;
+use wpnp_proto::secondary::{PmStatus, PrimaryRenamed, SearchResult};
+use wpnp_proto::session::FromPrimary;
 use wpnp_proto::types::{PeerId, RawString, UserName};
 
 use crate::error::Error;
@@ -34,15 +36,21 @@ impl UserRef {
     #[must_use]
     pub fn from_result(r: &SearchResult) -> Self {
         Self {
-            peer: PeerId::new(r.primary_ip, r.primary_udp_port),
+            peer: PeerId::new(r.primary_addr()),
             user: r.user.clone(),
         }
     }
 }
 
-/// A private message delivered by the primary (`0x13F6`). The client has already acknowledged it
-/// with `0x144F`.
+/// A private message delivered by the primary (`0x13F6`).
+///
+/// With [`auto_ack_pm`](super::SecondaryConfig::auto_ack_pm) (the default) the client has
+/// already acknowledged it with status `SENT` (`0x144F`) before this event was queued, and the
+/// sender is told the message was delivered. Without it the application decides and answers
+/// with [`Secondary::ack_pm`](super::Secondary::ack_pm), for instance with the privacy text of
+/// 03-secondary §10.4 for a sender it does not want to hear from.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PrivateMessage {
     /// The sender.
     pub from: UserRef,
@@ -50,11 +58,18 @@ pub struct PrivateMessage {
     pub text: RawString,
     /// The opaque message ID the primary chose.
     pub message_id: [u8; 12],
+    /// The client acknowledged the message itself; [`Secondary::ack_pm`](super::Secondary::ack_pm)
+    /// is not needed.
+    pub auto_acked: bool,
+    /// When the message arrived; [`Secondary::ack_pm`](super::Secondary::ack_pm) refuses an
+    /// acknowledgement later than [`PM_ACK_DEADLINE`](super::PM_ACK_DEADLINE) after it.
+    pub received: tokio::time::Instant,
 }
 
 /// Why a session ended.
 #[derive(Debug)]
-pub enum Disconnect {
+#[non_exhaustive]
+pub enum SecondaryDisconnect {
     /// [`Secondary::shutdown`](super::Secondary::shutdown) was called or every handle was dropped.
     Shutdown,
     /// The primary closed the connection.
@@ -64,67 +79,87 @@ pub enum Disconnect {
 }
 
 /// Something that happened on the session that no pending request was waiting for.
+///
+/// The queue behind [`SecondaryEvents`] is bounded
+/// ([`event_queue`](super::SecondaryConfig::event_queue)). A reader that falls behind loses the
+/// newest events, never the session: it sees [`Lagged`](Self::Lagged) with the number lost, and
+/// [`Disconnected`](Self::Disconnected) is always delivered.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum Event {
+pub enum SecondaryEvent {
     /// A private message arrived.
     PrivateMessage(PrivateMessage),
     /// A delivery status (`0x13ED`) that matches no pending `send_pm`.
     PmStatus(PmStatus),
     /// The primary's list of alternative primaries (`0x03A1`, every 30 s), usable as fallback
-    /// nodes.
+    /// nodes, see [`Reconnect`](super::Reconnect).
     AltPrimaries(Vec<NodeRecord>),
     /// The primary changed its own user name (`0x039D`).
     PrimaryRenamed(PrimaryRenamed),
-    /// Any other message of the primary, undecoded where the ID is unknown to this crate. This is
-    /// where transfer messages (`0x1FA4`–`0x1FD6`, 05-transfer) and the channel list (`0x238E`)
-    /// arrive, as [`PrimaryMessage::Unknown`] frames, and replies that match no request.
-    Message(PrimaryMessage),
+    /// Any other message of the primary: the transfer messages (`0x1FA4`–`0x1FD6`, 05-transfer)
+    /// and channel list entries (`0x238E`) as their decoded [`FromPrimary`] variants, IDs nobody
+    /// defines as [`FromPrimary::Unknown`], and replies that match no request.
+    Message(FromPrimary),
+    /// The reader was too slow and this many events were dropped since the previous one it
+    /// read. Whatever state it derived from events may be stale.
+    Lagged(u64),
     /// The session ended; the last event.
-    Disconnected(Disconnect),
+    Disconnected(SecondaryDisconnect),
 }
 
-impl Event {
+impl SecondaryEvent {
     /// The channel list entry (`0x238E`, 06-chat §10.2) this event carries, if it is one.
     /// Malformed entries give `None`.
     #[must_use]
     pub fn channel_entry(&self) -> Option<ChannelEntry> {
-        let Self::Message(PrimaryMessage::Unknown(f)) = self else {
-            return None;
-        };
-        if f.id != chat::id::LIST_ENTRY {
-            return None;
+        match self {
+            Self::Message(FromPrimary::ListEntry(e)) => Some(e.clone()),
+            _ => None,
         }
-        ChannelEntry::decode(&f.payload).ok()
     }
 }
 
-/// Receiving end of a session's [`Event`]s. A `Stream`; ends after [`Event::Disconnected`].
+/// Receiving end of a session's [`SecondaryEvent`]s. A `Stream`; ends after
+/// [`SecondaryEvent::Disconnected`].
 #[derive(Debug)]
-pub struct Events {
-    rx: UnboundedReceiver<Event>,
+pub struct SecondaryEvents {
+    rx: Receiver<SecondaryEvent>,
+    lagged: Arc<AtomicU64>,
 }
 
-impl Events {
-    pub(crate) fn new(rx: UnboundedReceiver<Event>) -> Self {
-        Self { rx }
+impl SecondaryEvents {
+    pub(crate) fn new(rx: Receiver<SecondaryEvent>, lagged: Arc<AtomicU64>) -> Self {
+        Self { rx, lagged }
+    }
+
+    fn lag(&self) -> Option<SecondaryEvent> {
+        match self.lagged.swap(0, Ordering::AcqRel) {
+            0 => None,
+            n => Some(SecondaryEvent::Lagged(n)),
+        }
     }
 
     /// The next event; `None` after the session ended and everything was read.
-    pub async fn recv(&mut self) -> Option<Event> {
+    pub async fn recv(&mut self) -> Option<SecondaryEvent> {
+        if let Some(lag) = self.lag() {
+            return Some(lag);
+        }
         self.rx.recv().await
     }
 
     /// An event that is already waiting, if any.
-    pub fn try_recv(&mut self) -> Option<Event> {
-        self.rx.try_recv().ok()
+    pub fn try_recv(&mut self) -> Option<SecondaryEvent> {
+        self.lag().or_else(|| self.rx.try_recv().ok())
     }
 }
 
-impl Stream for Events {
-    type Item = Event;
+impl Stream for SecondaryEvents {
+    type Item = SecondaryEvent;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SecondaryEvent>> {
+        if let Some(lag) = self.lag() {
+            return Poll::Ready(Some(lag));
+        }
         self.rx.poll_recv(cx)
     }
 }

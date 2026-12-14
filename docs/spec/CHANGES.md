@@ -104,6 +104,22 @@ Format: `- <file> §<section>: <what changed> (<why: live capture / original cli
 - 03-secondary §8.1: added primary limits: 50 searches/min and ≤ 4 identical/min per connection (silent drop), 8 tracked searches per connection, no cap on relayed results (original client)
 - 03-secondary §7.6: `0x038D` text only feeds the `0x038E` rename notice, not the visible name; `0x038E` name field is the previous full name containing `_<id>`, no notice without `_` (original client)
 
+2026-12-14 (publish-pass questions)
+
+- 07-opennap §12.8: record-wins rule spelled out (older `created` keeps, tie adopts and re-floods); no passwordless link login form (original source read)
+- 07-opennap §12.5: `10024` condition is on the target (remote, Moderator or higher), not the requester; `701`/`702` are flooded over links as `:<nick> <value>` (original source read)
+- 06-chat §3.3: no canonical refusal for a per-address cap; all refusals are silent closes (review)
+- 06-chat §9.2: `/watchcmds` needs level 200 and echoes other users' commands as `0xD3` lines (original client)
+- 05-transfer §5.2: only two refusal texts exist on the wire (`Busy (N in queue)`, `File not shared`) (original client)
+- 05-transfer §4.2: no bytes follow an offset request line; overlap mismatch ends the transfer, part-file fate UNVERIFIED (original client + review)
+- 04-primary §12: exactly one own user; looked up first (original client)
+- 04-primary §11.3: PM acknowledgement must reach the primary within about 30 s (original client)
+- 04-primary §10.2 / 03-secondary §8.1: search throttle is 10 slots per 60 s, not 50 (original client; corrects the 03 draft)
+- 04-primary §10.1: a keyword frame with one string is read as keywords only; second-string use UNVERIFIED (original client)
+- 04-primary §7.5: `Q` probability divisor starts at 36000 and a reply below 1801 leaves it unchanged; `T` carries table records only, never the sender's own (original client)
+- 04-primary §5.4: sequence 0x0F42400 is sent; the following frame carries 1000 (original client)
+- 03-secondary §3 / §7.6: `0x038E` needs the exact length `n + 7`; a wrong length is dropped silently, the connection stays open (original client)
+
 2026-12-13 (reconciliation pass)
 
 - 06-chat §3.4: name collision rule restated: rule 2 ignores the last nine bytes, so same nick text with other digits/ID collides (review)

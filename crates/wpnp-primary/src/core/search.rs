@@ -8,15 +8,14 @@ use tokio::time::Instant;
 use tracing::debug;
 use wpnp_proto::Payload;
 use wpnp_proto::plink::{self, HashSearchFrame, KeywordSearchFrame, PBody};
-use wpnp_proto::secondary::{
-    HashSearch, KeywordSearch, PrimaryMessage as ToSecondary, SearchResult,
-};
+use wpnp_proto::secondary::{HashSearch, KeywordSearch, SearchResult};
+use wpnp_proto::session::FromPrimary as ToSecondary;
 use wpnp_proto::types::{LineType, QueueStatus, SharedFile, UserName};
 use wpnp_proto::udp::UdpMessage;
 use wpnp_proto::udp::result::ResultDatagram;
 
 use super::{Core, SessionId};
-use crate::events::{Metrics, NodeEvent};
+use crate::events::{NodeEvent, NodeMetrics};
 use crate::index::{MAX_RESULTS, Query, Target, parse_keywords};
 
 /// The query of a keyword search frame; `None` when the stop-list gate says it matches nothing.
@@ -107,7 +106,7 @@ impl Core {
         if let Some(frame) = self.frame_with(sequence, payload) {
             self.flood(&frame);
         }
-        Metrics::inc(&self.metrics().searches_flooded);
+        NodeMetrics::inc(&self.metrics().searches_flooded);
         self.emit(NodeEvent::SearchFlooded {
             secondary: self.session_name(id),
             search_id,
@@ -143,7 +142,7 @@ impl Core {
                 out.push(Match {
                     file,
                     line_type: l.line_type,
-                    owner_ip: *s.addr.ip(),
+                    owner_ip: self.session_addr_ip(s),
                     owner: l.name.clone(),
                     status: s.status.clone(),
                 });
@@ -172,25 +171,20 @@ impl Core {
         let mut tag = [0u8; 5];
         tag[0] = b'N';
         tag[1..].copy_from_slice(&sequence.to_le_bytes());
-        let primary_ip = self.own_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let primary_udp_port = self.env.udp_port;
+        let primary = SocketAddrV4::new(
+            self.own_ip.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            self.env.udp_port,
+        );
         for m in matches {
-            let msg = ToSecondary::SearchResult(SearchResult {
-                search_id,
-                primary_ip,
-                primary_udp_port,
-                relay_tag: tag,
-                file: m.file,
-                line_type: m.line_type,
-                line_flags: 0,
-                owner_ip: m.owner_ip,
-                user: m.owner,
-                queue_status: m.status,
-            });
+            let mut result =
+                SearchResult::new(search_id, primary, m.file, m.owner_ip, m.owner, m.status);
+            result.relay_tag = tag;
+            result.line_type = m.line_type;
+            let msg = ToSecondary::SearchResult(result);
             if !self.send_to_secondary(id, &msg) {
                 return;
             }
-            Metrics::inc(&self.metrics().results_delivered);
+            NodeMetrics::inc(&self.metrics().results_delivered);
         }
     }
 
@@ -220,10 +214,10 @@ impl Core {
             || self.scanned.used(now, BUDGET_WINDOW) >= scan_budget
         {
             debug!(%origin, sequence, "remote search over budget; dropped");
-            Metrics::inc(&self.metrics().frames_dropped);
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
-        Metrics::inc(&self.metrics().searches_received);
+        NodeMetrics::inc(&self.metrics().searches_received);
         let left = scan_budget - self.scanned.used(now, BUDGET_WINDOW);
         let (matches, scanned) = self.collect_matches(q, left);
         self.scanned.add(scanned);
@@ -241,7 +235,7 @@ impl Core {
                     queue: m.status,
                 }),
             );
-            Metrics::inc(&self.metrics().results_sent);
+            NodeMetrics::inc(&self.metrics().results_sent);
         }
         self.emit(NodeEvent::SearchReceived {
             origin,

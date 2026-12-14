@@ -3,7 +3,9 @@
 
 use futures_util::StreamExt;
 use wpnp_net::cache::CacheClient;
-use wpnp_net::secondary::{Disconnect, Event, SearchOptions, Secondary, SecondaryConfig};
+use wpnp_net::secondary::{
+    SearchOptions, Secondary, SecondaryConfig, SecondaryDisconnect, SecondaryEvent,
+};
 use wpnp_proto::types::RawString;
 
 #[tokio::test]
@@ -17,13 +19,13 @@ async fn live_cache_login_and_one_search() {
     for n in nodes.iter().take(5) {
         println!(
             "  {}:{} c1={} c2={} age={}s",
-            n.ip, n.tcp_port, n.c1, n.c2, n.age_s
+            n.ip, n.tcp_port, n.spare_primary, n.spare_secondary, n.age_s
         );
     }
     assert_ne!(nodes.len(), 0);
 
     let cfg = SecondaryConfig::new(RawString::new("wpnpprobe").expect("name"));
-    let (sec, mut events) = Secondary::connect_nodes(nodes, &cfg)
+    let (sec, mut events) = Secondary::connect_nodes(nodes, cfg)
         .await
         .expect("login to a primary");
     let info = sec.info();
@@ -55,7 +57,7 @@ async fn live_cache_login_and_one_search() {
     // Whatever the primary pushed meanwhile (alternative primaries, ...).
     while let Some(ev) = events.try_recv() {
         match ev {
-            Event::AltPrimaries(n) => println!("event: {} alternative primaries", n.len()),
+            SecondaryEvent::AltPrimaries(n) => println!("event: {} alternative primaries", n.len()),
             other => println!("event: {other:?}"),
         }
     }
@@ -63,7 +65,7 @@ async fn live_cache_login_and_one_search() {
     sec.shutdown().await;
     assert!(matches!(
         events.recv().await,
-        Some(Event::Disconnected(Disconnect::Shutdown))
+        Some(SecondaryEvent::Disconnected(SecondaryDisconnect::Shutdown))
     ));
     assert!(count > 0, "no search results");
 }

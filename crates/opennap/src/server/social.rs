@@ -3,7 +3,7 @@
 use super::UserId;
 use super::actor::Actor;
 use super::core::{Core, clip, frame, lossy, mode, notice, unix_now};
-use crate::proto::{Args, Level, Out, ty};
+use crate::proto::{Args, Level, NapText, Out, ty};
 
 const SERVICES: [&str; 3] = ["NickServ", "ChanServ", "OperServ"];
 
@@ -342,12 +342,26 @@ impl Core {
         if viewer >= Level::Admin {
             out = out.word(t.server.as_bytes());
         }
-        let (tnick, tlocal, tlevel, tmodes) = (t.nick.clone(), t.is_local(), t.level, t.modes);
+        let (tnick, tvia, tlevel, tmodes) = (t.nick.clone(), t.via, t.level, t.modes);
         self.send(id, frame(ty::WHOIS_REPLY, out));
-        if tlocal && tlevel >= Level::Moderator && tmodes & mode::WHOIS != 0 && target != id {
-            let me = self.nick_of(id);
-            self.send_notice(target, format!("{me} has requested your info"));
+        if target == id || tlevel < Level::Moderator {
+            return;
         }
-        let _ = tnick;
+        let me = self.nick_of(id);
+        match tvia {
+            None if tmodes & mode::WHOIS != 0 => {
+                self.send_notice(target, format!("{me} has requested your info"));
+            }
+            // the moderator is on another server, which knows its modes (07 §12.5)
+            Some(via) => {
+                let f = crate::proto::LinkMsg::WhoisNotice {
+                    sender: NapText::from(me.as_str()),
+                    nick: NapText::from(tnick.as_str()),
+                }
+                .encode();
+                self.link_send(via, f);
+            }
+            None => {}
+        }
     }
 }

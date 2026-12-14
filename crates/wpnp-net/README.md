@@ -12,7 +12,7 @@ use wpnp_proto::types::RawString;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = SecondaryConfig::new(RawString::try_from("alice123")?);
-    let (client, mut events) = Secondary::connect_via_caches(&CacheClient::default(), &cfg).await?;
+    let (client, mut events) = Secondary::connect_via_caches(&CacheClient::default(), cfg).await?;
     println!("logged in: {:?}", client.info());
     while let Some(event) = events.recv().await {
         println!("{event:?}");

@@ -10,7 +10,6 @@
 //! Pure data: no sockets, no clock.
 
 mod channel;
-mod cursor;
 mod entry;
 pub mod format;
 mod list;
@@ -33,7 +32,7 @@ pub use list::{
 pub use names::NameRules;
 pub use text::{
     ActionLine, ChatLine, Keepalive, MAX_CHAT_TEXT, MAX_SEND_TEXT, MAX_SENDER, MAX_TOPIC, Marker,
-    Outgoing, Text, sanitize_outgoing, strip_colours,
+    Outgoing, Text, sanitize_outgoing,
 };
 
 use crate::Payload;
@@ -115,6 +114,7 @@ fn frame_of<P: Payload>(id: u16, p: &P) -> Result<Frame> {
 
 /// A message the host sends to a client (H→C), as the client decodes it.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum HostMessage {
     /// `0x0066` login accepted (§4 step 1).
     LoginAccepted,
@@ -162,26 +162,26 @@ impl HostMessage {
     /// Decode a frame by ID. A known ID with a malformed payload is an error (the receiver drops
     /// that message only, §5).
     pub fn from_frame(f: &Frame) -> Result<Self> {
-        let p = &f.payload[..];
+        let p = &f.payload;
         Ok(match f.id {
             id::LOGIN_ACCEPTED => Self::LoginAccepted,
             id::LOGIN_MARKER => Self::LoginMarker,
-            id::TOPIC => Self::Topic(Text::decode(p)?.0),
-            id::RENAMED => Self::Renamed(Text::decode(p)?.0),
-            id::USER_JOINED => Self::UserJoined(UserEntry::decode(p)?),
-            id::USER_LISTED => Self::UserListed(UserEntry::decode(p)?),
-            id::USER_JOINED_REAL => Self::UserJoinedReal(UserEntryReal::decode(p)?),
-            id::USER_LEFT => Self::UserLeft(UserKey::decode(p)?),
-            id::USER_UPDATED => Self::UserUpdated(UserUpdate::decode(p)?),
-            id::LEGACY_JOINED => Self::LegacyJoined(UserEntry::decode(p)?),
-            id::LEGACY_LISTED => Self::LegacyListed(UserEntry::decode(p)?),
+            id::TOPIC => Self::Topic(Text::decode_bytes(p)?.0),
+            id::RENAMED => Self::Renamed(Text::decode_bytes(p)?.0),
+            id::USER_JOINED => Self::UserJoined(UserEntry::decode_bytes(p)?),
+            id::USER_LISTED => Self::UserListed(UserEntry::decode_bytes(p)?),
+            id::USER_JOINED_REAL => Self::UserJoinedReal(UserEntryReal::decode_bytes(p)?),
+            id::USER_LEFT => Self::UserLeft(UserKey::decode_bytes(p)?),
+            id::USER_UPDATED => Self::UserUpdated(UserUpdate::decode_bytes(p)?),
+            id::LEGACY_JOINED => Self::LegacyJoined(UserEntry::decode_legacy(p)?),
+            id::LEGACY_LISTED => Self::LegacyListed(UserEntry::decode_legacy(p)?),
             id::LEGACY_UPDATED => Self::LegacyUpdated(UserUpdate::decode_with(p, false)?),
-            id::CHAT_LINE => Self::Chat(ChatLine::decode(p)?),
-            id::ACTION_LINE => Self::Action(ActionLine::decode(p)?),
-            id::SYSTEM_LINE => Self::System(Text::decode(p)?.0),
-            id::MOTD => Self::Motd(Text::decode(p)?.0),
-            id::REDIRECT => Self::Redirect(Text::decode(p)?.0),
-            id::NAME_LINE => Self::NameLine(Text::decode(p)?.0),
+            id::CHAT_LINE => Self::Chat(ChatLine::decode_bytes(p)?),
+            id::ACTION_LINE => Self::Action(ActionLine::decode_bytes(p)?),
+            id::SYSTEM_LINE => Self::System(Text::decode_bytes(p)?.0),
+            id::MOTD => Self::Motd(Text::decode_bytes(p)?.0),
+            id::REDIRECT => Self::Redirect(Text::decode_bytes(p)?.0),
+            id::NAME_LINE => Self::NameLine(Text::decode_bytes(p)?.0),
             id::KEEPALIVE => Self::Keepalive,
             _ => Self::Unknown(f.clone()),
         })
@@ -285,6 +285,7 @@ fn legacy_entry(id: u16, e: &UserEntry) -> Result<Frame> {
 
 /// A message a client sends to the host (C→H), as the host decodes it.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum ClientMessage {
     /// `0x13ED` new-client marker (§3.1).
     NewClient,
@@ -311,15 +312,15 @@ impl ClientMessage {
     /// Decode a frame by ID. A malformed login or info update is an error: the host drops the
     /// connection (§3.3).
     pub fn from_frame(f: &Frame) -> Result<Self> {
-        let p = &f.payload[..];
+        let p = &f.payload;
         Ok(match f.id {
             id::NEW_CLIENT => Self::NewClient,
-            id::REDIRECT_NOTICE => Self::RedirectNotice(Text::decode(p)?.0),
-            id::LOGIN => Self::Login(Login::decode(p)?),
-            id::CHAT_TEXT => Self::Text(Text::decode(p)?.0),
-            id::RAW_LINE => Self::Line(Text::decode(p)?.0),
-            id::ACTION => Self::Action(Text::decode(p)?.0),
-            id::INFO_UPDATE => Self::InfoUpdate(InfoUpdate::decode(p)?),
+            id::REDIRECT_NOTICE => Self::RedirectNotice(Text::decode_bytes(p)?.0),
+            id::LOGIN => Self::Login(Login::decode_bytes(p)?),
+            id::CHAT_TEXT => Self::Text(Text::decode_bytes(p)?.0),
+            id::RAW_LINE => Self::Line(Text::decode_bytes(p)?.0),
+            id::ACTION => Self::Action(Text::decode_bytes(p)?.0),
+            id::INFO_UPDATE => Self::InfoUpdate(InfoUpdate::decode_bytes(p)?),
             id::KEEPALIVE => Self::Keepalive,
             _ => Self::Unknown(f.clone()),
         })
