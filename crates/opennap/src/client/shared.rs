@@ -58,11 +58,12 @@ pub(crate) struct Data {
 
 impl Data {
     pub fn new(cfg: ClientConfig, port: u16) -> Self {
+        let transfers = Arc::new(Transfers::new(cfg.max_upload_rate, cfg.max_download_rate));
         Self {
             nick: cfg.nick.clone(),
             cfg,
             port,
-            transfers: Arc::new(Transfers::default()),
+            transfers,
             token: CancellationToken::new(),
             next_id: AtomicU64::new(1),
             uplink: Mutex::new(None),

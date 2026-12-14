@@ -71,6 +71,11 @@ pub trait UserStore: Send + 'static {
     fn remove(&mut self, nick: &str) -> bool;
     /// Number of accounts.
     fn len(&self) -> usize;
+    /// Every account, in no particular order. A store that cannot enumerate its accounts keeps
+    /// the default, an empty list; [`Server::accounts`](super::Server::accounts) then shows none.
+    fn accounts(&self) -> Vec<Account> {
+        Vec::new()
+    }
     /// `true` without accounts.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -139,6 +144,10 @@ impl UserStore for MemoryStore {
 
     fn len(&self) -> usize {
         self.accounts.len()
+    }
+
+    fn accounts(&self) -> Vec<Account> {
+        self.accounts.values().cloned().collect()
     }
 
     fn expire(&mut self, before: u64) -> usize {
@@ -252,6 +261,10 @@ impl UserStore for FileStore {
 
     fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    fn accounts(&self) -> Vec<Account> {
+        self.inner.accounts()
     }
 
     fn expire(&mut self, before: u64) -> usize {

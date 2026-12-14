@@ -22,8 +22,11 @@ pub use blocklist::{
     serve_blocklist, spawn_blocklist_updater,
 };
 pub use client::{CacheClient, query_cache, read_node_list};
-pub use server::{CacheServer, NodeSource, answer_cache_mode, close_gracefully, encode_node_list};
-pub use udp::{SEED_UDP_PORTS, SeedLimits, SeedResponder};
+pub use server::{
+    CacheEvent, CacheServer, CacheStats, CacheStatsSnapshot, NodeSource, answer_cache_mode,
+    close_gracefully, encode_node_list,
+};
+pub use udp::{SEED_UDP_PORTS, SeedLimits, SeedResponder, SeedStep};
 use wpnp_proto::cache::NodeRecord;
 
 /// TCP ports of the community caches; all three behave identically (02-peer-cache §2.2).

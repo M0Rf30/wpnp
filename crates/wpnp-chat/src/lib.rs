@@ -16,7 +16,8 @@ pub mod list;
 pub use client::{Client, ClientConfig, Disconnect, Event, Events};
 pub use error::{Error, Result};
 pub use host::{
-    Account, ChannelAnnouncer, Host, HostConfig, HostEvent, HostEvents, RejectReason, UserInfo,
+    Account, BanInfo, ChannelAnnouncer, Host, HostConfig, HostEvent, HostEvents, HostSnapshot,
+    PasswordCheck, RejectReason, UserInfo,
 };
 pub use list::ChannelLister;
 

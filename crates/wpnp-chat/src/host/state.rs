@@ -15,8 +15,8 @@ use wpnp_proto::chat::{
 use wpnp_proto::frame::Frame;
 use wpnp_proto::types::{RawString, UserName};
 
-use super::config::HostConfig;
-use super::{HostEvent, RejectReason, UserInfo};
+use super::config::{Account, HostConfig};
+use super::{BanInfo, HostEvent, RejectReason, UserInfo};
 use crate::raw;
 
 /// Colour escape of a default system line (`03 08`, 06-chat §7).
@@ -189,12 +189,75 @@ impl State {
         self.bans.iter().any(|b| b.ip == ip)
     }
 
+    /// The active bans, expired ones dropped.
+    pub(super) fn ban_list(&mut self) -> Vec<BanInfo> {
+        let now = Instant::now();
+        self.bans.retain(|b| b.expires.is_none_or(|e| e > now));
+        self.bans
+            .iter()
+            .map(|b| BanInfo {
+                ip: b.ip,
+                remaining: b.expires.map(|e| e.saturating_duration_since(now)),
+            })
+            .collect()
+    }
+
     pub(super) fn ban(&mut self, ip: IpAddr, minutes: u32) {
         self.bans.retain(|b| b.ip != ip);
         let expires =
             (minutes > 0).then(|| Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
         self.bans.push(Ban { ip, expires });
         self.emit(HostEvent::Banned { ip });
+        self.emit(HostEvent::BansChanged);
+    }
+
+    /// Lift the ban of an address; false when there was none.
+    pub(super) fn unban(&mut self, ip: IpAddr) -> bool {
+        let before = self.bans.len();
+        self.bans.retain(|b| b.ip != ip);
+        let removed = self.bans.len() != before;
+        if removed {
+            self.emit(HostEvent::BansChanged);
+        }
+        removed
+    }
+
+    pub(super) fn clear_bans(&mut self) {
+        if !self.bans.is_empty() {
+            self.bans.clear();
+            self.emit(HostEvent::BansChanged);
+        }
+    }
+
+    /// Add a login account or replace the one with the same name.
+    pub(super) fn set_account(&mut self, acct: Account) {
+        self.cfg.accounts.retain(|a| a.name != acct.name);
+        self.cfg.accounts.push(acct);
+        self.emit(HostEvent::AccountsChanged);
+    }
+
+    pub(super) fn remove_account(&mut self, name: &[u8]) -> bool {
+        let before = self.cfg.accounts.len();
+        self.cfg.accounts.retain(|a| a.name.as_bytes() != name);
+        let removed = self.cfg.accounts.len() != before;
+        if removed {
+            self.emit(HostEvent::AccountsChanged);
+        }
+        removed
+    }
+
+    pub(super) fn clear_accounts(&mut self) {
+        if !self.cfg.accounts.is_empty() {
+            self.cfg.accounts.clear();
+            self.emit(HostEvent::AccountsChanged);
+        }
+    }
+
+    pub(super) fn set_muzzled(&mut self, idx: usize, on: bool) {
+        self.users[idx].muzzled = on;
+        self.emit(HostEvent::UserChanged {
+            name: self.users[idx].entry.name.clone(),
+        });
     }
 
     // -- delivery ----------------------------------------------------------------------------
@@ -405,11 +468,13 @@ impl State {
         let flags = self.flags_for(level);
         let u = &mut self.users[idx];
         u.level = level;
+        let name = u.entry.name.clone();
         if u.entry.flags != flags {
             let old = u.entry.key();
             u.entry.flags = flags;
             self.announce_update(idx, old);
         }
+        self.emit(HostEvent::UserChanged { name });
     }
 
     /// `0x65`: returns false when the new name is rejected and the connection must close.
@@ -556,6 +621,7 @@ impl State {
 
     pub(super) fn rename_channel(&mut self, base: RawString) {
         self.cfg.base = base.clone();
+        self.emit(HostEvent::SettingsChanged);
         self.broadcast(&HostMessage::Renamed(base));
     }
 }

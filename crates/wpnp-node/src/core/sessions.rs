@@ -18,7 +18,7 @@ use wpnp_proto::types::{LineType, QueueStatus, RawString, UserName};
 
 use super::txn::Pending;
 use super::{Admission, Core, SessionId, lossy};
-use crate::events::{Metrics, NodeEvent};
+use crate::events::{Metrics, NodeEvent, SecondaryInfo};
 use crate::index::FileIndex;
 use crate::session::{FloodGuard, RecentSearches, SearchLimiter};
 use crate::table::Filter;
@@ -115,6 +115,28 @@ impl Core {
             },
         );
         Admission::Accept(id)
+    }
+
+    /// The logged-in secondaries, sorted by name.
+    pub(super) fn secondary_infos(&self, now: Instant) -> Vec<SecondaryInfo> {
+        let mut v: Vec<SecondaryInfo> = self
+            .sessions
+            .values()
+            .filter_map(|s| {
+                let l = s.login.as_ref()?;
+                Some(SecondaryInfo {
+                    name: lossy(l.name.0.as_bytes()),
+                    addr: SocketAddr::V4(SocketAddrV4::new(*s.addr.ip(), l.tcp_port)),
+                    client_id: l.client_id,
+                    line_type: l.line_type,
+                    files: s.index.len(),
+                    index_bytes: s.index.bytes(),
+                    online: now.saturating_duration_since(l.since),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
     }
 
     pub(super) fn on_session_open(&mut self, id: SessionId, now: Instant) {

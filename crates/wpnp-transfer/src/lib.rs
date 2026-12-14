@@ -8,7 +8,7 @@
 //! | [`upload`] | 05 §4, §5 | upload slots and queue, GET (offset and range mode) and push |
 //! | [`direct`] | 05 §4 | the plain-text direct connection primitives, usable without WPN signalling |
 //! | [`download`] | 05 §2, §4 | downloads with resume, direct and firewalled |
-//! | [`manager`] | 05 §2 | [`TransferManager`]: ties the above to a primary session |
+//! | [`manager`] | 05 §2 | [`TransferManager`]: ties the above to a primary session; re-attachable, with by-id control, pause/resume, rate limits and an upload hold |
 
 pub mod direct;
 pub mod download;
@@ -18,13 +18,14 @@ pub mod hash;
 pub mod manager;
 pub mod mp3;
 pub mod names;
+pub mod rate;
 pub mod share;
 mod stream;
 pub mod upload;
 
 pub use download::{DownloadConfig, DownloadHandle, DownloadRequest, ExistsPolicy, RangePolicy};
 pub use error::{DownloadError, Error, Result};
-pub use event::{DownloadEvent, TransferEvent, TransferEvents, UploadEvent};
+pub use event::{Direction, DownloadEvent, TransferEvent, TransferEvents, UploadEvent};
 pub use manager::{Signal, TransferConfig, TransferManager};
 pub use share::{ScanDiff, ShareConfig, ShareFile, ShareIndex, ShareRoot, Snapshot};
-pub use upload::UploadConfig;
+pub use upload::{UploadConfig, UploadInfo, UploadState};

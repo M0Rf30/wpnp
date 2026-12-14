@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 use tokio::time::timeout;
 use wpnp_proto::transfer::direct::{MAX_OUTSTANDING_RANGES, RangeAction, RangeRecord};
 
+use crate::rate::Flow;
 use crate::share::{MAX_FILE_SIZE, ShareFile};
 use crate::stream::{timed_out, try_read_now};
 
@@ -60,13 +61,14 @@ async fn send_span<W: AsyncWrite + Unpin>(
     from: u64,
     to: u64,
     idle: Duration,
+    flow: &Flow,
     on_bytes: &mut impl FnMut(u64),
 ) -> io::Result<()> {
     file.seek(SeekFrom::Start(from)).await?;
     let mut buf = vec![0u8; CHUNK];
     let mut left = to - from;
     while left > 0 {
-        let want = left.min(CHUNK as u64) as usize;
+        let want = left.min(flow.chunk(CHUNK) as u64) as usize;
         let n = file.read(&mut buf[..want]).await?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -74,6 +76,7 @@ async fn send_span<W: AsyncWrite + Unpin>(
         write_idle(w, &buf[..n], idle).await?;
         left -= n as u64;
         on_bytes(n as u64);
+        flow.pass(n).await;
     }
     Ok(())
 }
@@ -85,9 +88,10 @@ pub(crate) async fn send_from_offset<W: AsyncWrite + Unpin>(
     offset: u64,
     len: u64,
     idle: Duration,
+    flow: &Flow,
     mut on_bytes: impl FnMut(u64),
 ) -> io::Result<u64> {
-    send_span(w, file, offset, len, idle, &mut on_bytes).await?;
+    send_span(w, file, offset, len, idle, flow, &mut on_bytes).await?;
     w.flush().await?;
     Ok(len - offset)
 }
@@ -104,6 +108,7 @@ pub(crate) async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
     file: &mut File,
     len: u64,
     idle: Duration,
+    flow: &Flow,
     mut on_bytes: impl FnMut(u64),
 ) -> io::Result<u64> {
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -172,7 +177,7 @@ pub(crate) async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
             end: end as u32,
         };
         write_idle(&mut wr, &header.to_bytes(), idle).await?;
-        send_span(&mut wr, file, start, end, idle, &mut |n| {
+        send_span(&mut wr, file, start, end, idle, flow, &mut |n| {
             sent += n;
             on_bytes(n);
         })

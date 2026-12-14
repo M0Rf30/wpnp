@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use wpnp_net::conn::HandshakeOptions;
 use wpnp_net::listener::ClassifyOptions;
 use wpnp_proto::cache::{Blocklist, NodeRecord};
 
-use crate::config::NodeConfig;
-use crate::core::{Core, Env, Msg, Shared};
+use crate::config::{NodeConfig, Tuning};
+use crate::core::{Core, Env, Msg, Query, Shared};
 use crate::error::{Error, Result};
-use crate::events::{Metrics, MetricsSnapshot, NodeEvent, NodeStatus};
+use crate::events::{LinkInfo, Metrics, MetricsSnapshot, NodeEvent, NodeStatus, SecondaryInfo};
 use crate::hooks::{ChannelAnnouncer, ConnectionHandler};
 use crate::net::{AcceptCtx, accept_loop, udp_loop};
 
@@ -88,11 +88,13 @@ impl PrimaryNodeBuilder {
         let (tx, rx) = mpsc::channel(CORE_QUEUE);
         let (events, _) = broadcast::channel(1024);
         let (status_tx, status_rx) = watch::channel(NodeStatus::default());
+        let (tuning_tx, tuning_rx) = watch::channel(Tuning::of(&cfg));
         let (done_tx, done_rx) = watch::channel(false);
         let metrics = Arc::new(Metrics::default());
         let shared = Arc::new(Shared {
             events: events.clone(),
             status: status_tx,
+            tuning: tuning_tx,
             metrics: metrics.clone(),
         });
         let handle = NodeHandle {
@@ -101,6 +103,7 @@ impl PrimaryNodeBuilder {
             events,
             status: status_rx,
             metrics,
+            tuning: tuning_rx,
             tx: tx.clone(),
             done: done_rx,
         };
@@ -210,6 +213,7 @@ pub struct NodeHandle {
     events: broadcast::Sender<NodeEvent>,
     status: watch::Receiver<NodeStatus>,
     metrics: Arc<Metrics>,
+    tuning: watch::Receiver<Tuning>,
     tx: mpsc::Sender<Msg>,
     done: watch::Receiver<bool>,
 }
@@ -281,6 +285,68 @@ impl NodeHandle {
             .send(Msg::AddPeer(record))
             .await
             .map_err(|_| Error::Stopped)
+    }
+
+    async fn ask<T>(&self, query: impl FnOnce(oneshot::Sender<T>) -> Query) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Msg::Query(query(tx)))
+            .await
+            .map_err(|_| Error::Stopped)?;
+        rx.await.map_err(|_| Error::Stopped)
+    }
+
+    /// The logged-in secondaries with their addresses, line types and index sizes, sorted by
+    /// name.
+    ///
+    /// # Errors
+    /// [`Error::Stopped`] when the node has stopped.
+    pub async fn secondaries(&self) -> Result<Vec<SecondaryInfo>> {
+        self.ask(Query::Secondaries).await
+    }
+
+    /// The established P-links, sorted by peer address.
+    ///
+    /// # Errors
+    /// [`Error::Stopped`] when the node has stopped.
+    pub async fn links(&self) -> Result<Vec<LinkInfo>> {
+        self.ask(Query::Links).await
+    }
+
+    /// Up to `max` live entries of the node table, sorted by address. `c1` and `c2` of each
+    /// record are the primary and secondary slots the node advertised last.
+    ///
+    /// # Errors
+    /// [`Error::Stopped`] when the node has stopped.
+    pub async fn known_nodes(&self, max: usize) -> Result<Vec<NodeRecord>> {
+        self.ask(|tx| Query::Nodes(max, tx)).await
+    }
+
+    /// Disconnect the secondary with this full user name (see [`SecondaryInfo::name`]); `true`
+    /// when there was one.
+    ///
+    /// # Errors
+    /// [`Error::Stopped`] when the node has stopped.
+    pub async fn kick_secondary(&self, name: &str) -> Result<bool> {
+        let name = name.as_bytes().to_vec();
+        self.ask(|tx| Query::Kick(name, tx)).await
+    }
+
+    /// The settings that can change while the node runs.
+    #[must_use]
+    pub fn tuning(&self) -> Tuning {
+        *self.tuning.borrow()
+    }
+
+    /// Change slot limits and admission and search budgets without a restart (a changed
+    /// bandwidth setting is [`Tuning::with_bandwidth`]). Existing sessions and links stay; the
+    /// next admission, advertisement and search use the new values. Returns the settings now in
+    /// force.
+    ///
+    /// # Errors
+    /// [`Error::Stopped`] when the node has stopped.
+    pub async fn set_tuning(&self, tuning: Tuning) -> Result<Tuning> {
+        self.ask(|tx| Query::Tune(tuning, tx)).await
     }
 
     /// Stop the node and wait until it has.

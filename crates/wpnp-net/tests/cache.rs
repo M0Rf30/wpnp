@@ -136,6 +136,37 @@ async fn client_server_round_trip() {
 }
 
 #[tokio::test]
+async fn the_server_counts_the_sessions_it_serves() {
+    let source: Vec<NodeRecord> = (1..=12).map(|i| node(i, 1, 1, 1)).collect();
+    let (l, port) = bind().await;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = CacheServer::new(source).observer(move |e| log.lock().expect("log").push(*e));
+    let stats = server.stats();
+    tokio::spawn(server.serve(l));
+
+    let client = CacheClient::with_hosts(vec!["127.0.0.1".into()], vec![port]).timeout(STEP);
+    client.fetch_nodes().await.expect("nodes");
+    client.fetch_nodes().await.expect("nodes");
+    let t0 = std::time::Instant::now();
+    while stats.snapshot().sessions < 2 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            stats.snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stats.snapshot().session_errors, 0);
+    let seen = seen.lock().expect("log");
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter()
+            .all(|e| matches!(e, wpnp_net::cache::CacheEvent::Session { ok: true, .. }))
+    );
+}
+
+#[tokio::test]
 async fn client_skips_dead_hosts_and_ports() {
     let source: Vec<NodeRecord> = (1..=12).map(|i| node(i, 1, 1, 1)).collect();
     let (l, port) = bind().await;

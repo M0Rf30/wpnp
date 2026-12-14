@@ -1,6 +1,8 @@
 //! Loopback scenarios: two primaries (127.0.0.1 and 127.0.0.2) linked over P-link and UDP, with
 //! secondary clients of `wpnp-net` on both. Real sockets and real time with shortened timers.
 
+#![allow(clippy::assert_is_empty)]
+
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +16,9 @@ use wpnp_net::Error as NetError;
 use wpnp_net::secondary::{
     Event, Events, SearchOptions, Secondary, SecondaryConfig, ShareEntry, UserRef,
 };
-use wpnp_node::{ChannelAnnouncer, NodeConfig, NodeHandle, PrimaryNode, SlotLimits, Timers};
+use wpnp_node::{
+    ChannelAnnouncer, NodeConfig, NodeEvent, NodeHandle, PrimaryNode, SeedKind, SlotLimits, Timers,
+};
 use wpnp_proto::Payload;
 use wpnp_proto::cache::Blocklist;
 use wpnp_proto::chat::id::{LIST_ENTRY, LIST_REQUEST};
@@ -787,4 +791,151 @@ async fn link_to_a_silent_peer_stays_up() {
     }
     n.shutdown().await;
     assert!(drain.await.unwrap() > 0, "no keepalive was written");
+}
+
+#[tokio::test]
+async fn the_handle_lists_secondaries_links_and_nodes_and_can_kick() {
+    let (a, b) = mesh().await;
+    let (alice, mut events) = login(
+        &a,
+        "alice123",
+        vec![entry("C:\\m\\a.mp3", 10), entry("C:\\m\\b.mp3", 20)],
+    )
+    .await;
+    // the index upload is throttled: wait until both files are in
+    let infos = timeout(LONG, async {
+        loop {
+            let v = a.secondaries().await.unwrap();
+            if v.first().is_some_and(|i| i.files == 2) {
+                return v;
+            }
+            tokio::time::sleep(ms(20)).await;
+        }
+    })
+    .await
+    .expect("the index arrives");
+    assert_eq!(infos.len(), 1);
+    let info = &infos[0];
+    assert_eq!(info.name, alice.info().user_name.to_string());
+    assert_eq!(info.addr, SocketAddr::new(A_IP.into(), 7000));
+    assert_eq!(info.client_id, alice.info().client_id);
+    assert!(info.index_bytes > 0);
+    assert!(b.secondaries().await.unwrap().is_empty());
+
+    let links = a.links().await.unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].peer, B_IP);
+    assert_ne!(
+        links[0].outgoing,
+        b.links().await.unwrap()[0].outgoing,
+        "one side connected"
+    );
+    let nodes = b.known_nodes(10).await.unwrap();
+    assert!(nodes.iter().any(|n| n.ip == A_IP), "{nodes:?}");
+    assert!(b.known_nodes(0).await.unwrap().is_empty());
+
+    assert!(a.kick_secondary(&info.name).await.unwrap());
+    next_event(&mut events, |e| match e {
+        Event::Disconnected(_) => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(a.wait_status(|s| s.secondaries == 0, LONG).await.is_some());
+    assert!(a.secondaries().await.unwrap().is_empty());
+    assert!(!a.kick_secondary(&info.name).await.unwrap(), "already gone");
+
+    a.shutdown().await;
+    assert!(
+        a.secondaries().await.is_err(),
+        "a stopped node cannot answer"
+    );
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn limits_can_be_changed_while_the_node_runs() {
+    let b = start_with(B_IP, "nodeb", &[], limits(), None).await;
+    let a = start_with(A_IP, "nodea", &[b.record()], limits(), None).await;
+    assert_eq!(a.tuning().limits, limits());
+    let (_first, _e1) = login(&a, "alice123", Vec::new()).await;
+
+    // no slot for a second session once the maximum is 1
+    let mut t = a.tuning();
+    t.limits = SlotLimits::new(5, 1, 5, 5, 5);
+    assert_eq!(a.set_tuning(t).await.unwrap(), t);
+    assert_eq!(a.tuning(), t, "the handle reads what is in force");
+    let cfg = SecondaryConfig::new(RawString::new("carol123").unwrap());
+    let err = Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+        .await
+        .expect_err("full");
+    assert!(matches!(err, NetError::CacheMode(_)), "{err}");
+    assert_eq!(a.status().secondaries, 1, "the existing session stays");
+
+    // a bandwidth setting selects a row of the table; the per-address cap works too
+    let t = a.tuning().with_bandwidth(8192);
+    assert_eq!(t.limits, SlotLimits::new(10, 14, 7, 8, 9));
+    let mut t = a.set_tuning(t).await.unwrap();
+    t.max_sessions_per_ip = 1;
+    a.set_tuning(t).await.unwrap();
+    assert!(
+        Secondary::connect_addr(SocketAddr::V4(a.tcp_addr()), &cfg)
+            .await
+            .is_err(),
+        "one session from this address already"
+    );
+    t.max_sessions_per_ip = 16;
+    a.set_tuning(t).await.unwrap();
+    let (_second, _e2) = login(&a, "carol123", Vec::new()).await;
+    assert_eq!(a.status().secondaries, 2);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn seed_datagrams_are_reported_and_counted() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let mut events = n.subscribe();
+    let sock = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let from = match sock.local_addr().unwrap() {
+        SocketAddr::V4(a) => a,
+        SocketAddr::V6(_) => unreachable!(),
+    };
+    let tok = udp_token_generate(5, [1, 2, 3, 4]);
+    let seed = [
+        (
+            UdpMessage::SeedQuery(wpnp_proto::udp::SeedQuery { token: tok }),
+            SeedKind::Query,
+        ),
+        (
+            UdpMessage::SeedAnswer(wpnp_proto::udp::SeedAnswer {
+                wants_upload: false,
+                echo: tok,
+                token: tok,
+                interval: 2000,
+            }),
+            SeedKind::Answer,
+        ),
+        (
+            UdpMessage::SeedUpload(wpnp_proto::udp::SeedUpload {
+                echo: [7; 12],
+                nodes: Vec::new(),
+            }),
+            SeedKind::Upload,
+        ),
+    ];
+    for (m, _) in &seed {
+        assert!(probe_silent(&sock, n.udp_addr(), m, ms(100)).await, "{m:?}");
+    }
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        if let NodeEvent::SeedDatagram { from: f, kind } =
+            timeout(LONG, events.recv()).await.unwrap().unwrap()
+        {
+            assert_eq!(f, from);
+            got.push(kind);
+        }
+    }
+    assert_eq!(got, seed.map(|(_, k)| k));
+    assert_eq!(n.metrics().seed_in, 3);
+    n.shutdown().await;
 }

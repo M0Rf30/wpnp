@@ -108,4 +108,7 @@ pub enum DownloadError {
     /// Cancelled by the caller.
     #[error("cancelled")]
     Cancelled,
+    /// Paused by the caller; the part file and the request are kept.
+    #[error("paused")]
+    Paused,
 }

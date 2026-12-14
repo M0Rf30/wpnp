@@ -29,21 +29,23 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
+use wpnp_transfer::rate::Flow;
 
 pub use config::{ClientConfig, DEFAULT_CLIENT_INFO, ReconnectPolicy, ShareStyle};
 pub use data::DataServer;
 pub use events::{
-    Browse, ChannelEvent, ChannelJoin, Disconnect, Event, Events, TransferEvent, WhoisReply,
+    Browse, BrowseStream, BrowseSummary, ChannelEvent, ChannelJoin, Disconnect, Event, Events,
+    TransferEvent, WhoisReply,
 };
 pub use search::SearchStream;
 pub use share::{announce_frames, diff_frames, proto_file, virtual_path, wire_path};
 pub use shared::ServerInfo;
-pub use transfer::{Download, DownloadOutcome, DownloadRequest, Progress};
+pub use transfer::{Download, DownloadOutcome, DownloadRequest, Progress, UploadInfo, UploadState};
 
 use self::events::EventTx;
 use self::session::{Cmd, Session, check_frame};
 use self::shared::Shared;
-use self::transfer::{PendingDownload, dial, read_list};
+use self::transfer::{PendingDownload, dial, read_list, read_list_into};
 use crate::error::{Error, Result};
 use crate::proto::{
     ChannelInfo, ChannelInfoExt, ChannelMember, ClientMsg, Frame, LinkSpeed, NapCodec,
@@ -344,11 +346,75 @@ impl Client {
         .await
     }
 
+    /// Browse a user through the server and receive the files as they arrive (`211` → `212` …
+    /// `213`). See [`BrowseStream`].
+    pub fn browse_stream(&self, nick: impl Into<Text>) -> Result<BrowseStream> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (end, end_rx) = oneshot::channel();
+        self.cmd(Cmd::BrowseStream {
+            nick: nick.into(),
+            max: None,
+            tx,
+            end,
+        })?;
+        Ok(BrowseStream::new(rx, end_rx))
+    }
+
     /// Browse a user directly (`640`/`641`, then `GETLIST` or the target's `SENDLIST`).
     pub async fn browse_direct(&self, nick: impl Into<Text>) -> Result<Browse> {
         let nick = nick.into();
         let cfg = &self.h.sh.cfg;
-        let mut wait = self.h.sh.transfers.expect_list(&nick);
+        let conn = self.open_direct(&nick).await?;
+        tokio::time::timeout(
+            cfg.browse_timeout,
+            read_list(conn, nick, cfg.max_browse_entries, cfg.data_idle_timeout),
+        )
+        .await
+        .map_err(|_| Error::Timeout("browse"))?
+    }
+
+    /// Browse a user directly and receive the files as they arrive. The connection is set up
+    /// first (an error here is returned); read errors and the browse timeout end the stream
+    /// without a [`summary`](BrowseStream::summary). See [`BrowseStream`].
+    pub async fn browse_direct_stream(&self, nick: impl Into<Text>) -> Result<BrowseStream> {
+        let nick = nick.into();
+        let conn = self.open_direct(&nick).await?;
+        let sh = Arc::clone(&self.h.sh);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (end, end_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let cfg = &sh.cfg;
+            let mut files = 0;
+            let read = tokio::time::timeout(
+                cfg.browse_timeout,
+                read_list_into(
+                    conn,
+                    nick,
+                    cfg.max_browse_entries,
+                    cfg.data_idle_timeout,
+                    |f| {
+                        files += 1;
+                        let _ = tx.send(f);
+                    },
+                ),
+            );
+            tokio::select! {
+                r = read => {
+                    if let Ok(Ok(nick)) = r {
+                        let _ = end.send(BrowseSummary { nick, files, ip: None, online: true });
+                    }
+                }
+                () = tx.closed() => {}
+                () = sh.token.cancelled() => {}
+            }
+        });
+        Ok(BrowseStream::new(rx, end_rx))
+    }
+
+    /// The data connection of a direct browse, ready to read the list from.
+    async fn open_direct(&self, nick: &Text) -> Result<transfer::Conn> {
+        let cfg = &self.h.sh.cfg;
+        let mut wait = self.h.sh.transfers.expect_list(nick);
         let (ip, port) = self
             .request(
                 |reply| Cmd::DirectBrowse {
@@ -359,7 +425,7 @@ impl Client {
                 "direct browse",
             )
             .await?;
-        let conn = if port == 0 {
+        if port == 0 {
             // The target is firewalled and connects to us.
             if self.h.sh.firewalled() {
                 return Err(Error::Transfer(
@@ -369,21 +435,15 @@ impl Client {
             tokio::time::timeout(cfg.request_timeout, &mut wait.rx)
                 .await
                 .map_err(|_| Error::Timeout("the target's connection"))?
-                .map_err(|_| Error::Closed)?
+                .map_err(|_| Error::Closed)
         } else {
             let lim = cfg.data_connect_timeout;
             let stream = dial(SocketAddr::new(ip.into(), port), lim).await?;
             let mut conn = BufReader::new(stream);
             conn.write_all(b"GETLIST").await?;
             conn.flush().await?;
-            conn
-        };
-        tokio::time::timeout(
-            cfg.browse_timeout,
-            read_list(conn, nick, cfg.max_browse_entries, cfg.data_idle_timeout),
-        )
-        .await
-        .map_err(|_| Error::Timeout("browse"))?
+            Ok(conn)
+        }
     }
 
     // ---- users ----
@@ -559,6 +619,20 @@ impl Client {
         self.send(ClientMsg::UnshareAll)
     }
 
+    // ---- uploads ----
+
+    /// The uploads that hold a slot; see [`DataServer::uploads`].
+    #[must_use]
+    pub fn uploads(&self) -> Vec<UploadInfo> {
+        self.h.data.uploads()
+    }
+
+    /// Withdraw or stop an upload; see [`DataServer::cancel_upload`].
+    #[allow(clippy::must_use_candidate)]
+    pub fn cancel_upload(&self, id: u64) -> bool {
+        self.h.data.cancel_upload(id)
+    }
+
     // ---- downloads ----
 
     /// Request a file (`203`) and download it when the server answers. Several downloads can
@@ -568,6 +642,7 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         let (ptx, prx) = watch::channel(Progress::default());
         let cancel = CancellationToken::new();
+        let flow = Arc::new(Flow::new(Arc::clone(&sh.transfers.download_limit)));
         let id = sh.id();
         self.cmd(Cmd::Download(PendingDownload {
             id,
@@ -575,6 +650,7 @@ impl Client {
             reply: tx,
             progress: ptx,
             cancel: cancel.clone(),
+            flow: Arc::clone(&flow),
             deadline: Instant::now() + sh.cfg.offer_timeout,
         }))?;
         Ok(Download {
@@ -582,6 +658,7 @@ impl Client {
             rx,
             progress: prx,
             cancel,
+            flow,
         })
     }
 }

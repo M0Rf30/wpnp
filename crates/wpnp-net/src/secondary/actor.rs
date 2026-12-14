@@ -334,7 +334,15 @@ where
                 if let Some(tx) = pending.browses.get(&key)
                     && tx.send(BrowseMsg::Entry(Box::new(e.file))).is_err()
                 {
+                    // The receiver is gone (dropped or given up): stop the primary, whether or
+                    // not its own abort command has been processed yet.
                     pending.browses.remove(&key);
+                    let end = SecondaryMessage::BrowseEnd(BrowseEnd {
+                        peer: e.peer,
+                        user: e.user,
+                    })
+                    .to_frame()?;
+                    self.write(end, last_sent).await?;
                 }
             }
             PrimaryMessage::BrowseFinished(d) | PrimaryMessage::BrowseFinishedAlt(d) => {

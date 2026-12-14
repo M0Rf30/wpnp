@@ -20,7 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -43,6 +43,7 @@ use crate::error::{DownloadError, Error, Result};
 use crate::event::{DownloadEvent, EventSink};
 use crate::hash::hash_file;
 use crate::manager::Signal;
+use crate::rate::{Flow, Flows};
 use crate::share::PART_SUFFIX;
 use crate::stream::{BoxedStream, Duplex, connect_and_greet};
 
@@ -169,7 +170,7 @@ impl DownloadRequest {
 #[derive(Debug)]
 pub struct DownloadHandle {
     id: u64,
-    cancel: Arc<Notify>,
+    ctl: Arc<Control>,
     task: JoinHandle<std::result::Result<PathBuf, DownloadError>>,
 }
 
@@ -183,7 +184,16 @@ impl DownloadHandle {
     /// Stop the download. The part file is kept. The uploader is not told (the protocol has no
     /// message for it); a reserved slot there lapses by itself.
     pub fn cancel(&self) {
-        self.cancel.notify_one();
+        self.ctl.stop(false);
+    }
+
+    /// Stop the download without giving it up: the part file is kept, the end is reported as
+    /// [`DownloadError::Paused`] and the manager keeps the request, so
+    /// [`TransferManager::resume_download`](crate::TransferManager::resume_download) continues
+    /// it from the part file under the same id. The protocol has no way to suspend a transfer in
+    /// place, so a resumed download asks the uploader again (and may queue again).
+    pub fn pause(&self) {
+        self.ctl.stop(true);
     }
 
     /// Wait for the end; the path of the finished file on success.
@@ -191,6 +201,20 @@ impl DownloadHandle {
         self.task
             .await
             .unwrap_or_else(|e| Err(DownloadError::File(e.to_string())))
+    }
+}
+
+/// The stop switch of a running download.
+#[derive(Debug, Default)]
+struct Control {
+    notify: Notify,
+    pause: AtomicBool,
+}
+
+impl Control {
+    fn stop(&self, pause: bool) {
+        self.pause.store(pause, Ordering::Relaxed);
+        self.notify.notify_one();
     }
 }
 
@@ -206,6 +230,7 @@ type Key = (UserName, RawString);
 
 struct Entry {
     id: u64,
+    ctl: Arc<Control>,
     total: u64,
     tx: mpsc::UnboundedSender<DlSignal>,
     push: Option<oneshot::Sender<BoxedStream>>,
@@ -218,6 +243,9 @@ pub(crate) struct DownloadHub {
     listen_port: u16,
     next_id: AtomicU64,
     active: Mutex<HashMap<Key, Entry>>,
+    /// Paused downloads by id, with what is needed to start them again.
+    paused: Mutex<HashMap<u64, DownloadRequest>>,
+    flows: Flows,
 }
 
 /// Path of the part file of `dest`.
@@ -242,55 +270,145 @@ impl DownloadHub {
             listen_port,
             next_id: AtomicU64::new(1),
             active: Mutex::new(HashMap::new()),
+            paused: Mutex::new(HashMap::new()),
+            flows: Flows::new(),
         })
+    }
+
+    pub(crate) fn flows(&self) -> &Flows {
+        &self.flows
+    }
+
+    fn lock_paused(&self) -> std::sync::MutexGuard<'_, HashMap<u64, DownloadRequest>> {
+        self.paused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `id` is a running or paused download.
+    pub(crate) fn knows(&self, id: u64) -> bool {
+        self.lock().values().any(|e| e.id == id) || self.lock_paused().contains_key(&id)
+    }
+
+    /// Cancel running or paused download `id`; `false` when there is none.
+    pub(crate) fn cancel(&self, id: u64) -> bool {
+        if let Some(e) = self.lock().values().find(|e| e.id == id) {
+            e.ctl.stop(false);
+            return true;
+        }
+        let Some(req) = self.lock_paused().remove(&id) else {
+            return false;
+        };
+        self.flows.remove(id);
+        self.events.download(
+            id,
+            &req.user,
+            &req.path,
+            DownloadEvent::Failed(DownloadError::Cancelled),
+        );
+        true
+    }
+
+    /// Pause running download `id`; `false` when it is not running.
+    pub(crate) fn pause(&self, id: u64) -> bool {
+        match self.lock().values().find(|e| e.id == id) {
+            Some(e) => {
+                e.ctl.stop(true);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Start paused download `id` again.
+    pub(crate) fn resume(self: &Arc<Self>, id: u64) -> Result<DownloadHandle> {
+        let req = self
+            .lock_paused()
+            .remove(&id)
+            .ok_or(Error::InvalidRequest("download is not paused"))?;
+        self.start_with(Some(id), req)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Key, Entry>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn start(self: &Arc<Self>, req: DownloadRequest) -> Result<DownloadHandle> {
+    /// Start a download under `id`, or under the next free automatic id.
+    pub(crate) fn start_with(
+        self: &Arc<Self>,
+        id: Option<u64>,
+        req: DownloadRequest,
+    ) -> Result<DownloadHandle> {
         if req.hash.size == 0 {
             return Err(Error::InvalidRequest("file size is 0"));
         }
         if req.dest.file_name().is_none() {
             return Err(Error::InvalidRequest("destination has no file name"));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let key = (req.user.clone(), req.path.clone());
-        {
+        let ctl = Arc::new(Control::default());
+        let id = {
             let mut active = self.lock();
             if active.contains_key(&key) {
                 return Err(Error::AlreadyDownloading);
             }
+            let id = match id {
+                Some(id) => {
+                    if active.values().any(|e| e.id == id) || self.lock_paused().contains_key(&id) {
+                        return Err(Error::InvalidRequest("download id is in use"));
+                    }
+                    self.next_id
+                        .fetch_max(id.saturating_add(1), Ordering::Relaxed);
+                    id
+                }
+                None => loop {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    if !active.values().any(|e| e.id == id) && !self.lock_paused().contains_key(&id)
+                    {
+                        break id;
+                    }
+                },
+            };
             active.insert(
                 key.clone(),
                 Entry {
                     id,
+                    ctl: Arc::clone(&ctl),
                     total: u64::from(req.hash.size),
                     tx,
                     push: None,
                 },
             );
-        }
-        let cancel = Arc::new(Notify::new());
+            id
+        };
         let this = Arc::clone(self);
-        let c = Arc::clone(&cancel);
+        let c = Arc::clone(&ctl);
         let task = tokio::spawn(async move {
             let job = Job {
                 hub: Arc::clone(&this),
                 id,
+                flow: this.flows.flow(id),
                 req,
                 rx,
                 landed: None,
             };
             let user = job.req.user.clone();
             let path = job.req.path.clone();
+            let again = job.req.clone();
             let result = tokio::select! {
                 r = job.run() => r,
-                () = c.notified() => Err(DownloadError::Cancelled),
+                () = c.notify.notified() => Err(if c.pause.load(Ordering::Relaxed) {
+                    DownloadError::Paused
+                } else {
+                    DownloadError::Cancelled
+                }),
             };
+            // The request is parked before the download leaves the active table, so a resume
+            // that follows the event always finds it.
+            if result == Err(DownloadError::Paused) {
+                this.lock_paused().insert(id, again);
+            } else {
+                this.flows.remove(id);
+            }
             {
                 let mut active = this.lock();
                 if active.get(&key).is_some_and(|e| e.id == id) {
@@ -312,7 +430,7 @@ impl DownloadHub {
             }
             result
         });
-        Ok(DownloadHandle { id, cancel, task })
+        Ok(DownloadHandle { id, ctl, task })
     }
 
     fn send_signal(&self, key: &Key, sig: DlSignal) {
@@ -407,6 +525,7 @@ enum Opening {
 struct Job {
     hub: Arc<DownloadHub>,
     id: u64,
+    flow: Arc<Flow>,
     req: DownloadRequest,
     rx: mpsc::UnboundedReceiver<DlSignal>,
     /// Where the finished file went (differs from `req.dest` when that name was taken).
@@ -772,11 +891,15 @@ impl Job {
             total: sink.total,
             reason,
         };
-        match timeout(self.hub.cfg.idle_timeout, stream.read(buf)).await {
+        let want = self.flow.chunk(buf.len());
+        match timeout(self.hub.cfg.idle_timeout, stream.read(&mut buf[..want])).await {
             Err(_) => Err(gone("no data".into())),
             Ok(Err(e)) => Err(gone(e.to_string())),
             Ok(Ok(0)) => Err(gone("connection closed".into())),
-            Ok(Ok(n)) => Ok(n),
+            Ok(Ok(n)) => {
+                self.flow.pass(n).await;
+                Ok(n)
+            }
         }
     }
 

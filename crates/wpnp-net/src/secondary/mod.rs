@@ -9,12 +9,14 @@
 //! for the transfer crate. Other crates send raw frames with [`Secondary::send_frame`].
 
 mod actor;
+mod browse;
 mod client;
 mod config;
 mod events;
 mod search;
 
+pub use browse::BrowseStream;
 pub use client::{Secondary, SessionInfo};
 pub use config::{SecondaryConfig, ShareEntry};
 pub use events::{Disconnect, Event, Events, PrivateMessage, UserRef};
-pub use search::{SearchOptions, SearchStream};
+pub use search::{SearchEnd, SearchOptions, SearchStream};

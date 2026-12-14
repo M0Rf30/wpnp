@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::Stream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Error;
 use crate::proto::{ChannelMember, ServerMsg, ShareFile, Stats, Text, Whois};
@@ -37,6 +37,100 @@ pub struct Browse {
     pub ip: Option<Ipv4Addr>,
     /// False when the server reported the user as not online (`210` before `213`).
     pub online: bool,
+}
+
+/// How a browse ended, after its [`BrowseStream`] ran dry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowseSummary {
+    /// The browsed user.
+    pub nick: Text,
+    /// Files delivered through the stream (at most [`ClientConfig::max_browse_entries`](super::ClientConfig)).
+    pub files: usize,
+    /// The user's address when the server told (`213`, server relayed browse only).
+    pub ip: Option<Ipv4Addr>,
+    /// False when the server reported the user as not online.
+    pub online: bool,
+}
+
+/// The files of a browse as they arrive: a `Stream` of [`ShareFile`]s that ends with the list.
+///
+/// A big share (the server relays up to 100 000 entries) can be shown while it is still coming in
+/// instead of after the last `212`. The stream ends at the end marker, when the browse times out
+/// ([`ClientConfig::browse_timeout`](super::ClientConfig)), or when the session ends; only the
+/// first case leaves a [`summary`](Self::summary). Entries beyond
+/// [`max_browse_entries`](super::ClientConfig) are dropped. Dropping the stream abandons the
+/// browse.
+#[derive(Debug)]
+pub struct BrowseStream {
+    rx: mpsc::UnboundedReceiver<ShareFile>,
+    end: Option<oneshot::Receiver<BrowseSummary>>,
+    summary: Option<BrowseSummary>,
+}
+
+impl BrowseStream {
+    pub(crate) fn new(
+        rx: mpsc::UnboundedReceiver<ShareFile>,
+        end: oneshot::Receiver<BrowseSummary>,
+    ) -> Self {
+        Self {
+            rx,
+            end: Some(end),
+            summary: None,
+        }
+    }
+
+    /// Pick up the summary once the entries are exhausted.
+    fn settle(&mut self) {
+        if let Some(mut end) = self.end.take()
+            && let Ok(s) = end.try_recv()
+        {
+            self.summary = Some(s);
+        }
+    }
+
+    /// The next file; `None` once the list ended.
+    pub async fn recv(&mut self) -> Option<ShareFile> {
+        let f = self.rx.recv().await;
+        if f.is_none() {
+            self.settle();
+        }
+        f
+    }
+
+    /// How the browse ended; `None` before the stream ran dry and when it ended without the
+    /// server's end marker (timeout, session end).
+    #[must_use]
+    pub fn summary(&self) -> Option<&BrowseSummary> {
+        self.summary.as_ref()
+    }
+
+    /// Read to the end and return the whole listing, like [`Client::browse`](super::Client::browse)
+    /// does; `None` when the stream ended without an end marker.
+    pub async fn collect_all(mut self) -> Option<Browse> {
+        let mut files = Vec::new();
+        while let Some(f) = self.recv().await {
+            files.push(f);
+        }
+        let s = self.summary?;
+        Some(Browse {
+            nick: s.nick,
+            files,
+            ip: s.ip,
+            online: s.online,
+        })
+    }
+}
+
+impl Stream for BrowseStream {
+    type Item = ShareFile;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ShareFile>> {
+        let p = self.rx.poll_recv(cx);
+        if matches!(p, Poll::Ready(None)) {
+            self.settle();
+        }
+        p
+    }
 }
 
 /// The answer to a whois (07 §6).
@@ -189,6 +283,31 @@ pub enum TransferEvent {
         /// Why.
         reason: &'static str,
     },
+    /// An upload request (`607`) was accepted (`608` sent): the slot is reserved until the
+    /// downloader connects or the reservation expires. There is no waiting line in this
+    /// protocol; a request that finds no free slot is refused ([`UploadRefused`](Self::UploadRefused)).
+    UploadAccepted {
+        /// Upload ID, the one the later `UploadStarted` carries.
+        id: u64,
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+    },
+    /// How far a running upload got, at most once per
+    /// [`ClientConfig::progress_interval`](super::ClientConfig).
+    UploadProgress {
+        /// Upload ID.
+        id: u64,
+        /// Downloader.
+        nick: Text,
+        /// Path.
+        path: Text,
+        /// Bytes of the file the downloader has now, resume offset included.
+        sent: u64,
+        /// File size.
+        size: u64,
+    },
     /// `620`: the uploader's queue limit stopped a download.
     QueueLimit {
         /// Uploader.
@@ -251,6 +370,9 @@ pub enum Event {
     /// Any other server message, undecoded or without a typed event here (hotlist and ignore
     /// acknowledgements, moderator messages, resume results, unknown numbers).
     Message(ServerMsg),
+    /// Events were dropped because the consumer lagged: `n` events (counted since the last
+    /// report) are missing just before this point. See [`Events`].
+    Lagged(u64),
     /// The session ended; the last event.
     Disconnected(std::sync::Arc<Disconnect>),
 }
@@ -259,7 +381,10 @@ pub enum Event {
 ///
 /// The queue behind it is bounded ([`ClientConfig::event_buffer`](super::ClientConfig)): while
 /// the consumer lags, further events are dropped (counted by [`Events::dropped`]) instead of
-/// growing memory. [`Event::Disconnected`] is still delivered once the consumer catches up.
+/// growing memory. The first event that fits again is preceded by [`Event::Lagged`] with the
+/// number that went missing, so a consumer that mirrors state can resynchronise (re-list
+/// [`uploads`](super::Client::uploads), re-read progress) instead of silently drifting.
+/// [`Event::Disconnected`] is still delivered once the consumer catches up.
 #[derive(Debug)]
 pub struct Events {
     rx: mpsc::Receiver<Event>,
@@ -271,6 +396,8 @@ pub struct Events {
 pub(crate) struct EventTx {
     tx: mpsc::Sender<Event>,
     dropped: Arc<AtomicU64>,
+    /// Dropped events not yet reported with [`Event::Lagged`].
+    unreported: Arc<AtomicU64>,
 }
 
 impl EventTx {
@@ -282,20 +409,32 @@ impl EventTx {
             Self {
                 tx,
                 dropped: Arc::clone(&dropped),
+                unreported: Arc::new(AtomicU64::new(0)),
             },
             Events { rx, dropped },
         )
     }
 
-    /// Queue `e`; dropped when the consumer lags.
+    /// Queue `e`; dropped (and counted) when the consumer lags. When room is back, the report of
+    /// what went missing goes first.
     pub(crate) fn emit(&self, e: Event) {
+        let missed = self.unreported.swap(0, Ordering::Relaxed);
+        if missed > 0 && self.tx.try_send(Event::Lagged(missed)).is_err() {
+            self.unreported.fetch_add(missed, Ordering::Relaxed);
+        }
         if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(e) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.unreported.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Queue the final event, waiting a little for room.
     pub(crate) async fn emit_last(&self, e: Event) {
+        let missed = self.unreported.swap(0, Ordering::Relaxed);
+        if missed > 0 {
+            let _ =
+                tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(Event::Lagged(missed))).await;
+        }
         let _ = tokio::time::timeout(LAST_EVENT_WAIT, self.tx.send(e)).await;
     }
 }

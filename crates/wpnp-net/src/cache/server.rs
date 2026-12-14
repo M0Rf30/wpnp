@@ -3,6 +3,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -14,7 +15,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use wpnp_crypto::{CACHE_ANSWER_ID, ChainEncoder, KeyBlock};
 use wpnp_proto::cache::NodeRecord;
 
-use super::udp::{SEED_UDP_PORTS, SeedLimits, SeedResponder};
+use super::udp::{SEED_UDP_PORTS, SeedLimits, SeedResponder, SeedStep};
 use crate::conn::{GREETING_DIGIT, random_block};
 use crate::error::{Error, Result};
 
@@ -117,6 +118,86 @@ where
     Ok(())
 }
 
+/// Counters of a [`CacheServer`], shared by its clones; see [`CacheServer::stats`]. Counted by
+/// [`serve`](CacheServer::serve)/[`run`](CacheServer::run) and
+/// [`serve_udp`](CacheServer::serve_udp).
+#[derive(Debug, Default)]
+pub struct CacheStats {
+    sessions: AtomicU64,
+    session_errors: AtomicU64,
+    seed_probes: AtomicU64,
+    seed_answers: AtomicU64,
+    seed_records: AtomicU64,
+    seed_dropped: AtomicU64,
+}
+
+/// Plain copy of [`CacheStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStatsSnapshot {
+    /// TCP sessions served completely.
+    pub sessions: u64,
+    /// TCP sessions that failed (write or close error, timeout).
+    pub session_errors: u64,
+    /// Seed `'5'` datagrams answered with `'2'`.
+    pub seed_probes: u64,
+    /// Seed `'3'` datagrams answered with `'4'`.
+    pub seed_answers: u64,
+    /// Node records sent in those answers.
+    pub seed_records: u64,
+    /// Seed datagrams dropped: over budget, malformed or unmatched.
+    pub seed_dropped: u64,
+}
+
+impl CacheStats {
+    /// Read all counters.
+    #[must_use]
+    pub fn snapshot(&self) -> CacheStatsSnapshot {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        CacheStatsSnapshot {
+            sessions: g(&self.sessions),
+            session_errors: g(&self.session_errors),
+            seed_probes: g(&self.seed_probes),
+            seed_answers: g(&self.seed_answers),
+            seed_records: g(&self.seed_records),
+            seed_dropped: g(&self.seed_dropped),
+        }
+    }
+}
+
+/// Something a [`CacheServer`] did, for [`CacheServer::observer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CacheEvent {
+    /// A TCP session ended.
+    Session {
+        /// The client.
+        peer: SocketAddr,
+        /// `false` when the session failed.
+        ok: bool,
+    },
+    /// A seed `'5'` was answered with `'2'` (the start of a UDP bootstrap).
+    SeedProbe {
+        /// The client.
+        from: SocketAddr,
+    },
+    /// A seed `'3'` was answered with `'4'`, the node list.
+    SeedNodes {
+        /// The client.
+        from: SocketAddr,
+        /// Records sent.
+        records: usize,
+    },
+    /// A seed datagram was dropped.
+    SeedDropped {
+        /// The sender.
+        from: SocketAddr,
+        /// Dropped for the per-source budget rather than for being invalid.
+        rate_limited: bool,
+    },
+}
+
+type Observer = Arc<dyn Fn(&CacheEvent) + Send + Sync>;
+
 /// A community-style peer cache: for every connection it sends the greeting digit, a `0x54`
 /// block, an IV and encoded node records in one write, then shuts down its write side and
 /// drains the client's input (the original client sends a 16-byte `0x52` block, possibly late)
@@ -136,6 +217,8 @@ pub struct CacheServer {
     drain_timeout: Duration,
     udp_ports: Vec<u16>,
     udp_limits: SeedLimits,
+    stats: Arc<CacheStats>,
+    observer: Option<Observer>,
 }
 
 impl std::fmt::Debug for CacheServer {
@@ -164,6 +247,29 @@ impl CacheServer {
             drain_timeout: Duration::from_secs(5),
             udp_ports: SEED_UDP_PORTS.to_vec(),
             udp_limits: SeedLimits::default(),
+            stats: Arc::new(CacheStats::default()),
+            observer: None,
+        }
+    }
+
+    /// The counters of this server and its clones.
+    #[must_use]
+    pub fn stats(&self) -> Arc<CacheStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Call `f` for every TCP session and seed datagram handled, on the serving task. Keep it
+    /// quick and non-blocking; one call per datagram, including dropped ones.
+    #[must_use]
+    pub fn observer(mut self, f: impl Fn(&CacheEvent) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(f));
+        self
+    }
+
+    fn note(&self, counter: &AtomicU64, event: CacheEvent) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = &self.observer {
+            f(&event);
         }
     }
 
@@ -242,7 +348,29 @@ impl CacheServer {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
                 Err(e) => return Err(e),
             };
-            if let Some(reply) = responder.respond(Instant::now(), from, &mut buf[..n])
+            let (reply, step) = responder.respond_traced(Instant::now(), from, &mut buf[..n]);
+            match step {
+                SeedStep::Probe => {
+                    self.note(&self.stats.seed_probes, CacheEvent::SeedProbe { from });
+                }
+                SeedStep::Nodes { records } => {
+                    self.stats
+                        .seed_records
+                        .fetch_add(records as u64, Ordering::Relaxed);
+                    self.note(
+                        &self.stats.seed_answers,
+                        CacheEvent::SeedNodes { from, records },
+                    );
+                }
+                SeedStep::RateLimited | SeedStep::Ignored => self.note(
+                    &self.stats.seed_dropped,
+                    CacheEvent::SeedDropped {
+                        from,
+                        rate_limited: step == SeedStep::RateLimited,
+                    },
+                ),
+            }
+            if let Some(reply) = reply
                 && let Err(e) = socket.send_to(&reply, from).await
             {
                 tracing::debug!(%from, error = %e, "seed reply failed");
@@ -335,9 +463,19 @@ impl CacheServer {
             let (mut stream, peer): (TcpStream, _) = listener.accept().await?;
             let this = Arc::clone(&this);
             tokio::spawn(async move {
-                if let Err(e) = this.serve_session(&mut stream).await {
+                let result = this.serve_session(&mut stream).await;
+                if let Err(e) = &result {
                     tracing::debug!(%peer, error = %e, "cache session failed");
                 }
+                let ok = result.is_ok();
+                this.note(
+                    if ok {
+                        &this.stats.sessions
+                    } else {
+                        &this.stats.session_errors
+                    },
+                    CacheEvent::Session { peer, ok },
+                );
             });
         }
     }

@@ -117,6 +117,16 @@ impl SearchLimiter {
     }
 }
 
+/// Why a [`SearchStream`] ended, see [`SearchStream::end`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchEnd {
+    /// The search timeout passed: the primary has no end-of-search message, so this is how every
+    /// search that runs to completion ends.
+    Timeout,
+    /// The session ended (or its task stopped) before the timeout.
+    SessionEnded,
+}
+
 /// The results of one search, as a `Stream` of [`SearchResult`]s.
 ///
 /// The stream ends when the search timeout passes, after [`halt`](Self::halt), or when the
@@ -129,6 +139,8 @@ pub struct SearchStream {
     deadline: Pin<Box<Sleep>>,
     shared: Arc<Shared>,
     done: bool,
+    end: Option<SearchEnd>,
+    received: usize,
 }
 
 impl SearchStream {
@@ -144,7 +156,22 @@ impl SearchStream {
             deadline: Box::pin(tokio::time::sleep(timeout)),
             shared,
             done: false,
+            end: None,
+            received: 0,
         }
+    }
+
+    /// Why the stream ended; `None` while it is running. Once the stream has yielded `None`
+    /// this is always `Some`, so a consumer can tell a finished search from a lost session.
+    #[must_use]
+    pub fn end(&self) -> Option<SearchEnd> {
+        self.end
+    }
+
+    /// Results yielded so far.
+    #[must_use]
+    pub fn received(&self) -> usize {
+        self.received
     }
 
     /// The search ID sent to the primary.
@@ -175,14 +202,19 @@ impl Stream for SearchStream {
             return Poll::Ready(None);
         }
         match this.rx.poll_recv(cx) {
-            Poll::Ready(Some(r)) => return Poll::Ready(Some(r)),
+            Poll::Ready(Some(r)) => {
+                this.received += 1;
+                return Poll::Ready(Some(r));
+            }
             Poll::Ready(None) => {
+                this.end = Some(SearchEnd::SessionEnded);
                 this.finish();
                 return Poll::Ready(None);
             }
             Poll::Pending => {}
         }
         if this.deadline.as_mut().poll(cx).is_ready() {
+            this.end = Some(SearchEnd::Timeout);
             this.finish();
             return Poll::Ready(None);
         }

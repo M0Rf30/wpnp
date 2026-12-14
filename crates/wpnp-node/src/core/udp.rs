@@ -15,7 +15,7 @@ use wpnp_proto::udp::result::{ResultDatagram, to_search_result};
 use wpnp_proto::udp::{Token, UdpMessage};
 
 use super::Core;
-use crate::events::{Metrics, NodeEvent};
+use crate::events::{Metrics, NodeEvent, SeedKind};
 use crate::index::MAX_RESULTS;
 use crate::table::{Filter, Touch};
 
@@ -88,17 +88,22 @@ impl Core {
             // The seed exchange, `^`, `~`, the lowercase family: optional (04-primary §7.5). The
             // `'n'` channel query is not answered: it would be an unauthenticated reflector; channel
             // queries come as P-frames.
+            UdpMessage::SeedQuery(_) => self.seed_datagram(from, SeedKind::Query),
+            UdpMessage::SeedAnswer(_) => self.seed_datagram(from, SeedKind::Answer),
+            UdpMessage::SeedUpload(_) => self.seed_datagram(from, SeedKind::Upload),
             UdpMessage::Heartbeat { .. }
             | UdpMessage::NodeAddrs(_)
-            | UdpMessage::SeedQuery(_)
-            | UdpMessage::SeedAnswer(_)
-            | UdpMessage::SeedUpload(_)
             // `'2'` and `'4'` only answer a `'5'` this node never sends.
             | UdpMessage::LegacyChallenge(_)
             | UdpMessage::LegacyNodes(_)
             | UdpMessage::Ping
             | UdpMessage::Opaque(_) => {}
         }
+    }
+
+    fn seed_datagram(&self, from: SocketAddrV4, kind: SeedKind) {
+        Metrics::inc(&self.metrics().seed_in);
+        self.emit(NodeEvent::SeedDatagram { from, kind });
     }
 
     // -- initiator ----------------------------------------------------------------------------

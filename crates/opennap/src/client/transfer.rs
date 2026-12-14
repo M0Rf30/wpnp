@@ -15,9 +15,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use wpnp_transfer::direct::{connect_greeted, open_shared, send_from_offset};
+use wpnp_transfer::direct::{connect_greeted, open_shared, send_from_offset_paced};
 use wpnp_transfer::download::part_path;
 use wpnp_transfer::names::safe_file_name;
+use wpnp_transfer::rate::{Flow, Throttle};
 use wpnp_transfer::share::ShareFile as LocalFile;
 
 use super::events::{Browse, Event, TransferEvent};
@@ -127,6 +128,7 @@ pub struct Download {
     pub(crate) rx: oneshot::Receiver<Result<DownloadOutcome>>,
     pub(crate) progress: watch::Receiver<Progress>,
     pub(crate) cancel: CancellationToken,
+    pub(crate) flow: Arc<Flow>,
 }
 
 impl Download {
@@ -140,6 +142,12 @@ impl Download {
     #[must_use]
     pub fn progress(&self) -> Progress {
         *self.progress.borrow()
+    }
+
+    /// Limit this download to `rate` bytes per second (on top of the shared
+    /// [download limit](super::DataServer::set_download_limit)); `None` removes its own limit.
+    pub fn set_rate(&self, rate: Option<u64>) {
+        self.flow.set_rate(rate);
     }
 
     /// Stop the download; a partial file stays for a later resume.
@@ -160,6 +168,7 @@ pub(crate) struct PendingDownload {
     pub reply: oneshot::Sender<Result<DownloadOutcome>>,
     pub progress: watch::Sender<Progress>,
     pub cancel: CancellationToken,
+    pub flow: Arc<Flow>,
     pub deadline: Instant,
 }
 
@@ -175,8 +184,72 @@ pub(crate) enum Source {
 // rendezvous tables
 // ---------------------------------------------------------------------------------------------
 
+/// Where an upload stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadState {
+    /// Accepted (`608`): the slot is held until the downloader connects or the reservation
+    /// expires. There is no waiting line; without a free slot a request is refused.
+    Reserved,
+    /// Data is flowing.
+    Active,
+}
+
+/// One upload, reserved or running ([`DataServer::uploads`](super::DataServer::uploads)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadInfo {
+    /// The ID of its events and of [`DataServer::cancel_upload`](super::DataServer::cancel_upload).
+    pub id: u64,
+    /// The downloader.
+    pub nick: Text,
+    /// The shared path.
+    pub path: Text,
+    /// File size.
+    pub size: u64,
+    /// Bytes of the file the downloader has: the resume offset plus what was sent; 0 while only
+    /// reserved.
+    pub sent: u64,
+    /// Reserved or running.
+    pub state: UploadState,
+}
+
+/// The control of one running upload.
+pub(crate) struct UploadCtl {
+    pub token: CancellationToken,
+    pub flow: Flow,
+    /// The resume offset, set when the data starts.
+    offset: AtomicU64,
+    size: AtomicU64,
+}
+
+impl UploadCtl {
+    pub fn start(&self, offset: u64, size: u64) {
+        self.offset.store(offset, Ordering::Relaxed);
+        self.size.store(size, Ordering::Relaxed);
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of the file the downloader has.
+    pub fn sent(&self) -> u64 {
+        self.offset.load(Ordering::Relaxed) + self.flow.bytes()
+    }
+}
+
+struct ActiveUpload {
+    id: u64,
+    /// Lower-cased nick, for the limits.
+    key: Vec<u8>,
+    nick: Text,
+    path: Text,
+    ctl: Arc<UploadCtl>,
+}
+
 struct Reservation {
+    id: u64,
     nick: Vec<u8>,
+    nick_text: Text,
     path: Vec<u8>,
     file: Arc<LocalFile>,
     expires: Instant,
@@ -201,8 +274,8 @@ struct ListWaiter {
 #[derive(Default)]
 struct Tables {
     reservations: Vec<Reservation>,
-    /// Downloaders with a running upload, one entry per upload.
-    active: Vec<Vec<u8>>,
+    /// The running uploads.
+    active: Vec<ActiveUpload>,
     pushes: Vec<PushWaiter>,
     lists: Vec<ListWaiter>,
     /// Expiry of each accepted direct browse (`641` sent) that has not connected yet. `GETLIST`
@@ -229,9 +302,20 @@ pub(crate) struct PushConn {
 }
 
 /// The tables that let the acceptor hand connections to the tasks that expect them.
-#[derive(Default)]
 pub(crate) struct Transfers {
     t: Mutex<Tables>,
+    /// The limit shared by every upload.
+    pub upload_limit: Arc<Throttle>,
+    /// The limit shared by every download.
+    pub download_limit: Arc<Throttle>,
+}
+
+/// What cancelling an upload found.
+pub(crate) enum Cancelled {
+    /// A reservation that was withdrawn.
+    Reserved { nick: Text, path: Text },
+    /// A running upload that was told to stop; it reports its own end.
+    Active,
 }
 
 fn key(t: &[u8]) -> Vec<u8> {
@@ -239,21 +323,33 @@ fn key(t: &[u8]) -> Vec<u8> {
 }
 
 impl Transfers {
+    pub fn new(upload: Option<u64>, download: Option<u64>) -> Self {
+        Self {
+            t: Mutex::default(),
+            upload_limit: Arc::new(Throttle::new(upload)),
+            download_limit: Arc::new(Throttle::new(download)),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Tables> {
         self.t.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Accept an upload to `nick` (`608`): it gets a slot until the downloader arrives or the
     /// reservation expires. A repeated request for the same file refreshes the reservation.
+    /// Returns the upload ID: `id`, or that of the reservation that was refreshed.
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve(
         &self,
+        id: u64,
         nick: &[u8],
         path: &[u8],
         file: Arc<LocalFile>,
         ttl: Duration,
         max_total: usize,
         per_user: u32,
-    ) -> Result<(), Refusal> {
+    ) -> Result<u64, Refusal> {
+        let nick_text = Text::copy(nick);
         let nick = key(nick);
         let mut t = self.lock();
         let now = Instant::now();
@@ -264,10 +360,10 @@ impl Transfers {
             .find(|r| r.nick == nick && r.path == path)
         {
             r.expires = now + ttl;
-            return Ok(());
+            return Ok(r.id);
         }
         let mine = t.reservations.iter().filter(|r| r.nick == nick).count()
-            + t.active.iter().filter(|a| **a == nick).count();
+            + t.active.iter().filter(|a| a.key == nick).count();
         if u32::try_from(mine).unwrap_or(u32::MAX) >= per_user {
             return Err(Refusal::UserLimit(per_user));
         }
@@ -275,12 +371,14 @@ impl Transfers {
             return Err(Refusal::Busy);
         }
         t.reservations.push(Reservation {
+            id,
             nick,
+            nick_text,
             path: path.to_vec(),
             file,
             expires: now + ttl,
         });
-        Ok(())
+        Ok(id)
     }
 
     /// Consume the reservation of `nick` for `path`; the slot becomes an active upload that
@@ -298,14 +396,75 @@ impl Transfers {
             .iter()
             .position(|r| r.nick == nick && r.path == path && r.expires > now)?;
         let r = t.reservations.swap_remove(i);
-        t.active.push(nick.clone());
+        let ctl = Arc::new(UploadCtl {
+            token: CancellationToken::new(),
+            flow: Flow::new(Arc::clone(&self.upload_limit)),
+            offset: AtomicU64::new(0),
+            size: AtomicU64::new(r.file.size),
+        });
+        t.active.push(ActiveUpload {
+            id: r.id,
+            key: nick,
+            nick: r.nick_text,
+            path: Text::copy(&r.path),
+            ctl: Arc::clone(&ctl),
+        });
         Some((
             r.file,
             ActiveGuard {
                 transfers: Arc::clone(self),
-                nick,
+                id: r.id,
+                ctl,
             },
         ))
+    }
+
+    /// Every upload that holds a slot, reserved first.
+    pub fn uploads(&self) -> Vec<UploadInfo> {
+        let mut t = self.lock();
+        let now = Instant::now();
+        t.reservations.retain(|r| r.expires > now);
+        let reserved = t.reservations.iter().map(|r| UploadInfo {
+            id: r.id,
+            nick: r.nick_text.clone(),
+            path: Text::copy(&r.path),
+            size: r.file.size,
+            sent: 0,
+            state: UploadState::Reserved,
+        });
+        let active = t.active.iter().map(|a| UploadInfo {
+            id: a.id,
+            nick: a.nick.clone(),
+            path: a.path.clone(),
+            size: a.ctl.size(),
+            sent: a.ctl.sent(),
+            state: UploadState::Active,
+        });
+        reserved.chain(active).collect()
+    }
+
+    /// Withdraw the reservation `id` or stop the running upload `id`.
+    pub fn cancel(&self, id: u64) -> Option<Cancelled> {
+        let mut t = self.lock();
+        if let Some(i) = t.reservations.iter().position(|r| r.id == id) {
+            let r = t.reservations.swap_remove(i);
+            return Some(Cancelled::Reserved {
+                nick: r.nick_text,
+                path: Text::copy(&r.path),
+            });
+        }
+        let a = t.active.iter().find(|a| a.id == id)?;
+        a.ctl.token.cancel();
+        Some(Cancelled::Active)
+    }
+
+    /// Set the own limit of the running upload `id`; `false` for an unknown one.
+    pub fn set_upload_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        let t = self.lock();
+        t.active.iter().find(|a| a.id == id).is_some_and(|a| {
+            a.ctl.flow.set_rate(rate);
+            true
+        })
     }
 
     /// Allow one `GETLIST` (a direct browse was accepted with `641`).
@@ -415,13 +574,14 @@ impl Transfers {
 /// An upload slot in use.
 pub(crate) struct ActiveGuard {
     transfers: Arc<Transfers>,
-    nick: Vec<u8>,
+    pub id: u64,
+    pub ctl: Arc<UploadCtl>,
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         let mut t = self.transfers.lock();
-        if let Some(i) = t.active.iter().position(|a| *a == self.nick) {
+        if let Some(i) = t.active.iter().position(|a| a.id == self.id) {
             t.active.swap_remove(i);
         }
     }
@@ -672,15 +832,58 @@ async fn serve_send(sh: &Arc<Data>, mut conn: Conn) -> Result<()> {
 // uploads
 // ---------------------------------------------------------------------------------------------
 
-/// Run a transfer future until it ends or the session is shut down.
+/// Run a transfer future until it ends, the user cancels it or the data side is shut down.
 async fn interruptible<T>(
     token: &CancellationToken,
+    cancel: &CancellationToken,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     tokio::select! {
         r = f => r,
+        () = cancel.cancelled() => Err(Error::Cancelled),
         () = token.cancelled() => Err(Error::Closed),
     }
+}
+
+/// Send the file as an upload: paced by the upload limits, reporting progress.
+#[allow(clippy::too_many_arguments)]
+async fn send_file(
+    sh: &Data,
+    conn: &mut Conn,
+    f: &mut tokio::fs::File,
+    guard: &ActiveGuard,
+    nick: &Text,
+    path: &Text,
+    offset: u64,
+    size: u64,
+) -> Result<u64> {
+    let ctl = &guard.ctl;
+    ctl.start(offset, size);
+    let every = sh.cfg.progress_interval;
+    let mut last = Instant::now();
+    let n = send_from_offset_paced(
+        conn,
+        f,
+        offset,
+        size,
+        sh.cfg.data_idle_timeout,
+        &ctl.flow,
+        |_| {
+            if !every.is_zero() && last.elapsed() >= every {
+                last = Instant::now();
+                sh.emit(Event::Transfer(TransferEvent::UploadProgress {
+                    id: guard.id,
+                    nick: nick.clone(),
+                    path: path.clone(),
+                    sent: ctl.sent(),
+                    size,
+                }));
+            }
+        },
+    )
+    .await?;
+    let _ = conn.shutdown().await;
+    Ok(n)
 }
 
 fn upload_end(sh: &Data, generation: u64, id: u64, nick: Text, path: Text, r: &Result<u64>) {
@@ -709,9 +912,9 @@ async fn upload_get(
     path: Text,
     offset: u64,
     file: &LocalFile,
-    _guard: ActiveGuard,
+    guard: ActiveGuard,
 ) -> Result<()> {
-    let id = sh.id();
+    let id = guard.id;
     let (mut f, size) = match open_shared(file).await {
         Ok(x) => x,
         Err(e) => {
@@ -740,12 +943,11 @@ async fn upload_get(
         size,
         offset,
     }));
-    let idle = sh.cfg.data_idle_timeout;
-    let r = interruptible(&sh.token, async {
-        let n = send_from_offset(&mut conn, &mut f, offset, size, idle, |_| {}).await?;
-        let _ = conn.shutdown().await;
-        Ok(n)
-    })
+    let r = interruptible(
+        &sh.token,
+        &guard.ctl.token,
+        send_file(sh, &mut conn, &mut f, &guard, &nick, &path, offset, size),
+    )
     .await;
     upload_end(sh, generation, id, nick, path, &r);
     Ok(())
@@ -756,15 +958,16 @@ pub(crate) async fn push_upload(
     sh: Arc<Data>,
     offer: FileOffer,
     file: Arc<LocalFile>,
-    _guard: ActiveGuard,
+    guard: ActiveGuard,
 ) {
-    let id = sh.id();
+    let id = guard.id;
     let (nick, path) = (offer.nick.clone(), offer.path.clone());
     // 0 until the upload starts, then the attached session's generation + 1
     let started = Arc::new(AtomicU64::new(0));
     let r = interruptible(
         &sh.token,
-        push_inner(&sh, id, &offer, &file, Arc::clone(&started)),
+        &guard.ctl.token,
+        push_inner(&sh, &guard, &offer, &file, Arc::clone(&started)),
     )
     .await;
     let began = started.load(Ordering::Relaxed);
@@ -782,7 +985,7 @@ pub(crate) async fn push_upload(
 
 async fn push_inner(
     sh: &Arc<Data>,
-    id: u64,
+    guard: &ActiveGuard,
     offer: &FileOffer,
     file: &LocalFile,
     started: Arc<AtomicU64>,
@@ -820,23 +1023,23 @@ async fn push_inner(
     started.store(sh.generation() + 1, Ordering::Relaxed);
     sh.send(ClientMsg::UploadBegin);
     sh.emit(Event::Transfer(TransferEvent::UploadStarted {
-        id,
+        id: guard.id,
         nick: offer.nick.clone(),
         path: offer.path.clone(),
         size,
         offset,
     }));
-    let n = send_from_offset(
+    send_file(
+        sh,
         &mut conn,
         &mut f,
+        guard,
+        &offer.nick,
+        &offer.path,
         offset,
         size,
-        sh.cfg.data_idle_timeout,
-        |_| {},
     )
-    .await?;
-    let _ = conn.shutdown().await;
-    Ok(n)
+    .await
 }
 
 /// Decide a `607`: reserve a slot and tell the server (`608`), or decline (`609`/`619`).
@@ -845,6 +1048,7 @@ pub(crate) fn answer_upload_request(sh: &Data, req: &NickPath) {
     let verdict = match snapshot.get(virtual_path(&req.path)) {
         None => Err(Refusal::NotShared),
         Some(file) => sh.transfers.reserve(
+            sh.id(),
             &req.nick,
             &req.path,
             Arc::clone(file),
@@ -854,7 +1058,14 @@ pub(crate) fn answer_upload_request(sh: &Data, req: &NickPath) {
         ),
     };
     match verdict {
-        Ok(()) => sh.send(ClientMsg::UploadAccept(req.clone())),
+        Ok(id) => {
+            sh.send(ClientMsg::UploadAccept(req.clone()));
+            sh.emit(Event::Transfer(TransferEvent::UploadAccepted {
+                id,
+                nick: req.nick.clone(),
+                path: req.path.clone(),
+            }));
+        }
         Err(why) => {
             let (msg, reason) = match why {
                 Refusal::NotShared => (ClientMsg::AcceptFailed(req.clone()), "not shared"),
@@ -899,11 +1110,12 @@ pub(crate) async fn run_download(sh: Arc<Data>, job: PendingDownload, source: So
         reply,
         progress,
         cancel,
+        flow,
         ..
     } = job;
     let r = tokio::select! {
-        r = download_inner(&sh, id, &req, source, &progress) => r,
-        () = cancel.cancelled() => Err(Error::Transfer("cancelled".into())),
+        r = download_inner(&sh, id, &req, source, &progress, &flow) => r,
+        () = cancel.cancelled() => Err(Error::Cancelled),
         () = sh.token.cancelled() => Err(Error::Closed),
     };
     sh.emit(Event::Transfer(match &r {
@@ -929,6 +1141,7 @@ async fn download_inner(
     req: &DownloadRequest,
     source: Source,
     progress: &watch::Sender<Progress>,
+    flow: &Flow,
 ) -> Result<DownloadOutcome> {
     let part = part_path(&req.dest);
     let idle = sh.cfg.data_idle_timeout;
@@ -1016,7 +1229,7 @@ async fn download_inner(
         size,
         offset: have,
     }));
-    let r = receive(&mut conn, &part, have, size, idle, progress).await;
+    let r = receive(&mut conn, &part, have, size, idle, progress, flow).await;
     sh.send_in(generation, ClientMsg::DownloadEnd);
     r?;
     let _ = tokio::fs::remove_file(&req.dest).await;
@@ -1061,6 +1274,7 @@ async fn receive(
     size: u64,
     idle: Duration,
     progress: &watch::Sender<Progress>,
+    flow: &Flow,
 ) -> Result<()> {
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create(true);
@@ -1073,7 +1287,9 @@ async fn receive(
     let mut done = have;
     let mut buf = vec![0u8; 32 * 1024];
     while done < size {
-        let want = usize::try_from(size - done).map_or(buf.len(), |w| w.min(buf.len()));
+        let want = usize::try_from(size - done)
+            .map_or(buf.len(), |w| w.min(buf.len()))
+            .min(flow.chunk(buf.len()));
         let n = tokio::time::timeout(idle, conn.read(&mut buf[..want]))
             .await
             .map_err(|_| timed_out("data"))??;
@@ -1086,6 +1302,7 @@ async fn receive(
         out.write_all(&buf[..n]).await?;
         done += n as u64;
         let _ = progress.send(Progress { done, total: size });
+        flow.pass(n).await;
     }
     out.flush().await?;
     Ok(())
@@ -1203,13 +1420,15 @@ async fn read_list_line(conn: &mut Conn, line: &mut Vec<u8>, idle: Duration) -> 
 }
 
 /// Read a share list from a connection that is about to send it: the sender's nick, share lines,
-/// an empty line or end of stream.
-pub(crate) async fn read_list(
+/// an empty line or end of stream. Each file goes to `sink`, at most `max` of them; returns the
+/// sender's nick.
+pub(crate) async fn read_list_into(
     mut conn: Conn,
     expected_nick: Text,
     max: usize,
     idle: Duration,
-) -> Result<Browse> {
+    mut sink: impl FnMut(ShareFile),
+) -> Result<Text> {
     let mut line = Vec::new();
     let n = read_list_line(&mut conn, &mut line, idle).await?;
     let nick = if n == 0 {
@@ -1217,7 +1436,7 @@ pub(crate) async fn read_list(
     } else {
         Text::copy(trim_end(&line))
     };
-    let mut files: Vec<ShareFile> = Vec::new();
+    let mut count = 0;
     loop {
         let n = read_list_line(&mut conn, &mut line, idle).await?;
         let l = trim_end(&line);
@@ -1225,14 +1444,27 @@ pub(crate) async fn read_list(
             break;
         }
         if let Ok(f) = ShareFile::parse_list_line(l) {
-            files.push(f);
-            if files.len() >= max {
+            sink(f);
+            count += 1;
+            if count >= max {
                 break;
             }
         }
     }
+    Ok(if nick.is_empty() { expected_nick } else { nick })
+}
+
+/// [`read_list_into`] collected into a [`Browse`].
+pub(crate) async fn read_list(
+    conn: Conn,
+    expected_nick: Text,
+    max: usize,
+    idle: Duration,
+) -> Result<Browse> {
+    let mut files: Vec<ShareFile> = Vec::new();
+    let nick = read_list_into(conn, expected_nick, max, idle, |f| files.push(f)).await?;
     Ok(Browse {
-        nick: if nick.is_empty() { expected_nick } else { nick },
+        nick,
         files,
         ip: None,
         online: true,

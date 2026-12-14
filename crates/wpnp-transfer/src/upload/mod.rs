@@ -7,7 +7,44 @@ pub(crate) mod serve;
 
 use std::time::Duration;
 
+use wpnp_proto::types::{PeerId, RawString, UserName};
+
 pub(crate) use hub::UploadHub;
+
+/// Where an upload stands in the scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadState {
+    /// Waiting for a slot at this 1-based position.
+    Queued {
+        /// Position in the queue.
+        position: u32,
+    },
+    /// A slot is reserved; waiting for the downloader to connect or for a push request.
+    Ready,
+    /// Data is flowing.
+    Active,
+}
+
+/// One upload of the scheduler, as returned by
+/// [`TransferManager::uploads`](crate::TransferManager::uploads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadInfo {
+    /// The id used in the events of this upload.
+    pub id: u64,
+    /// The remote user.
+    pub user: UserName,
+    /// The downloader's primary node (its address, from the request; `PeerId::addr` may be
+    /// `None`).
+    pub node: PeerId,
+    /// The shared path.
+    pub path: RawString,
+    /// File size.
+    pub size: u64,
+    /// Where it stands.
+    pub state: UploadState,
+    /// Bytes sent so far (0 until data flows).
+    pub sent: u64,
+}
 
 /// Limits and timers of the upload server.
 #[derive(Clone, Debug)]

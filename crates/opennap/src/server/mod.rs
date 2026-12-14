@@ -29,6 +29,7 @@ mod bans;
 mod channels;
 mod config;
 mod conn;
+mod control;
 mod core;
 mod dispatch;
 mod files;
@@ -49,6 +50,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub use self::config::{ChannelDef, PeerConfig, ServerConfig};
+pub use self::control::{BanInfo, ChannelSummary, UserInfo};
 use self::core::{Core, DialRequest};
 pub use self::core::{Metrics, MetricsSnapshot, mode};
 pub use self::store::{

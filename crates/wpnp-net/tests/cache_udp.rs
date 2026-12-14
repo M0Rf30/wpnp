@@ -11,7 +11,9 @@ use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
 use wpnp_crypto::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
-use wpnp_net::cache::{CacheServer, SeedLimits, SeedResponder};
+use wpnp_net::cache::{
+    CacheEvent, CacheServer, CacheStatsSnapshot, SeedLimits, SeedResponder, SeedStep,
+};
 use wpnp_proto::Payload;
 use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::udp::{LegacyProbe, UdpMessage};
@@ -306,4 +308,106 @@ async fn ipv6_sources_are_ignored() {
     let mut r = responder(SeedLimits::default());
     let from = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 1000);
     assert!(r.respond(Instant::now(), from, &mut probe(5)).is_none());
+}
+
+#[tokio::test]
+async fn the_server_counts_and_reports_seed_traffic() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&events);
+    let cache = CacheServer::new(nodes(25))
+        .udp_ports([0])
+        .observer(move |e| log.lock().expect("log").push(*e));
+    let stats = cache.stats();
+    assert_eq!(stats.snapshot(), CacheStatsSnapshot::default());
+    let mut sockets = cache
+        .bind_udp(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await
+        .expect("bind");
+    let socket = sockets.remove(0);
+    let server = socket.local_addr().expect("addr");
+    tokio::spawn(async move { cache.serve_udp(socket).await });
+    let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+    let me = client.local_addr().expect("addr");
+    let mut buf = vec![0u8; 2048];
+
+    // a full exchange, then a stale '3' and junk
+    client.send_to(&probe(0x41), server).await.expect("send");
+    let (n, _) = client.recv_from(&mut buf).await.expect("'2'");
+    let two = open(buf[..n].to_vec());
+    client
+        .send_to(&confirm(&two[1..13]), server)
+        .await
+        .expect("send");
+    let (n, _) = client.recv_from(&mut buf).await.expect("'4'");
+    let four = open(buf[..n].to_vec());
+    let UdpMessage::LegacyNodes(list) = UdpMessage::decode(&four).expect("decode") else {
+        panic!("not a '4'");
+    };
+    client
+        .send_to(&confirm(&two[1..13]), server)
+        .await
+        .expect("send");
+    client.send_to(&[1, 2, 3], server).await.expect("send");
+    // the observer is called before the reply goes out, so wait for the last datagram
+    let t0 = Instant::now();
+    while stats.snapshot().seed_dropped < 2 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            stats.snapshot()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let records = list.nodes.len() as u64;
+    assert_eq!(
+        stats.snapshot(),
+        CacheStatsSnapshot {
+            sessions: 0,
+            session_errors: 0,
+            seed_probes: 1,
+            seed_answers: 1,
+            seed_records: records,
+            seed_dropped: 2,
+        }
+    );
+    assert_eq!(
+        *events.lock().expect("log"),
+        [
+            CacheEvent::SeedProbe { from: me },
+            CacheEvent::SeedNodes {
+                from: me,
+                records: list.nodes.len()
+            },
+            CacheEvent::SeedDropped {
+                from: me,
+                rate_limited: false
+            },
+            CacheEvent::SeedDropped {
+                from: me,
+                rate_limited: false
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn respond_traced_tells_probe_nodes_budget_and_junk_apart() {
+    let limits = SeedLimits {
+        per_source: 3,
+        ..SeedLimits::default()
+    };
+    let mut r = responder(limits);
+    let t0 = Instant::now();
+    let from = src(7, 4000);
+    let (reply, step) = r.respond_traced(t0, from, &mut probe(0x51));
+    assert_eq!(step, SeedStep::Probe);
+    let two = open(reply.expect("'2'"));
+    let (reply, step) = r.respond_traced(t0, from, &mut confirm(&two[1..13]));
+    assert_eq!(step, SeedStep::Nodes { records: 5 });
+    assert!(reply.is_some());
+    let (reply, step) = r.respond_traced(t0, from, &mut [1, 2, 3].to_vec());
+    assert_eq!((reply, step), (None, SeedStep::Ignored));
+    let (reply, step) = r.respond_traced(t0, from, &mut probe(0x52));
+    assert_eq!((reply, step), (None, SeedStep::RateLimited));
 }

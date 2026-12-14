@@ -40,5 +40,20 @@ pub async fn send_from_offset<W: AsyncWrite + Unpin>(
     idle: Duration,
     on_bytes: impl FnMut(u64),
 ) -> io::Result<u64> {
-    crate::upload::serve::send_from_offset(w, file, offset, len, idle, on_bytes).await
+    let flow = crate::rate::Flow::unlimited();
+    crate::upload::serve::send_from_offset(w, file, offset, len, idle, &flow, on_bytes).await
+}
+
+/// [`send_from_offset`] held to the limits of `flow` (its own and the shared one it was made
+/// with), which also counts the bytes sent.
+pub async fn send_from_offset_paced<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    file: &mut File,
+    offset: u64,
+    len: u64,
+    idle: Duration,
+    flow: &crate::rate::Flow,
+    on_bytes: impl FnMut(u64),
+) -> io::Result<u64> {
+    crate::upload::serve::send_from_offset(w, file, offset, len, idle, flow, on_bytes).await
 }

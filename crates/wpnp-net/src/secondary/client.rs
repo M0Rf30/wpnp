@@ -22,7 +22,8 @@ use wpnp_proto::secondary::{
 use wpnp_proto::types::{PeerId, QueueStatus, RawString, SharedFile, UserName};
 
 use super::actor::route_key;
-use super::actor::{Actor, BrowseMsg, Command, Timers};
+use super::actor::{Actor, Command, Timers};
+use super::browse::BrowseStream;
 use super::config::{SecondaryConfig, ShareEntry};
 use super::events::{Events, UserRef};
 use super::search::{SearchLimiter, SearchLimits, SearchOptions, SearchStream};
@@ -70,6 +71,14 @@ impl Shared {
 
     fn limiter(&self) -> std::sync::MutexGuard<'_, SearchLimiter> {
         self.limiter.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forget a browse that gave up and tell the primary to stop sending (`0x1B5A`).
+    pub(crate) fn abort_browse(&self, key: &[u8], end: Frame) {
+        let _ = self.send(Command::AbortBrowse {
+            key: key.to_vec(),
+            end,
+        });
     }
 
     /// Release a search slot and tell the actor to stop routing (and the primary to stop).
@@ -403,8 +412,16 @@ impl Secondary {
     }
 
     /// List the files a user shares (`0x1B59` … `0x1BC6`/`0x1BD0`). Fails with
-    /// [`Error::Timeout`] when the primary stays silent for the configured browse timeout.
+    /// [`Error::Timeout`] when the browse does not finish within the configured browse timeout
+    /// and with [`Error::TooLarge`] past `max_browse_entries`. [`browse_stream`](Self::browse_stream)
+    /// yields the entries as they arrive instead.
     pub async fn browse(&self, user: &UserRef) -> Result<Vec<SharedFile>> {
+        self.browse_stream(user)?.collect_all().await
+    }
+
+    /// Start browsing a user and return the entries as a stream (see [`BrowseStream`]).
+    /// Fails at once only when the target is invalid or the session is closed.
+    pub fn browse_stream(&self, user: &UserRef) -> Result<BrowseStream> {
         check_target(user)?;
         let key = route_key(&user.peer, &user.user);
         let frame = SecondaryMessage::BrowseRequest(BrowseRequest {
@@ -412,39 +429,25 @@ impl Secondary {
             user: user.user.clone(),
         })
         .to_frame()?;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        self.shared.send(Command::Browse {
-            key: key.clone(),
-            frame,
-            tx,
-        })?;
-        let deadline = tokio::time::Instant::now() + self.shared.browse_timeout;
-        let mut files = Vec::new();
-        let failure = loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Err(_) => break Error::Timeout("browse"),
-                Ok(None) => return Err(Error::SessionClosed),
-                Ok(Some(BrowseMsg::Entry(f))) => {
-                    if files.len() >= self.shared.max_browse_entries {
-                        break Error::TooLarge {
-                            len: files.len() + 1,
-                            max: self.shared.max_browse_entries,
-                        };
-                    }
-                    files.push(*f);
-                }
-                Ok(Some(BrowseMsg::Done)) => return Ok(files),
-                Ok(Some(BrowseMsg::Busy)) => return Err(Error::AlreadyBrowsing),
-            }
-        };
-        // Give up: forget the browse and tell the primary to stop sending.
         let end = SecondaryMessage::BrowseEnd(BrowseEnd {
             peer: user.peer.clone(),
             user: user.user.clone(),
         })
         .to_frame()?;
-        let _ = self.shared.send(Command::AbortBrowse { key, end });
-        Err(failure)
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.send(Command::Browse {
+            key: key.clone(),
+            frame,
+            tx,
+        })?;
+        Ok(BrowseStream::new(
+            rx,
+            self.shared.browse_timeout,
+            self.shared.max_browse_entries,
+            key,
+            end,
+            Arc::clone(&self.shared),
+        ))
     }
 
     /// Ask for a user's details (`0x1389`). A `0x138B` answer becomes [`Error::WhoisFailed`].

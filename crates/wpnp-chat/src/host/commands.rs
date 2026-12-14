@@ -152,14 +152,14 @@ impl State {
             b"setdefbanmin" => self.cmd_defban(id, rest),
             b"setmotd" => self.cmd_setmotd(id, rest),
             b"clearbans" => {
-                self.bans.clear();
+                self.clear_bans();
                 self.say(id, "Cleared all bans.");
             }
             b"mklogin" => self.cmd_mklogin(id, rest),
             b"rmlogin" => self.cmd_rmlogin(id, rest),
             b"lslogin" => self.cmd_lslogin(id),
             b"clearlogins" => {
-                self.cfg.accounts.clear();
+                self.clear_accounts();
                 self.say(id, "Logins cleared.");
             }
             _ => self.say(id, UNKNOWN),
@@ -305,7 +305,11 @@ impl State {
         // Every account is compared, so the time does not tell which names exist.
         let mut acct = None;
         for a in &self.cfg.accounts {
-            if same_secret(a.name.as_bytes(), name) & same_secret(a.password.as_bytes(), pass) {
+            let pass_ok = match &self.cfg.password_check {
+                Some(check) => check.matches(a.password.as_bytes(), pass),
+                None => same_secret(a.password.as_bytes(), pass),
+            };
+            if same_secret(a.name.as_bytes(), name) & pass_ok {
                 acct = Some(a.level);
             }
         }
@@ -388,12 +392,10 @@ impl State {
         else {
             return self.say(id, "Invalid syntax.  try /unban <ip>");
         };
-        let before = self.bans.len();
-        self.bans.retain(|b| b.ip != ip);
-        if self.bans.len() == before {
-            self.say(id, "User not found in ban list.");
-        } else {
+        if self.unban(ip) {
             self.say(id, format!("Unbanned {ip}"));
+        } else {
+            self.say(id, "User not found in ban list.");
         }
     }
 
@@ -424,7 +426,7 @@ impl State {
         if on && !self.may_act_on(id, t, "muzzle") {
             return;
         }
-        self.users[t].muzzled = on;
+        self.set_muzzled(t, on);
         let who = self.display_name(t);
         let state = if on { "muzzled" } else { "no longer muzzled" };
         self.say(id, format!("{who} is {state}."));
@@ -488,6 +490,7 @@ impl State {
             None => self.say(id, format!("Current limit is {}", self.cfg.max_users)),
             Some(n) if (1..=600).contains(&n) => {
                 self.cfg.max_users = n as usize;
+                self.emit(HostEvent::SettingsChanged);
                 self.say(id, format!("Set channel user limit to {n}"));
             }
             Some(_) => self.say(id, "Invalid limit (1-600)."),
@@ -537,6 +540,7 @@ impl State {
             _ => return self.say(id, "Invalid syntax.  try 0 or 1"),
         };
         set(self, v);
+        self.emit(HostEvent::SettingsChanged);
         self.say(id, format!("{what} {}.", if v { "on" } else { "off" }));
     }
 
@@ -545,6 +549,7 @@ impl State {
             return self.say(id, "Invalid syntax.  try a level from 5 to 230");
         };
         set(self, u8::try_from(v).unwrap_or(u8::MAX));
+        self.emit(HostEvent::SettingsChanged);
         self.say(id, format!("{what} set to {v}"));
     }
 
@@ -552,6 +557,7 @@ impl State {
         match parse_num(rest) {
             Some(m) => {
                 self.cfg.default_ban_minutes = m;
+                self.emit(HostEvent::SettingsChanged);
                 self.say(id, format!("Default ban set to {m} minutes."));
             }
             None => self.say(id, "Invalid syntax.  try /setdefbanmin <minutes>"),
@@ -565,6 +571,7 @@ impl State {
         } else {
             vec![raw(rest)]
         };
+        self.emit(HostEvent::SettingsChanged);
         self.say(id, "MOTD set.");
     }
 
@@ -588,16 +595,13 @@ impl State {
             password: raw(pass),
             level: u8::try_from(level).unwrap_or(u8::MAX),
         };
-        self.cfg.accounts.retain(|a| a.name != acct.name);
-        self.cfg.accounts.push(acct);
+        self.set_account(acct);
         self.say(id, format!("Login {} created.", raw(name)));
     }
 
     fn cmd_rmlogin(&mut self, id: u64, rest: &[u8]) {
         let name = rest.trim_ascii();
-        let before = self.cfg.accounts.len();
-        self.cfg.accounts.retain(|a| a.name.as_bytes() != name);
-        let removed = self.cfg.accounts.len() != before;
+        let removed = self.remove_account(name);
         self.say(
             id,
             if removed {

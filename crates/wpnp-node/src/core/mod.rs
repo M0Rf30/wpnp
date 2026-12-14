@@ -30,8 +30,8 @@ use wpnp_proto::secondary::PrimaryMessage as ToSecondary;
 use wpnp_proto::types::{QueueStatus, UserName};
 use wpnp_proto::udp::{Token, UdpMessage};
 
-use crate::config::{NodeConfig, SlotLimits};
-use crate::events::{Metrics, NodeEvent, NodeStatus};
+use crate::config::{NodeConfig, SlotLimits, Tuning};
+use crate::events::{LinkInfo, Metrics, NodeEvent, NodeStatus, SecondaryInfo};
 use crate::queue::LinkQueue;
 use crate::session::WindowCounter;
 use crate::table::{Filter, NodeTable};
@@ -89,8 +89,20 @@ pub(crate) enum Msg {
     Nodes(Vec<NodeRecord>),
     /// Add a node to the table.
     AddPeer(NodeRecord),
+    /// Observation and control requests of the handle.
+    Query(Query),
     /// Stop the node.
     Shutdown,
+}
+
+/// A request of a [`NodeHandle`](crate::NodeHandle) that the core answers.
+pub(crate) enum Query {
+    Secondaries(oneshot::Sender<Vec<SecondaryInfo>>),
+    Links(oneshot::Sender<Vec<LinkInfo>>),
+    Nodes(usize, oneshot::Sender<Vec<NodeRecord>>),
+    Tune(Tuning, oneshot::Sender<Tuning>),
+    /// Disconnect the secondary of this full user name; answers whether one was found.
+    Kick(Vec<u8>, oneshot::Sender<bool>),
 }
 
 /// The core's answer to an admission request.
@@ -107,6 +119,7 @@ pub(crate) enum Admission {
 pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<NodeEvent>,
     pub(crate) status: watch::Sender<NodeStatus>,
+    pub(crate) tuning: watch::Sender<Tuning>,
     pub(crate) metrics: Arc<Metrics>,
 }
 
@@ -306,7 +319,63 @@ impl Core {
                 }
             }
             Msg::AddPeer(r) => self.add_peer(r),
+            Msg::Query(q) => self.on_query(q, now),
             Msg::Shutdown => {}
+        }
+    }
+
+    fn on_query(&mut self, q: Query, now: Instant) {
+        match q {
+            Query::Secondaries(reply) => {
+                let _ = reply.send(self.secondary_infos(now));
+            }
+            Query::Links(reply) => {
+                let mut v: Vec<LinkInfo> = self
+                    .links
+                    .values()
+                    .filter(|l| l.established)
+                    .map(|l| LinkInfo {
+                        peer: l.peer,
+                        outgoing: l.outgoing,
+                        up: now.saturating_duration_since(l.started),
+                    })
+                    .collect();
+                v.sort_by_key(|l| l.peer);
+                let _ = reply.send(v);
+            }
+            Query::Nodes(max, reply) => {
+                let mut v: Vec<NodeRecord> = self
+                    .table
+                    .entries(now)
+                    .map(|e| NodeRecord {
+                        ip: e.ip,
+                        udp_port: e.udp_port,
+                        tcp_port: e.tcp_port,
+                        c1: e.spare_primary,
+                        c2: e.spare_secondary,
+                        age_s: u16::try_from(now.saturating_duration_since(e.touched).as_secs())
+                            .unwrap_or(u16::MAX),
+                    })
+                    .collect();
+                v.sort_by_key(|r| r.ip);
+                v.truncate(max);
+                let _ = reply.send(v);
+            }
+            Query::Tune(t, reply) => {
+                t.apply_to(&mut self.env.cfg);
+                self.env.limits = t.limits;
+                self.publish_status(now);
+                let now_in_force = Tuning::of(&self.env.cfg);
+                self.shared.tuning.send_replace(now_in_force);
+                let _ = reply.send(now_in_force);
+            }
+            Query::Kick(name, reply) => {
+                let found = self.session_by_name(&name);
+                if let Some(id) = found {
+                    self.drop_session(id);
+                }
+                let _ = reply.send(found.is_some());
+            }
         }
     }
 

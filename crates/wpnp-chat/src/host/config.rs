@@ -1,6 +1,8 @@
 //! Settings of a channel host (06-chat §9.1–§9.4).
 
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use wpnp_net::conn::HandshakeOptions;
@@ -19,6 +21,32 @@ pub struct Account {
     pub password: RawString,
     /// Access level granted (5–230).
     pub level: u8,
+}
+
+/// How `/login` compares the password typed with the one an [`Account`] holds. Without it the two
+/// are compared bytewise; with it the account may hold a digest, and the function says whether
+/// the typed password matches the stored value (`stored`, `typed`).
+#[derive(Clone)]
+pub struct PasswordCheck(Arc<CheckFn>);
+
+/// `check(stored, typed)`.
+type CheckFn = dyn Fn(&[u8], &[u8]) -> bool + Send + Sync;
+
+impl PasswordCheck {
+    /// Wraps the comparison `check(stored, typed)`.
+    pub fn new(check: impl Fn(&[u8], &[u8]) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub(crate) fn matches(&self, stored: &[u8], typed: &[u8]) -> bool {
+        (self.0)(stored, typed)
+    }
+}
+
+impl fmt::Debug for PasswordCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PasswordCheck")
+    }
 }
 
 /// The access level each command needs (06-chat §9.2): a user whose level is at least the value
@@ -145,6 +173,8 @@ pub struct HostConfig {
     pub join_redirect: Option<RawString>,
     /// Login accounts.
     pub accounts: Vec<Account>,
+    /// How `/login` compares passwords; `None` compares them bytewise.
+    pub password_check: Option<PasswordCheck>,
     /// Minutes a `/ban` lasts when the command gives none; 0 is permanent.
     pub default_ban_minutes: u32,
     /// Handshake limits (the digit and the optional fixed block are used as given).
@@ -195,6 +225,7 @@ impl HostConfig {
             visible: true,
             join_redirect: None,
             accounts: Vec::new(),
+            password_check: None,
             default_ban_minutes: 30,
             handshake: HandshakeOptions::default(),
             login_timeout: Duration::from_secs(20),

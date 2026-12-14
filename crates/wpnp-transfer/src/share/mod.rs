@@ -233,8 +233,21 @@ impl ScanDiff {
     }
 }
 
+fn validate(cfg: &ShareConfig) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for r in &cfg.roots {
+        if r.name.is_empty() || r.name.contains(['\\', '"']) {
+            return Err(Error::Config(format!("bad share name {:?}", r.name)));
+        }
+        if !seen.insert(r.name.clone()) {
+            return Err(Error::Config(format!("duplicate share name {:?}", r.name)));
+        }
+    }
+    Ok(())
+}
+
 struct Inner {
-    cfg: ShareConfig,
+    cfg: RwLock<ShareConfig>,
     snapshot: RwLock<Arc<Snapshot>>,
     scan_lock: Mutex<()>,
 }
@@ -248,7 +261,7 @@ pub struct ShareIndex {
 impl std::fmt::Debug for ShareIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShareIndex")
-            .field("roots", &self.inner.cfg.roots)
+            .field("roots", &self.config().roots)
             .field("files", &self.snapshot().len())
             .finish()
     }
@@ -258,18 +271,10 @@ impl ShareIndex {
     /// Create an empty index; call [`rescan`](Self::rescan) to fill it. Fails when a folder name
     /// is empty, contains `\` or `"`, or two folders share a name.
     pub fn new(cfg: ShareConfig) -> Result<Self> {
-        let mut seen = std::collections::HashSet::new();
-        for r in &cfg.roots {
-            if r.name.is_empty() || r.name.contains(['\\', '"']) {
-                return Err(Error::Config(format!("bad share name {:?}", r.name)));
-            }
-            if !seen.insert(r.name.clone()) {
-                return Err(Error::Config(format!("duplicate share name {:?}", r.name)));
-            }
-        }
+        validate(&cfg)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                cfg,
+                cfg: RwLock::new(cfg),
                 snapshot: RwLock::new(Arc::new(Snapshot::default())),
                 scan_lock: Mutex::new(()),
             }),
@@ -281,11 +286,35 @@ impl ShareIndex {
     pub fn from_files(files: impl IntoIterator<Item = ShareFile>) -> Self {
         Self {
             inner: Arc::new(Inner {
-                cfg: ShareConfig::default(),
+                cfg: RwLock::new(ShareConfig::default()),
                 snapshot: RwLock::new(Arc::new(Snapshot::from_files(files))),
                 scan_lock: Mutex::new(()),
             }),
         }
+    }
+
+    /// The configuration in force.
+    #[must_use]
+    pub fn config(&self) -> ShareConfig {
+        self.inner
+            .cfg
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the configuration (folders, hash cache file, hidden files) of a live index; every
+    /// handle sees it. Nothing is scanned here: the snapshot keeps serving what it holds until the
+    /// next [`rescan`](Self::rescan), whose diff then reports the files the new folders add and
+    /// remove. Fails like [`new`](Self::new) and leaves the old configuration in place.
+    pub fn set_config(&self, cfg: ShareConfig) -> Result<()> {
+        validate(&cfg)?;
+        *self
+            .inner
+            .cfg
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+        Ok(())
     }
 
     /// The current snapshot.
@@ -305,7 +334,7 @@ impl ShareIndex {
     pub async fn rescan(&self) -> Result<ScanDiff> {
         let _guard = self.inner.scan_lock.lock().await;
         let old = self.snapshot();
-        let cfg = self.inner.cfg.clone();
+        let cfg = self.config();
         let (files, skipped, cache_hits) = tokio::task::spawn_blocking(move || scan::scan(&cfg))
             .await
             .map_err(|e| Error::Task(e.to_string()))?;

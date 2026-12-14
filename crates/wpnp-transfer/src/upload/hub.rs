@@ -1,6 +1,7 @@
 //! The upload hub: connects the scheduler to the primary session (S→P `0x1F54`, `0x1F5E`,
 //! `0x1F68`; P→S `0x1FB8`, `0x1FAE`, `0x1FD6`) and to data connections (05-transfer §4, §5).
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 use wpnp_net::listener::Prefixed;
 use wpnp_proto::transfer::direct::{
@@ -16,11 +18,12 @@ use wpnp_proto::transfer::direct::{
 use wpnp_proto::transfer::{StartTransfer, UploadCancelled, UploadRequest};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
 
-use super::UploadConfig;
 use super::sched::{Claim, Out, Scheduler};
 use super::serve::{open_shared, send_from_offset, send_ranges};
+use super::{UploadConfig, UploadInfo};
 use crate::event::{EventSink, UploadEvent};
 use crate::manager::Signal;
+use crate::rate::Flows;
 use crate::share::ShareIndex;
 use crate::stream::{LineError, connect_and_greet, read_line, timed_out};
 
@@ -35,8 +38,11 @@ pub(crate) struct UploadHub {
     signal: Arc<dyn Signal>,
     events: EventSink,
     share: ShareIndex,
-    local: UserName,
+    local: Mutex<UserName>,
     last_slots: Mutex<Option<(usize, usize)>>,
+    flows: Flows,
+    /// Stop switches of the uploads that are sending.
+    aborts: Mutex<HashMap<u64, Arc<Notify>>>,
 }
 
 impl UploadHub {
@@ -53,8 +59,10 @@ impl UploadHub {
             signal,
             events,
             share,
-            local,
+            local: Mutex::new(local),
             last_slots: Mutex::new(None),
+            flows: Flows::new(),
+            aborts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -139,6 +147,81 @@ impl UploadHub {
         self.apply(|s, out| s.tick(now, out));
     }
 
+    /// The user name pushes are announced under (the new session's after a re-attach).
+    pub(crate) fn set_local(&self, local: UserName) {
+        *self.local.lock().unwrap_or_else(PoisonError::into_inner) = local;
+    }
+
+    /// The session changed: requests that came through the old one are void.
+    pub(crate) fn reset_session(&self) {
+        self.apply(Scheduler::drop_pending);
+    }
+
+    pub(crate) fn flows(&self) -> &Flows {
+        &self.flows
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.sched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held()
+    }
+
+    pub(crate) fn set_held(&self, held: bool) {
+        let now = Instant::now();
+        self.apply(|s, out| s.set_held(held, now, out));
+    }
+
+    pub(crate) fn infos(&self) -> Vec<UploadInfo> {
+        let mut v = self
+            .sched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .infos();
+        for i in &mut v {
+            i.sent = self.flows.bytes(i.id).unwrap_or(0);
+        }
+        v
+    }
+
+    pub(crate) fn knows(&self, id: u64) -> bool {
+        self.sched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .knows(id)
+    }
+
+    /// Cancel upload `id`: drop it from the queue or stop its connection. `false` when there is
+    /// no such upload.
+    pub(crate) fn cancel(&self, id: u64) -> bool {
+        let now = Instant::now();
+        match self.apply(|s, out| s.cancel_id(id, now, out)) {
+            None => false,
+            Some(false) => {
+                self.flows.remove(id);
+                true
+            }
+            Some(true) => {
+                // `notify_one` keeps the permit, so a connection that has not started sending yet
+                // stops as soon as it does.
+                self.stop_for(id).notify_one();
+                true
+            }
+        }
+    }
+
+    /// The stop switch of upload `id`, created on first use.
+    fn stop_for(&self, id: u64) -> Arc<Notify> {
+        Arc::clone(
+            self.aborts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(id)
+                .or_default(),
+        )
+    }
+
     /// Requests waiting for a slot.
     pub(crate) fn queue_len(&self) -> usize {
         self.sched
@@ -150,10 +233,16 @@ impl UploadHub {
     fn finish(&self, claim: &Claim, user: &UserName, path: &RawString, result: io::Result<u64>) {
         let event = match result {
             Ok(bytes) => UploadEvent::Completed { bytes },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => UploadEvent::Cancelled,
             Err(e) => UploadEvent::Failed {
                 reason: e.to_string(),
             },
         };
+        self.aborts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&claim.id);
+        self.flows.remove(claim.id);
         self.events.upload(claim.id, user, path, event);
         let now = Instant::now();
         self.apply(|s, out| s.release(claim.id, now, out));
@@ -233,8 +322,13 @@ impl UploadHub {
         let addr = SocketAddr::from((st.ip, st.port));
         let mut stream =
             connect_and_greet(addr, self.cfg.connect_timeout, self.cfg.greeting_timeout).await?;
+        let local = self
+            .local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let line = SendRequest {
-            name: self.local.clone(),
+            name: local,
             path: st.path.clone(),
             size,
         }
@@ -286,11 +380,19 @@ impl UploadHub {
             }
         };
         let idle = self.cfg.idle_timeout;
-        match mode {
-            Mode::Offset(o) => {
-                send_from_offset(&mut stream, &mut file, o, size, idle, on_bytes).await
+        let flow = self.flows.flow(id);
+        let stop = self.stop_for(id);
+        let sending = async {
+            match mode {
+                Mode::Offset(o) => {
+                    send_from_offset(&mut stream, &mut file, o, size, idle, &flow, on_bytes).await
+                }
+                Mode::Ranges => send_ranges(stream, &mut file, size, idle, &flow, on_bytes).await,
             }
-            Mode::Ranges => send_ranges(stream, &mut file, size, idle, on_bytes).await,
+        };
+        tokio::select! {
+            r = sending => r,
+            () = stop.notified() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
         }
     }
 }

@@ -5,7 +5,9 @@ use std::task::{Context, Poll};
 
 use futures_util::Stream;
 use tokio::sync::mpsc::UnboundedReceiver;
+use wpnp_proto::Payload;
 use wpnp_proto::cache::NodeRecord;
+use wpnp_proto::chat::{self, ListEntry as ChannelEntry};
 use wpnp_proto::secondary::{PmStatus, PrimaryMessage, PrimaryRenamed, SearchResult};
 use wpnp_proto::types::{PeerId, RawString, UserName};
 
@@ -80,6 +82,21 @@ pub enum Event {
     Message(PrimaryMessage),
     /// The session ended; the last event.
     Disconnected(Disconnect),
+}
+
+impl Event {
+    /// The channel list entry (`0x238E`, 06-chat §10.2) this event carries, if it is one.
+    /// Malformed entries give `None`.
+    #[must_use]
+    pub fn channel_entry(&self) -> Option<ChannelEntry> {
+        let Self::Message(PrimaryMessage::Unknown(f)) = self else {
+            return None;
+        };
+        if f.id != chat::id::LIST_ENTRY {
+            return None;
+        }
+        ChannelEntry::decode(&f.payload).ok()
+    }
 }
 
 /// Receiving end of a session's [`Event`]s. A `Stream`; ends after [`Event::Disconnected`].

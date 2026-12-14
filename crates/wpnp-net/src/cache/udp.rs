@@ -62,6 +62,22 @@ impl Default for SeedLimits {
     }
 }
 
+/// What a datagram handed to [`SeedResponder::respond_traced`] turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedStep {
+    /// A valid `'5'`, answered with a `'2'`.
+    Probe,
+    /// A matching `'3'`, answered with a `'4'` of `records` nodes.
+    Nodes {
+        /// Records in the answer.
+        records: usize,
+    },
+    /// Over the per-source budget; dropped before decoding.
+    RateLimited,
+    /// Anything else (wrong size, undecodable, bad token, unmatched `'3'`, not IPv4): dropped.
+    Ignored,
+}
+
 struct Pending {
     tokens: [u8; 12],
     at: Instant,
@@ -122,25 +138,46 @@ impl SeedResponder {
         from: SocketAddr,
         datagram: &mut [u8],
     ) -> Option<Vec<u8>> {
+        self.respond_traced(now, from, datagram).0
+    }
+
+    /// Like [`respond`](Self::respond), and say what the datagram was.
+    pub fn respond_traced(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        datagram: &mut [u8],
+    ) -> (Option<Vec<u8>>, SeedStep) {
         let SocketAddr::V4(from) = from else {
-            return None;
+            return (None, SeedStep::Ignored);
         };
         if !self.admit(now, *from.ip()) {
-            return None;
+            return (None, SeedStep::RateLimited);
         }
         if datagram.len() != PROBE_DATAGRAM && datagram.len() != CONFIRM_DATAGRAM {
-            return None;
+            return (None, SeedStep::Ignored);
         }
-        let payload = udp_decode_in_place(datagram).ok()?;
-        let reply = match UdpMessage::decode(payload).ok()? {
+        let Ok(payload) = udp_decode_in_place(datagram) else {
+            return (None, SeedStep::Ignored);
+        };
+        let Ok(message) = UdpMessage::decode(payload) else {
+            return (None, SeedStep::Ignored);
+        };
+        let (reply, step) = match message {
             UdpMessage::LegacyProbe(probe) if udp_token_valid(&probe.token) => {
-                self.challenge(now, from, probe.token)?
+                (self.challenge(now, from, probe.token), SeedStep::Probe)
             }
-            UdpMessage::LegacyConfirm(confirm) => self.nodes(now, from, &confirm.echo)?,
-            _ => return None,
+            UdpMessage::LegacyConfirm(confirm) => match self.nodes(now, from, &confirm.echo) {
+                Some((reply, records)) => (Some(reply), SeedStep::Nodes { records }),
+                None => (None, SeedStep::Ignored),
+            },
+            _ => (None, SeedStep::Ignored),
         };
         let mut rng = rand::rng();
-        udp_encode(rng.random(), &reply).ok()
+        match reply.and_then(|r| udp_encode(rng.random(), &r).ok()) {
+            Some(datagram) => (Some(datagram), step),
+            None => (None, SeedStep::Ignored),
+        }
     }
 
     /// Per-source budget: `per_source` datagrams per `window`.
@@ -211,7 +248,12 @@ impl SeedResponder {
     }
 
     /// `'3'` → `'4'` when the 12 bytes and the source match what a `'2'` announced.
-    fn nodes(&mut self, now: Instant, from: SocketAddrV4, echo: &[u8; 12]) -> Option<Vec<u8>> {
+    fn nodes(
+        &mut self,
+        now: Instant,
+        from: SocketAddrV4,
+        echo: &[u8; 12],
+    ) -> Option<(Vec<u8>, usize)> {
         self.expire(now);
         if self.pending.get(&from).is_none_or(|p| &p.tokens != echo) {
             return None;
@@ -226,6 +268,7 @@ impl SeedResponder {
             .choose_multiple(&mut rand::rng(), self.records)
             .copied()
             .collect();
+        let records = nodes.len();
         UdpMessage::LegacyNodes(LinkNoSlot {
             echo: *echo,
             your_ip: *from.ip(),
@@ -233,6 +276,6 @@ impl SeedResponder {
         })
         .to_bytes()
         .ok()
-        .map(|b| b.to_vec())
+        .map(|b| (b.to_vec(), records))
     }
 }

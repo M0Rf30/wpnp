@@ -61,6 +61,71 @@ impl SlotLimits {
     }
 }
 
+/// The settings of a running node that [`NodeHandle::set_tuning`](crate::NodeHandle::set_tuning)
+/// can change without a restart. Lowering a limit does not end sessions or links that exist; it
+/// applies to the next admission, advertisement and search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tuning {
+    /// Slot limits (bandwidth setting).
+    pub limits: SlotLimits,
+    /// Most secondary sessions from one IP address.
+    pub max_sessions_per_ip: usize,
+    /// Most secondary sessions from one IP address that have not logged in yet.
+    pub max_pending_sessions_per_ip: usize,
+    /// Most files one secondary may index.
+    pub max_files_per_secondary: usize,
+    /// Memory budget for the files indexed by all secondaries.
+    pub max_index_bytes: usize,
+    /// The share of that budget one IP address may use.
+    pub max_index_bytes_per_ip: usize,
+    /// Searches of other nodes answered per second.
+    pub remote_searches_per_second: u32,
+    /// Index entries examined per second for searches of other nodes.
+    pub search_scan_budget_per_second: u64,
+    /// Previously unknown origins one link may introduce per minute.
+    pub new_origins_per_link_minute: u32,
+}
+
+impl Tuning {
+    /// The tunable part of `cfg`.
+    #[must_use]
+    pub fn of(cfg: &NodeConfig) -> Self {
+        Self {
+            limits: cfg.slot_limits(),
+            max_sessions_per_ip: cfg.max_sessions_per_ip,
+            max_pending_sessions_per_ip: cfg.max_pending_sessions_per_ip,
+            max_files_per_secondary: cfg.max_files_per_secondary,
+            max_index_bytes: cfg.max_index_bytes,
+            max_index_bytes_per_ip: cfg.max_index_bytes_per_ip,
+            remote_searches_per_second: cfg.remote_searches_per_second,
+            search_scan_budget_per_second: cfg.search_scan_budget_per_second,
+            new_origins_per_link_minute: cfg.new_origins_per_link_minute,
+        }
+    }
+
+    /// These settings with the slot limits of a bandwidth setting in bytes/s
+    /// ([`SlotLimits::from_bandwidth`]).
+    #[must_use]
+    pub fn with_bandwidth(mut self, bandwidth: u32) -> Self {
+        self.limits = SlotLimits::from_bandwidth(bandwidth);
+        self
+    }
+
+    /// Write these settings into `cfg`; [`NodeConfig::slot_limits`] then returns
+    /// [`limits`](Self::limits).
+    pub fn apply_to(&self, cfg: &mut NodeConfig) {
+        cfg.limits = Some(self.limits);
+        cfg.max_sessions_per_ip = self.max_sessions_per_ip;
+        cfg.max_pending_sessions_per_ip = self.max_pending_sessions_per_ip;
+        cfg.max_files_per_secondary = self.max_files_per_secondary;
+        cfg.max_index_bytes = self.max_index_bytes;
+        cfg.max_index_bytes_per_ip = self.max_index_bytes_per_ip;
+        cfg.remote_searches_per_second = self.remote_searches_per_second;
+        cfg.search_scan_budget_per_second = self.search_scan_budget_per_second;
+        cfg.new_origins_per_link_minute = self.new_origins_per_link_minute;
+    }
+}
+
 /// Every timer of the node. [`Timers::default`] holds the values of the spec; tests shorten them.
 #[derive(Clone, Debug)]
 pub struct Timers {

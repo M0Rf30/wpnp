@@ -15,7 +15,7 @@ use wpnp_proto::transfer::{
 };
 use wpnp_proto::types::{PeerId, RawString, UserName};
 
-use super::UploadConfig;
+use super::{UploadConfig, UploadInfo, UploadState};
 use crate::event::UploadEvent;
 use crate::share::ShareFile;
 
@@ -77,6 +77,8 @@ pub(crate) struct Scheduler {
     cfg: UploadConfig,
     records: Vec<Record>,
     next_id: u64,
+    /// While set, nothing starts: requests queue and the queue is not promoted.
+    held: bool,
 }
 
 impl Scheduler {
@@ -85,7 +87,85 @@ impl Scheduler {
             cfg,
             records: Vec::new(),
             next_id: 1,
+            held: false,
         }
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Hold or release the queue. Releasing promotes whatever can start.
+    pub(crate) fn set_held(&mut self, held: bool, now: Instant, out: &mut Vec<Out>) {
+        if self.held == held {
+            return;
+        }
+        self.held = held;
+        if !held {
+            self.promote(now, out);
+        }
+    }
+
+    /// The records, queued ones in queue order.
+    pub(crate) fn infos(&self) -> Vec<UploadInfo> {
+        let mut pos = 0;
+        self.records
+            .iter()
+            .map(|r| UploadInfo {
+                id: r.id,
+                user: r.user.clone(),
+                node: r.node.clone(),
+                path: r.path.clone(),
+                size: r.file.size,
+                state: match r.state {
+                    State::Queued => {
+                        pos += 1;
+                        UploadState::Queued { position: pos }
+                    }
+                    State::Ready => UploadState::Ready,
+                    State::Active => UploadState::Active,
+                },
+                sent: 0,
+            })
+            .collect()
+    }
+
+    /// Whether `id` is a record of this scheduler.
+    pub(crate) fn knows(&self, id: u64) -> bool {
+        self.records.iter().any(|r| r.id == id)
+    }
+
+    /// Drop every record that has not started sending (the session that carried the requests is
+    /// gone, nobody will connect for them).
+    pub(crate) fn drop_pending(&mut self, out: &mut Vec<Out>) {
+        self.records.retain(|r| {
+            if r.state == State::Active {
+                return true;
+            }
+            out.push(Self::event(r, UploadEvent::Cancelled));
+            false
+        });
+    }
+
+    /// Cancel the record `id` from our side. A queued or reserved one is dropped and its
+    /// downloader told we are busy; `Some(true)` means the record is sending and the caller has
+    /// to stop the connection; `None` means no such record.
+    pub(crate) fn cancel_id(&mut self, id: u64, now: Instant, out: &mut Vec<Out>) -> Option<bool> {
+        let i = self.records.iter().position(|r| r.id == id)?;
+        if self.records[i].state == State::Active {
+            return Some(true);
+        }
+        let rec = self.records.remove(i);
+        let n = self.queue_len().min(usize::from(u16::MAX)) as u16;
+        out.push(Out::Msg(ClientMessage::Refused(UploadRefused {
+            node: rec.node.clone(),
+            user: rec.user.clone(),
+            path: rec.path.clone(),
+            status: RefusalStatus::busy(n),
+        })));
+        out.push(Self::event(&rec, UploadEvent::Cancelled));
+        self.promote(now, out);
+        Some(false)
     }
 
     fn used(&self) -> usize {
@@ -145,7 +225,8 @@ impl Scheduler {
     /// every slot, unclaimed, by inventing names.
     fn can_start(&self, user: &UserName, node: &PeerId, size: u64) -> bool {
         let ip = node_ip(node);
-        self.used() < self.limit_for(size)
+        !self.held
+            && self.used() < self.limit_for(size)
             && self.user_used(user) < self.cfg.per_user_max
             && self.node_used(ip) < self.cfg.per_node_max
             && self.node_unclaimed(ip) < self.cfg.per_node_ready_max
@@ -153,6 +234,9 @@ impl Scheduler {
 
     /// (free, total) normal slots, for the queue status text.
     pub(crate) fn slots(&self) -> (usize, usize) {
+        if self.held {
+            return (0, self.cfg.slots);
+        }
         let used = self.used().min(self.cfg.slots);
         (self.cfg.slots - used, self.cfg.slots)
     }

@@ -110,6 +110,15 @@ pub struct ClientConfig {
     pub search_buffer: usize,
     /// Inbound data connections served at once; further ones are closed at once.
     pub max_data_connections: usize,
+    /// How often a running upload reports [`TransferEvent::UploadProgress`](super::TransferEvent);
+    /// zero turns the progress events off.
+    pub progress_interval: Duration,
+    /// Bytes per second all uploads together may send; `None` is unlimited. Changed at run time
+    /// with [`DataServer::set_upload_limit`](super::DataServer::set_upload_limit).
+    pub max_upload_rate: Option<u64>,
+    /// Bytes per second all downloads together may receive; `None` is unlimited. Changed at run
+    /// time with [`DataServer::set_download_limit`](super::DataServer::set_download_limit).
+    pub max_download_rate: Option<u64>,
 }
 
 impl ClientConfig {
@@ -147,6 +156,9 @@ impl ClientConfig {
             event_buffer: 8192,
             search_buffer: 8192,
             max_data_connections: 64,
+            progress_interval: Duration::from_millis(500),
+            max_upload_rate: None,
+            max_download_rate: None,
         }
     }
 

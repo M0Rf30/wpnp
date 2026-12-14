@@ -16,9 +16,12 @@ use tokio::time::{Instant, sleep, timeout};
 use wpnp_net::Error;
 use wpnp_net::cache::answer_cache_mode;
 use wpnp_net::secondary::{
-    Disconnect, Event, Events, SearchOptions, Secondary, SecondaryConfig, ShareEntry, UserRef,
+    Disconnect, Event, Events, SearchEnd, SearchOptions, Secondary, SecondaryConfig, ShareEntry,
+    UserRef,
 };
+use wpnp_proto::Payload;
 use wpnp_proto::cache::NodeRecord;
+use wpnp_proto::chat::ListEntry;
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::{
     AltPrimaries, BrowseDone, BrowseEntry, PmDelivery, PmStatus, PrimaryMessage, PrimaryRenamed,
@@ -1086,6 +1089,155 @@ async fn connect_nodes_falls_back_and_follows_cache_answers() {
         .await
         .expect_err("no nodes");
     assert!(matches!(err, Error::NoPrimary { tried: 0, .. }), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_reports_why_it_ended() {
+    let (sec, _e, mut p) = session().await;
+    let mut s = sec
+        .search("blue", SearchOptions::default())
+        .expect("search");
+    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    assert_eq!(s.end(), None);
+    p.send(result(s.id(), "bob_1", "b1.mp3")).await;
+    assert!(s.next().await.is_some());
+    assert_eq!((s.received(), s.end()), (1, None));
+    assert!(s.next().await.is_none());
+    assert_eq!(s.end(), Some(SearchEnd::Timeout));
+    expect_stop(&mut p).await;
+
+    // a lost session is not mistaken for a finished search
+    let mut s = sec.search("red", SearchOptions::default()).expect("search");
+    assert!(matches!(p.recv().await, SecondaryMessage::KeywordSearch(_)));
+    drop(p);
+    assert!(s.next().await.is_none());
+    assert_eq!(s.end(), Some(SearchEnd::SessionEnded));
+}
+
+#[tokio::test(start_paused = true)]
+async fn browse_stream_yields_entries_before_the_list_is_complete() {
+    let (sec, _e, mut p) = session().await;
+    let user = target("bob_1");
+    let mut s = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    p.send(browse_entry(&user, "a.mp3")).await;
+    let first = s.next().await.expect("item").expect("file");
+    assert_eq!(first.path.to_string(), "a.mp3");
+    assert_eq!(s.received(), 1);
+    p.send(browse_entry(&user, "b.mp3")).await;
+    p.send(PrimaryMessage::BrowseFinished(BrowseDone {
+        peer: user.peer.clone(),
+        user: user.user.clone(),
+        trailer: Bytes::new(),
+    }))
+    .await;
+    assert_eq!(
+        s.next()
+            .await
+            .expect("item")
+            .expect("file")
+            .path
+            .to_string(),
+        "b.mp3"
+    );
+    assert!(s.next().await.is_none());
+    assert!(s.next().await.is_none(), "stays ended");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+    // a finished stream sends nothing more when dropped; the next browse works
+    drop(s);
+    let again = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    drop(again);
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn browse_stream_errors_arrive_as_the_last_item() {
+    let mut c = cfg("Prober");
+    c.max_browse_entries = 2;
+    let (sec, _e, mut p) = session_with(c).await;
+    let user = target("bob_1");
+
+    // past the cap
+    let mut s = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    for n in 0..3 {
+        p.send(browse_entry(&user, &format!("{n}.mp3"))).await;
+    }
+    assert!(s.next().await.expect("1").is_ok());
+    assert!(s.next().await.expect("2").is_ok());
+    assert!(matches!(
+        s.next().await,
+        Some(Err(Error::TooLarge { len: 3, max: 2 }))
+    ));
+    assert!(s.next().await.is_none());
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+
+    // the same user twice
+    let first = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    let mut second = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(
+        second.next().await,
+        Some(Err(Error::AlreadyBrowsing))
+    ));
+    assert!(second.next().await.is_none());
+    drop(second);
+    drop(first);
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+
+    // a lost session
+    let mut s = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    drop(p);
+    assert!(matches!(s.next().await, Some(Err(Error::SessionClosed))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn browse_stream_times_out_with_an_error_item() {
+    let mut c = cfg("Prober");
+    c.browse_timeout = Duration::from_secs(30);
+    let (sec, _e, mut p) = session_with(c).await;
+    let user = target("bob_1");
+    let mut s = sec.browse_stream(&user).expect("stream");
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseRequest(_)));
+    let start = Instant::now();
+    assert!(matches!(s.next().await, Some(Err(Error::Timeout(_)))));
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert!(s.next().await.is_none());
+    assert!(matches!(p.recv().await, SecondaryMessage::BrowseEnd(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_list_entries_are_recognised_in_the_event_stream() {
+    let (_sec, mut events, mut p) = session().await;
+    let entry = ListEntry {
+        users: 12,
+        max: 100,
+        name: rs("Lounge_1.2.3.4_6699"),
+        topic: rs("hello"),
+    };
+    p.conn
+        .send(Frame::new(
+            wpnp_proto::chat::id::LIST_ENTRY,
+            entry.to_bytes().expect("encode"),
+        ))
+        .await
+        .expect("send");
+    p.conn
+        .send(Frame::new(wpnp_proto::chat::id::LIST_ENTRY, vec![1]))
+        .await
+        .expect("send");
+    p.conn
+        .send(Frame::new(0x1FA4, vec![1, 2, 3]))
+        .await
+        .expect("send");
+    let ev = events.recv().await.expect("entry");
+    assert_eq!(ev.channel_entry(), Some(entry));
+    let bad = events.recv().await.expect("malformed");
+    assert_eq!(bad.channel_entry(), None, "malformed entries are skipped");
+    let other = events.recv().await.expect("other");
+    assert_eq!(other.channel_entry(), None);
 }
 
 #[allow(dead_code)]

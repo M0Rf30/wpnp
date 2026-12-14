@@ -13,7 +13,6 @@ use wpnp_net::secondary::{Event, Events, Secondary};
 use wpnp_proto::Payload;
 use wpnp_proto::chat::{ListEntry, ListRequest, id};
 use wpnp_proto::frame::Frame;
-use wpnp_proto::secondary::PrimaryMessage;
 
 use crate::error::{Error, Result};
 
@@ -68,15 +67,7 @@ impl ChannelLister {
     /// The list entry carried by a session event, if it is one. Malformed entries are skipped.
     #[must_use]
     pub fn entry_of(event: &Event) -> Option<ListEntry> {
-        let Event::Message(PrimaryMessage::Unknown(f)) = event else {
-            return None;
-        };
-        if f.id != id::LIST_ENTRY {
-            return None;
-        }
-        ListEntry::decode(&f.payload)
-            .inspect_err(|e| tracing::debug!(error = %e, "malformed channel list entry"))
-            .ok()
+        event.channel_entry()
     }
 
     /// Request the list and gather entries for `wait` (see [`TYPICAL_COLLECT`]) or until the

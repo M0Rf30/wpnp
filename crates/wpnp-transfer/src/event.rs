@@ -90,6 +90,15 @@ pub enum DownloadEvent {
     Failed(DownloadError),
 }
 
+/// The direction of a transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Direction {
+    /// We receive.
+    Download,
+    /// We send.
+    Upload,
+}
+
 /// Result of a share rescan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanSummary {
@@ -135,6 +144,16 @@ pub enum TransferEvent {
     },
     /// A share rescan finished.
     Scan(ScanSummary),
+    /// The speed of a transfer, about once a second while it moves data (and once with 0 when it
+    /// stops).
+    Rate {
+        /// Which kind of transfer `id` belongs to.
+        direction: Direction,
+        /// Transfer id.
+        id: u64,
+        /// Bytes per second over the last interval.
+        bytes_per_sec: u64,
+    },
 }
 
 /// Receiving end of the manager's events. A `Stream`.

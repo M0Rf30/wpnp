@@ -2,6 +2,50 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use wpnp_proto::types::LineType;
+
+/// Which seed datagram (`'Q'`, `'R'`/`'S'`, `'T'`; 02-peer-cache §7) reached the node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedKind {
+    /// `'Q'`: a node-list query.
+    Query,
+    /// `'R'`/`'S'`: a node-list answer.
+    Answer,
+    /// `'T'`: a node list uploaded to this node.
+    Upload,
+}
+
+/// A logged-in secondary of the node, see [`NodeHandle::secondaries`](crate::NodeHandle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryInfo {
+    /// Full user name, `base_<client ID>`, with the bytes shown lossily.
+    pub name: String,
+    /// The secondary's IP address and the data port it announced at login.
+    pub addr: SocketAddr,
+    /// The client ID the node assigned.
+    pub client_id: u16,
+    /// Line type announced at login.
+    pub line_type: LineType,
+    /// Files in its index.
+    pub files: usize,
+    /// Bytes its index uses against the node's budget.
+    pub index_bytes: usize,
+    /// Time since it logged in.
+    pub online: Duration,
+}
+
+/// An established P-link, see [`NodeHandle::links`](crate::NodeHandle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// IP of the peer primary.
+    pub peer: Ipv4Addr,
+    /// Whether this node connected.
+    pub outgoing: bool,
+    /// Time since the link was established.
+    pub up: Duration,
+}
 
 /// Something that happened in the node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +115,14 @@ pub enum NodeEvent {
         /// Sender of the notice.
         from: SocketAddrV4,
     },
+    /// A seed datagram arrived. The node does not take part in the seed exchange, so it only
+    /// counts and reports them.
+    SeedDatagram {
+        /// Sender.
+        from: SocketAddrV4,
+        /// Which of the family it is.
+        kind: SeedKind,
+    },
     /// A channel announcement (`G`) was forwarded to secondaries.
     ChannelSeen {
         /// The channel's base name.
@@ -101,6 +153,7 @@ pub struct Metrics {
     pub(crate) frames_dropped: AtomicU64,
     pub(crate) udp_in: AtomicU64,
     pub(crate) udp_out: AtomicU64,
+    pub(crate) seed_in: AtomicU64,
     pub(crate) sessions: AtomicU64,
     pub(crate) refused_full: AtomicU64,
     pub(crate) searches_flooded: AtomicU64,
@@ -126,6 +179,8 @@ pub struct MetricsSnapshot {
     pub udp_in: u64,
     /// UDP datagrams sent.
     pub udp_out: u64,
+    /// Seed datagrams (`'Q'`, `'R'`/`'S'`, `'T'`) received.
+    pub seed_in: u64,
     /// Secondary sessions accepted.
     pub sessions: u64,
     /// Secondaries sent away with a node list because the node was full.
@@ -163,6 +218,7 @@ impl Metrics {
             frames_dropped: g(&self.frames_dropped),
             udp_in: g(&self.udp_in),
             udp_out: g(&self.udp_out),
+            seed_in: g(&self.seed_in),
             sessions: g(&self.sessions),
             refused_full: g(&self.refused_full),
             searches_flooded: g(&self.searches_flooded),

@@ -12,7 +12,7 @@
 //! * [`download`](TransferManager::download) starts a download; [`rescan`](TransferManager::rescan)
 //!   refreshes the share index and tells the primary what changed.
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
@@ -28,10 +28,10 @@ use wpnp_proto::types::{QueueStatus, RawString, UserName};
 
 use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadRequest};
 use crate::error::Result;
-use crate::event::{EventSink, ScanSummary, TransferEvent, TransferEvents};
+use crate::event::{Direction, EventSink, ScanSummary, TransferEvent, TransferEvents};
 use crate::share::{ScanDiff, ShareIndex};
 use crate::stream::{Duplex, LineError, read_line};
-use crate::upload::{UploadConfig, UploadHub};
+use crate::upload::{UploadConfig, UploadHub, UploadInfo};
 
 /// What the transfer code needs from the primary session. Implemented for
 /// [`Secondary`]; tests implement it with an in-process fake.
@@ -58,6 +58,38 @@ impl Signal for Secondary {
     }
     fn set_queue_status(&self, status: QueueStatus) -> Result<()> {
         Ok(Secondary::set_queue_status(self, status)?)
+    }
+}
+
+/// The session the hubs talk to, replaceable while they run.
+struct SwitchSignal(RwLock<Option<Arc<dyn Signal>>>);
+
+impl SwitchSignal {
+    fn current(&self) -> Result<Arc<dyn Signal>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(crate::Error::SessionClosed)
+    }
+
+    fn set(&self, signal: Option<Arc<dyn Signal>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = signal;
+    }
+}
+
+impl Signal for SwitchSignal {
+    fn send_frame(&self, frame: Frame) -> Result<()> {
+        self.current()?.send_frame(frame)
+    }
+    fn index_add(&self, entry: &IndexAddFile) -> Result<()> {
+        self.current()?.index_add(entry)
+    }
+    fn index_remove(&self, path: RawString) -> Result<()> {
+        self.current()?.index_remove(path)
+    }
+    fn set_queue_status(&self, status: QueueStatus) -> Result<()> {
+        self.current()?.set_queue_status(status)
     }
 }
 
@@ -96,7 +128,7 @@ struct Inner {
     uploads: Arc<UploadHub>,
     downloads: Arc<DownloadHub>,
     share: ShareIndex,
-    signal: Arc<dyn Signal>,
+    signal: Arc<SwitchSignal>,
     events: EventSink,
     classify: ClassifyOptions,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -114,6 +146,27 @@ impl std::fmt::Debug for TransferManager {
     }
 }
 
+impl Inner {
+    /// One speed event per transfer that moved data since the last report (about once a second).
+    fn report_speeds(&self) {
+        let now = tokio::time::Instant::now();
+        for (id, bytes_per_sec) in self.uploads.flows().speeds(now) {
+            self.events.emit(TransferEvent::Rate {
+                direction: Direction::Upload,
+                id,
+                bytes_per_sec,
+            });
+        }
+        for (id, bytes_per_sec) in self.downloads.flows().speeds(now) {
+            self.events.emit(TransferEvent::Rate {
+                direction: Direction::Download,
+                id,
+                bytes_per_sec,
+            });
+        }
+    }
+}
+
 impl TransferManager {
     /// Create a manager for the user `local_name` (the full name the primary assigned) and start
     /// its background tasks (slot expiry, periodic rescan). Publishes the slot text at once.
@@ -123,6 +176,27 @@ impl TransferManager {
         local_name: UserName,
         share: ShareIndex,
     ) -> (Self, TransferEvents) {
+        Self::build(cfg, Some(signal), local_name, share)
+    }
+
+    /// A manager with no session yet: uploads wait for requests, downloads are refused with
+    /// [`SessionClosed`](crate::Error::SessionClosed), and the listener, the share index and the
+    /// limits work. Give it a session with [`reattach`](Self::reattach).
+    pub fn detached(
+        cfg: TransferConfig,
+        local_name: UserName,
+        share: ShareIndex,
+    ) -> (Self, TransferEvents) {
+        Self::build(cfg, None, local_name, share)
+    }
+
+    fn build(
+        cfg: TransferConfig,
+        signal: Option<Arc<dyn Signal>>,
+        local_name: UserName,
+        share: ShareIndex,
+    ) -> (Self, TransferEvents) {
+        let signal = Arc::new(SwitchSignal(RwLock::new(signal)));
         let TransferConfig {
             port,
             upload,
@@ -134,12 +208,17 @@ impl TransferManager {
         let (sink, events) = EventSink::channel();
         let uploads = UploadHub::new(
             upload,
-            Arc::clone(&signal),
+            Arc::clone(&signal) as Arc<dyn Signal>,
             sink.clone(),
             share.clone(),
             local_name,
         );
-        let downloads = DownloadHub::new(download, Arc::clone(&signal), sink.clone(), port);
+        let downloads = DownloadHub::new(
+            download,
+            Arc::clone(&signal) as Arc<dyn Signal>,
+            sink.clone(),
+            port,
+        );
         let inner = Arc::new(Inner {
             uploads,
             downloads,
@@ -186,6 +265,7 @@ impl TransferManager {
                 tick_timer.tick().await;
                 let Some(inner) = weak.upgrade() else { return };
                 inner.uploads.tick();
+                inner.report_speeds();
                 if let Some(every) = rescan
                     && last_rescan.elapsed() >= every
                 {
@@ -198,6 +278,37 @@ impl TransferManager {
             }
         });
         self.track(h);
+    }
+
+    /// Move the manager to a new session after a reconnect. The listener, the share index, the
+    /// limits, the paused downloads and the running data connections stay; what belonged to the
+    /// old session goes: queued and reserved uploads are reported as cancelled (the old primary
+    /// forgot them with the session) and the slot text is published again.
+    ///
+    /// `local_name` is the user name the new primary assigned. Handle the old session's
+    /// [`Disconnected`](Event::Disconnected) event (through its event pump) before this call: it
+    /// ends the downloads still waiting for the old primary, and one that arrives later would end
+    /// the downloads of the new session as well. The share index is not sent to the new primary
+    /// here; a login carries it ([`Snapshot::index_entries`](crate::share::Snapshot::index_entries)).
+    pub fn reattach(&self, signal: Arc<dyn Signal>, local_name: UserName) {
+        self.inner.signal.set(Some(signal));
+        self.inner.uploads.set_local(local_name);
+        self.inner.uploads.reset_session();
+        self.inner.uploads.publish_current();
+    }
+
+    /// [`reattach`](Self::reattach) to a live [`Secondary`], under the user name its primary
+    /// assigned.
+    pub fn reattach_session(&self, session: &Secondary) {
+        self.reattach(Arc::new(session.clone()), session.info().user_name.clone());
+    }
+
+    /// Drop the session without a replacement (it is gone). Same effect on the uploads as
+    /// [`reattach`](Self::reattach); new downloads are refused until the next one.
+    pub fn detach(&self) {
+        self.inner.signal.set(None);
+        self.inner.downloads.on_disconnect();
+        self.inner.uploads.reset_session();
     }
 
     /// The share index.
@@ -214,13 +325,112 @@ impl TransferManager {
 
     /// Start a download. The returned handle reports the end; progress arrives as events.
     pub fn download(&self, req: DownloadRequest) -> Result<DownloadHandle> {
-        self.inner.downloads.start(req)
+        self.inner.signal.current()?;
+        self.inner.downloads.start_with(None, req)
+    }
+
+    /// [`download`](Self::download) under an id of the caller's: the id of the events and of
+    /// every by-id call below, kept through pause and resume. Fails when the id belongs to
+    /// another running or paused download.
+    pub fn download_with_id(&self, id: u64, req: DownloadRequest) -> Result<DownloadHandle> {
+        self.inner.signal.current()?;
+        self.inner.downloads.start_with(Some(id), req)
+    }
+
+    /// Pause download `id`: it ends with `Failed(DownloadError::Paused)` and keeps its part file
+    /// and request. `false` when no such download is running.
+    #[allow(clippy::must_use_candidate)]
+    pub fn pause_download(&self, id: u64) -> bool {
+        self.inner.downloads.pause(id)
+    }
+
+    /// Start paused download `id` again from its part file, under the same id and rate limit. The
+    /// handle is the new run's.
+    pub fn resume_download(&self, id: u64) -> Result<DownloadHandle> {
+        self.inner.signal.current()?;
+        self.inner.downloads.resume(id)
+    }
+
+    /// Cancel running or paused download `id` (the part file stays). `false` when it is unknown.
+    #[allow(clippy::must_use_candidate)]
+    pub fn cancel_download(&self, id: u64) -> bool {
+        self.inner.downloads.cancel(id)
+    }
+
+    /// Cancel upload `id`: a queued or reserved one is dropped and its downloader told we are
+    /// busy, a running one is cut. `false` when it is unknown.
+    #[allow(clippy::must_use_candidate)]
+    pub fn cancel_upload(&self, id: u64) -> bool {
+        self.inner.uploads.cancel(id)
+    }
+
+    /// Every upload the scheduler holds (queued, reserved, running), queued ones in queue order.
+    #[must_use]
+    pub fn uploads(&self) -> Vec<UploadInfo> {
+        self.inner.uploads.infos()
+    }
+
+    /// Hold (`true`) or release the upload queue. While held no upload starts: new requests wait
+    /// in the queue (and are refused as busy when they did not ask to queue), the queue is not
+    /// promoted, and the slot text shows no free slot. Uploads already running are not touched.
+    pub fn hold_uploads(&self, held: bool) {
+        self.inner.uploads.set_held(held);
+    }
+
+    /// Whether the upload queue is held.
+    #[must_use]
+    pub fn uploads_held(&self) -> bool {
+        self.inner.uploads.held()
+    }
+
+    /// Limit the total upload speed in bytes per second; `None` removes the limit.
+    pub fn set_upload_limit(&self, rate: Option<u64>) {
+        self.inner.uploads.flows().set_global(rate);
+    }
+
+    /// Limit the total download speed in bytes per second; `None` removes the limit.
+    pub fn set_download_limit(&self, rate: Option<u64>) {
+        self.inner.downloads.flows().set_global(rate);
+    }
+
+    /// The total upload limit.
+    #[must_use]
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.inner.uploads.flows().global()
+    }
+
+    /// The total download limit.
+    #[must_use]
+    pub fn download_limit(&self) -> Option<u64> {
+        self.inner.downloads.flows().global()
+    }
+
+    /// Limit the speed of upload `id` (bytes per second; `None` removes it), on top of the total
+    /// limit. `false` when there is no such upload. The limit ends with the upload.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_upload_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        if !self.inner.uploads.knows(id) {
+            return false;
+        }
+        self.inner.uploads.flows().set_rate(id, rate);
+        true
+    }
+
+    /// Limit the speed of download `id` (running or paused), on top of the total limit. `false`
+    /// when there is no such download. A paused download keeps its limit for the resume.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_download_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        if !self.inner.downloads.knows(id) {
+            return false;
+        }
+        self.inner.downloads.flows().set_rate(id, rate);
+        true
     }
 
     /// Rescan the shared folders and send the changes to the primary (`0x0FA1`/`0x0FA2`).
     pub async fn rescan(&self) -> Result<ScanDiff> {
         let diff = self.inner.share.rescan().await?;
-        let sig = &self.inner.signal;
+        let sig = &*self.inner.signal;
         for path in &diff.removed {
             sig.index_remove(path.clone())?;
         }

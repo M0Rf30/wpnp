@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc::{Sender, UnboundedReceiver};
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use tokio_util::codec::Framed;
 
 use super::config::ClientConfig;
-use super::events::{Browse, ChannelEvent, ChannelJoin, Disconnect, Event, WhoisReply};
+use super::events::{
+    Browse, BrowseSummary, ChannelEvent, ChannelJoin, Disconnect, Event, WhoisReply,
+};
 use super::share::{announce_frames, diff_frames};
 use super::shared::{MAX_MOTD_LINES, Shared};
 use super::transfer::{
@@ -23,7 +25,7 @@ use super::transfer::{
 use crate::error::{Error, Result};
 use crate::proto::{
     ChannelInfo, ChannelInfoExt, ChannelMember, ClientMsg, Frame, Login, MAX_SEND_PAYLOAD,
-    NapCodec, NewUser, NickPath, PingMsg, SearchHit, SearchRequest, ServerMsg, Text,
+    NapCodec, NewUser, NickPath, PingMsg, SearchHit, SearchRequest, ServerMsg, ShareFile, Text,
 };
 
 /// A request from a handle to the session task.
@@ -38,6 +40,12 @@ pub(crate) enum Cmd {
         nick: Text,
         max: Option<u32>,
         reply: oneshot::Sender<Result<Browse>>,
+    },
+    BrowseStream {
+        nick: Text,
+        max: Option<u32>,
+        tx: UnboundedSender<ShareFile>,
+        end: oneshot::Sender<BrowseSummary>,
     },
     DirectBrowse {
         nick: Text,
@@ -126,6 +134,16 @@ fn drop_closed<A, R>(v: &mut Vec<Wait<A, R>>) {
     v.retain(|w| !w.reply.is_closed());
 }
 
+/// A browse whose files go to a stream as they arrive.
+struct BrowseFeed {
+    nick: Text,
+    tx: UnboundedSender<ShareFile>,
+    end: oneshot::Sender<BrowseSummary>,
+    files: usize,
+    online: bool,
+    since: Instant,
+}
+
 struct SearchSlot {
     request: SearchRequest,
     tx: Sender<SearchHit>,
@@ -138,6 +156,7 @@ pub(crate) struct Session<S> {
     cmds: UnboundedReceiver<Cmd>,
     searches: VecDeque<SearchSlot>,
     browses: Vec<Wait<Browse, Browse>>,
+    feeds: Vec<BrowseFeed>,
     direct: Vec<Wait<(), (Ipv4Addr, u16)>>,
     whois: Vec<Wait<(), WhoisReply>>,
     pings: Vec<Wait<(), Duration>>,
@@ -245,6 +264,7 @@ where
             cmds,
             searches: VecDeque::new(),
             browses: Vec::new(),
+            feeds: Vec::new(),
             direct: Vec::new(),
             whois: Vec::new(),
             pings: Vec::new(),
@@ -376,6 +396,9 @@ where
             self.send(ClientMsg::PingServer(None)).await?;
         }
         drop_closed(&mut self.browses);
+        let limit = self.sh.cfg.browse_timeout;
+        self.feeds
+            .retain(|f| !f.tx.is_closed() && now.duration_since(f.since) < limit);
         drop_closed(&mut self.direct);
         drop_closed(&mut self.whois);
         drop_closed(&mut self.pings);
@@ -402,16 +425,16 @@ where
         while i < self.downloads.len() {
             let d = &self.downloads[i];
             let why = if d.cancel.is_cancelled() {
-                Some("cancelled")
+                Some(Error::Cancelled)
             } else if now >= d.deadline {
-                Some("the uploader did not answer")
+                Some(Error::Transfer("the uploader did not answer".into()))
             } else {
                 None
             };
             match why {
-                Some(w) => {
+                Some(e) => {
                     let d = self.downloads.remove(i);
-                    self.fail_download(d, Error::Transfer(w.into()));
+                    self.fail_download(d, e);
                 }
                 None => i += 1,
             }
@@ -445,6 +468,7 @@ where
 
     // ---- commands ----
 
+    #[allow(clippy::too_many_lines)]
     async fn on_cmd(&mut self, cmd: Cmd) -> Result<(), End> {
         match cmd {
             Cmd::Send(m) => self.send(m).await?,
@@ -465,6 +489,17 @@ where
                     online: true,
                 };
                 self.browses.push(Wait::new(nick.clone(), acc, reply));
+                self.send(ClientMsg::Browse { nick, max }).await?;
+            }
+            Cmd::BrowseStream { nick, max, tx, end } => {
+                self.feeds.push(BrowseFeed {
+                    nick: nick.clone(),
+                    tx,
+                    end,
+                    files: 0,
+                    online: true,
+                    since: Instant::now(),
+                });
                 self.send(ClientMsg::Browse { nick, max }).await?;
             }
             Cmd::DirectBrowse { nick, reply } => {
@@ -644,16 +679,37 @@ where
                 if let Some(i) = position(&self.browses, &nick) {
                     self.browses[i].acc.online = false;
                 }
+                if let Some(f) = self.feeds.iter_mut().find(|f| f.nick.eq_nocase(&nick)) {
+                    f.online = false;
+                }
                 self.emit(Event::UserOffline(nick));
             }
             ServerMsg::BrowseEntry { nick, file } => {
-                if let Some(i) = position(&self.browses, &nick) {
+                if let Some(f) = self.feeds.iter_mut().find(|f| f.nick.eq_nocase(&nick)) {
+                    if f.files < self.sh.cfg.max_browse_entries {
+                        f.files += 1;
+                        let _ = f.tx.send(file);
+                    }
+                } else if let Some(i) = position(&self.browses, &nick) {
                     let w = &mut self.browses[i];
                     if w.acc.files.len() < self.sh.cfg.max_browse_entries {
                         w.acc.files.push(file);
                     }
                 } else {
                     self.emit(Event::Message(ServerMsg::BrowseEntry { nick, file }));
+                }
+            }
+            ServerMsg::BrowseEnd { nick, ip }
+                if self.feeds.iter().any(|f| f.nick.eq_nocase(&nick)) =>
+            {
+                if let Some(i) = self.feeds.iter().position(|f| f.nick.eq_nocase(&nick)) {
+                    let f = self.feeds.remove(i);
+                    let _ = f.end.send(BrowseSummary {
+                        nick: f.nick,
+                        files: f.files,
+                        ip,
+                        online: f.online,
+                    });
                 }
             }
             ServerMsg::BrowseEnd { nick, ip } => match take(&mut self.browses, &nick) {

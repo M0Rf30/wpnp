@@ -6,8 +6,9 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use super::config::ClientConfig;
+use super::events::{Event, TransferEvent};
 use super::shared::Data;
-use super::transfer::accept_loop;
+use super::transfer::{Cancelled, UploadInfo, accept_loop};
 use crate::error::Result;
 
 struct Inner {
@@ -85,6 +86,67 @@ impl DataServer {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.inner.data.port
+    }
+
+    /// The uploads that hold a slot: reserved ones (accepted, the downloader has not connected
+    /// yet) and running ones with their progress. There is no waiting line in the protocol.
+    #[must_use]
+    pub fn uploads(&self) -> Vec<UploadInfo> {
+        self.inner.data.transfers.uploads()
+    }
+
+    /// Withdraw the reservation or stop the running upload `id` (the ID of
+    /// [`TransferEvent::UploadAccepted`] and [`TransferEvent::UploadStarted`]). A running upload
+    /// reports [`TransferEvent::UploadFailed`] with the reason `cancelled` and releases its slot
+    /// at the server; a reservation reports the same at once. `false` for an unknown ID.
+    #[allow(clippy::must_use_candidate)]
+    pub fn cancel_upload(&self, id: u64) -> bool {
+        let d = &self.inner.data;
+        match d.transfers.cancel(id) {
+            Some(Cancelled::Reserved { nick, path }) => {
+                d.emit(Event::Transfer(TransferEvent::UploadFailed {
+                    id,
+                    nick,
+                    path,
+                    reason: "cancelled".into(),
+                }));
+                true
+            }
+            Some(Cancelled::Active) => true,
+            None => false,
+        }
+    }
+
+    /// Limit the running upload `id` to `rate` bytes per second (on top of the shared
+    /// [upload limit](Self::set_upload_limit)); `None` removes its own limit. `false` for an ID
+    /// that is not a running upload.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_upload_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        self.inner.data.transfers.set_upload_rate(id, rate)
+    }
+
+    /// Limit all uploads together to `rate` bytes per second; `None` removes the limit. Takes
+    /// effect on running uploads.
+    pub fn set_upload_limit(&self, rate: Option<u64>) {
+        self.inner.data.transfers.upload_limit.set(rate);
+    }
+
+    /// The shared upload limit.
+    #[must_use]
+    pub fn upload_limit(&self) -> Option<u64> {
+        self.inner.data.transfers.upload_limit.rate()
+    }
+
+    /// Limit all downloads together to `rate` bytes per second; `None` removes the limit. Takes
+    /// effect on running downloads.
+    pub fn set_download_limit(&self, rate: Option<u64>) {
+        self.inner.data.transfers.download_limit.set(rate);
+    }
+
+    /// The shared download limit.
+    #[must_use]
+    pub fn download_limit(&self) -> Option<u64> {
+        self.inner.data.transfers.download_limit.rate()
     }
 
     /// Stop the listener and cancel every running transfer.

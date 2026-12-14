@@ -28,7 +28,7 @@ use wpnp_net::conn;
 use wpnp_proto::chat::{Announce, ChannelName, ListEntry, UserEntry};
 use wpnp_proto::types::{RawString, UserName};
 
-pub use config::{Account, CommandLevels, HostConfig, normalize_base};
+pub use config::{Account, CommandLevels, HostConfig, PasswordCheck, normalize_base};
 
 use crate::error::{Error, Result};
 use state::State;
@@ -122,6 +122,21 @@ pub enum HostEvent {
         /// The address.
         ip: IpAddr,
     },
+    /// The ban list changed (a ban was added, lifted or cleared, by a command or the host
+    /// program): read [`Host::bans`] to store it.
+    BansChanged,
+    /// The login accounts changed (`/mklogin`, `/rmlogin`, `/clearlogins` or the host program):
+    /// read [`Host::accounts`].
+    AccountsChanged,
+    /// A setting changed (base name, MOTD, user limit, visibility, levels, default ban time,
+    /// redirect policy; the topic has [`TopicChanged`](Self::TopicChanged)): read
+    /// [`Host::snapshot`].
+    SettingsChanged,
+    /// A connected user's access level or muzzle changed.
+    UserChanged {
+        /// Full name.
+        name: UserName,
+    },
 }
 
 /// Receiving end of a host's [`HostEvent`]s. A `Stream`.
@@ -161,6 +176,47 @@ pub struct UserInfo {
     pub level: u8,
     /// A muzzled user cannot talk.
     pub muzzled: bool,
+}
+
+/// A ban as the host holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BanInfo {
+    /// The banned address.
+    pub ip: IpAddr,
+    /// Time left; `None` for a permanent ban.
+    pub remaining: Option<Duration>,
+}
+
+/// Everything about a channel that a supervisor shows or stores, read under one lock.
+/// [`Host::accounts`] has the accounts, which carry passwords.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostSnapshot {
+    /// The full channel name.
+    pub channel: ChannelName,
+    /// The base name.
+    pub base: RawString,
+    /// The topic.
+    pub topic: RawString,
+    /// The MOTD lines.
+    pub motd: Vec<RawString>,
+    /// Whether the channel is listed in announcements.
+    pub visible: bool,
+    /// The user limit.
+    pub max_users: usize,
+    /// Level of a new connection.
+    pub default_level: u8,
+    /// Level a user needs to talk.
+    pub talk_level: u8,
+    /// Minutes a `/ban` lasts when the command gives none.
+    pub default_ban_minutes: u32,
+    /// Whether clients that arrive through a redirect are accepted.
+    pub allow_incoming_redirects: bool,
+    /// The channel joining clients are redirected to.
+    pub join_redirect: Option<RawString>,
+    /// The users, in order of arrival.
+    pub users: Vec<UserInfo>,
+    /// The active bans.
+    pub bans: Vec<BanInfo>,
 }
 
 /// What a primary node needs from a channel host (06-chat §11).
@@ -334,7 +390,153 @@ impl Host {
         self.lock().cfg.visible
     }
 
+    /// The channel's state in one consistent read.
+    #[must_use]
+    pub fn snapshot(&self) -> HostSnapshot {
+        let mut g = self.lock();
+        let bans = g.ban_list();
+        HostSnapshot {
+            channel: g.channel_name(),
+            base: g.cfg.base.clone(),
+            topic: g.cfg.topic.clone(),
+            motd: g.cfg.motd.clone(),
+            visible: g.cfg.visible,
+            max_users: g.cfg.max_users,
+            default_level: g.cfg.default_level,
+            talk_level: g.cfg.talk_level,
+            default_ban_minutes: g.cfg.default_ban_minutes,
+            allow_incoming_redirects: g.cfg.allow_incoming_redirects,
+            join_redirect: g.cfg.join_redirect.clone(),
+            users: g.users.iter().map(State::info).collect(),
+            bans,
+        }
+    }
+
+    /// The active bans, expired ones dropped.
+    #[must_use]
+    pub fn bans(&self) -> Vec<BanInfo> {
+        self.lock().ban_list()
+    }
+
+    /// The login accounts (`/login`), with their passwords.
+    #[must_use]
+    pub fn accounts(&self) -> Vec<Account> {
+        self.lock().cfg.accounts.clone()
+    }
+
     // -- administration from the host program ------------------------------------------------
+
+    /// Add a login account, or replace the one with the same name. The level is 5–230 as for
+    /// `/mklogin`; name and password must not be empty.
+    pub fn set_account(&self, account: Account) -> Result<()> {
+        if account.name.is_empty() || account.password.is_empty() {
+            return Err(Error::InvalidConfig("account name or password is empty"));
+        }
+        if !(5..=230).contains(&account.level) {
+            return Err(Error::InvalidConfig("account level must be 5..=230"));
+        }
+        self.with(|s| s.set_account(account));
+        Ok(())
+    }
+
+    /// Remove the account with this name. True when there was one.
+    #[must_use]
+    pub fn remove_account(&self, name: &[u8]) -> bool {
+        self.with(|s| s.remove_account(name))
+    }
+
+    /// Remove every account.
+    pub fn clear_accounts(&self) {
+        self.with(State::clear_accounts);
+    }
+
+    /// Remove every ban.
+    pub fn clear_bans(&self) {
+        self.with(State::clear_bans);
+    }
+
+    /// Mute or unmute the user whose full name is `name` (ignoring case). False when no such
+    /// user.
+    #[must_use]
+    pub fn set_muzzled(&self, name: &[u8], on: bool) -> bool {
+        self.with(|s| {
+            let Some(i) = s
+                .users
+                .iter()
+                .position(|u| u.entry.name.as_bytes().eq_ignore_ascii_case(name))
+            else {
+                return false;
+            };
+            s.set_muzzled(i, on);
+            true
+        })
+    }
+
+    /// Replace the MOTD lines sent to users who join from now on.
+    pub fn set_motd(&self, lines: Vec<RawString>) {
+        self.with(|s| {
+            s.cfg.motd = lines;
+            s.emit(HostEvent::SettingsChanged);
+        });
+    }
+
+    /// Change the level of a new connection (5–230).
+    pub fn set_default_level(&self, level: u8) -> Result<()> {
+        if !(5..=230).contains(&level) {
+            return Err(Error::InvalidConfig("level must be 5..=230"));
+        }
+        self.with(|s| {
+            s.cfg.default_level = level;
+            s.emit(HostEvent::SettingsChanged);
+        });
+        Ok(())
+    }
+
+    /// Change the level a user needs to talk (5–230).
+    pub fn set_talk_level(&self, level: u8) -> Result<()> {
+        if !(5..=230).contains(&level) {
+            return Err(Error::InvalidConfig("level must be 5..=230"));
+        }
+        self.with(|s| {
+            s.cfg.talk_level = level;
+            s.emit(HostEvent::SettingsChanged);
+        });
+        Ok(())
+    }
+
+    /// Change how long a `/ban` without a time lasts, in minutes (0: permanent).
+    pub fn set_default_ban_minutes(&self, minutes: u32) {
+        self.with(|s| {
+            s.cfg.default_ban_minutes = minutes;
+            s.emit(HostEvent::SettingsChanged);
+        });
+    }
+
+    /// Accept or refuse clients that arrive through a redirect.
+    pub fn set_allow_incoming_redirects(&self, allow: bool) {
+        self.with(|s| {
+            s.cfg.allow_incoming_redirects = allow;
+            s.emit(HostEvent::SettingsChanged);
+        });
+    }
+
+    /// Redirect every joining client below the `/redirect` level to another channel (a full
+    /// channel name), or `None` to admit them again.
+    pub fn set_join_redirect(&self, target: Option<&[u8]>) -> Result<()> {
+        let target = match target {
+            Some(t) => {
+                ChannelName::parse(t)
+                    .map_err(|_| Error::InvalidConfig("redirect target is not a channel name"))?;
+                Some(crate::raw(t))
+            }
+            None => None,
+        };
+        self.with(|s| {
+            s.cfg.join_redirect = target;
+            s.emit(HostEvent::SettingsChanged);
+        });
+        Ok(())
+    }
 
     /// Change the topic and tell everybody (`0x12C`).
     pub fn set_topic(&self, topic: &[u8]) -> Result<()> {
@@ -358,7 +560,10 @@ impl Host {
 
     /// Show or hide the channel in announcements.
     pub fn set_visible(&self, visible: bool) {
-        self.with(|s| s.cfg.visible = visible);
+        self.with(|s| {
+            s.cfg.visible = visible;
+            s.emit(HostEvent::SettingsChanged);
+        });
     }
 
     /// Change the user limit (1–600).
@@ -366,7 +571,10 @@ impl Host {
         if !(1..=600).contains(&max) {
             return Err(Error::InvalidConfig("max_users must be 1..=600"));
         }
-        self.with(|s| s.cfg.max_users = max);
+        self.with(|s| {
+            s.cfg.max_users = max;
+            s.emit(HostEvent::SettingsChanged);
+        });
         Ok(())
     }
 
@@ -412,11 +620,7 @@ impl Host {
     /// Remove a ban. True when there was one.
     #[must_use]
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
-        self.with(|s| {
-            let before = s.bans.len();
-            s.bans.retain(|b| b.ip != ip);
-            s.bans.len() != before
-        })
+        self.with(|s| s.unban(ip))
     }
 
     /// Show a system line (`0xD2`) to everybody.
