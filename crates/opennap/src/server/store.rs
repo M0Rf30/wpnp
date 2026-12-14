@@ -126,7 +126,7 @@ pub trait UserStore: Send + 'static {
     fn take_dirty(&mut self) -> Option<Persist> {
         None
     }
-    /// A [`Persist`] action returned an error (or panicked): the content has to be written
+    /// A persist action returned an error (or panicked): the content has to be written
     /// again, so the next [`UserStore::take_dirty`] must return an action even when nothing
     /// changed in between. In-memory stores have nothing to retry.
     fn persist_failed(&mut self) {}
