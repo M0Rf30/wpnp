@@ -7,6 +7,13 @@ use std::ops::Deref;
 use bytes::Bytes;
 use wpnp_transfer::names::{decode_cp1252, encode_cp1252};
 
+/// Display helper for the nick and text of `403` public and `824` emote lines: removes the bytes
+/// `00`–`1F` as the original client does (07 §7.1). Servers pass the text through untouched.
+#[must_use]
+pub fn strip_controls(text: &[u8]) -> Cow<'_, [u8]> {
+    wpnp_proto::chat::format::strip_controls(text)
+}
+
 /// A protocol string: arbitrary bytes, cheap to clone.
 ///
 /// Converting from `&str` encodes as Windows-1252 when every character fits (the code page

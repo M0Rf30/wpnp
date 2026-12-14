@@ -12,6 +12,7 @@
 mod channel;
 mod cursor;
 mod entry;
+pub mod format;
 mod list;
 mod names;
 mod text;

@@ -73,7 +73,7 @@ pub fn text(e: &Event) -> Option<(String, String)> {
 pub fn system(e: &Event) -> Option<String> {
     match e {
         // Skip the colour escape.
-        Event::System(t) => Some(
+        Event::System(t) | Event::Prompt(t) => Some(
             t.to_string()
                 .trim_start_matches(['\u{3}', '\u{8}'])
                 .to_string(),

@@ -321,5 +321,171 @@
   "type": 5200,
   "payload": "2f6d65207761766573206174206d78",
   "frame": "50140f002f6d65207761766573206174206d78"
+ },
+ {
+  "kind": "format",
+  "name": "fmt-d2-default-chat",
+  "source": "live-capture",
+  "note": "typical host chat line in a 0xD2 frame (§7.3); the escape bytes themselves are not drawn",
+  "input_hex": "03023c416c69636503023e2003016869",
+  "render": [
+   [
+    "slot02",
+    "<Alice"
+   ],
+   [
+    "slot02",
+    "> "
+   ],
+   [
+    "slot01",
+    "hi"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-fixed-palette-red",
+  "source": "derived",
+  "note": "fixed entries: ':' = FF0000, 'D' = 008000",
+  "input_hex": "033a7265640344677265656e",
+  "render": [
+   [
+    "FF0000",
+    "red"
+   ],
+   [
+    "008000",
+    "green"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-undefined-index-grey",
+  "source": "derived",
+  "note": "entry 09 is not defined: grey",
+  "input_hex": "030978",
+  "render": [
+   [
+    "7F7F7F",
+    "x"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-trailing-escape",
+  "source": "derived",
+  "note": "03 at the end of a field is dropped",
+  "input_hex": "616203",
+  "render": [
+   [
+    "default",
+    "ab"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-adjacent-escapes",
+  "source": "derived",
+  "note": "the later escape wins",
+  "input_hex": "0302030178",
+  "render": [
+   [
+    "slot01",
+    "x"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-hash-code-literal",
+  "source": "derived",
+  "note": "'#cN#' is host markup, a client shows it literally",
+  "input_hex": "23633423677265656e",
+  "render": [
+   [
+    "default",
+    "#c4#green"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-c9-strip",
+  "source": "original-client",
+  "note": "0xC9 text: the original client deletes every byte 00-1F from text (name: also spaces) so the 03 vanishes and 'Y' stays",
+  "type": 201,
+  "payload": "416c69636500780359686900",
+  "render": [
+   [
+    "slot02",
+    "<Alice> "
+   ],
+   [
+    "slot01",
+    "xYhi"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-c9-flagged",
+  "source": "original-client",
+  "note": "0xC9 with flag byte 01: brackets in slot 08",
+  "type": 201,
+  "payload": "426f6200796f0001",
+  "render": [
+   [
+    "slot08",
+    "<"
+   ],
+   [
+    "slot02",
+    "Bob"
+   ],
+   [
+    "slot08",
+    "> "
+   ],
+   [
+    "slot01",
+    "yo"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-0x78-two-lines",
+  "source": "original-client",
+  "note": "one 0x78 payload with a newline becomes two MOTD lines in slot 06",
+  "type": 120,
+  "payload": "6f6e650a74776f00",
+  "render": [
+   [
+    "slot06",
+    "one "
+   ],
+   [
+    "slot06",
+    "two "
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-d2-no-escape",
+  "source": "original-client",
+  "note": "0xD2 line without a leading 03 is drawn in slot 08",
+  "type": 210,
+  "payload": "4b69636b656400",
+  "render": [
+   [
+    "slot08",
+    "Kicked"
+   ]
+  ]
  }
 ]

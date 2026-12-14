@@ -626,7 +626,30 @@ impl State {
     }
 }
 
-/// Cut a chat text to the host's maximum and make it a [`RawString`].
+/// Longest MOTD / text-picture row kept in one frame (06-chat §7.10).
+pub(super) const MAX_ROW: usize = 250;
+
+/// Cut a MOTD row to [`MAX_ROW`] bytes. Colour escapes are kept: the MOTD travels in `0x78`.
+pub(super) fn clip_row(text: &[u8]) -> RawString {
+    crate::raw(&text[..text.len().min(MAX_ROW)])
+}
+
+/// User-supplied chat/action text for `0xC9`/`0xCB`: control bytes `00`–`1F` removed (so no colour
+/// can be injected, 06-chat §7.10), cut to the host's maximum.
 fn clip(text: &[u8]) -> RawString {
+    let text = wpnp_proto::chat::format::strip_controls(text);
     crate::raw(&text[..text.len().min(MAX_CHAT_TEXT)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_text_loses_control_bytes_and_rows_are_cut() {
+        assert_eq!(clip(b"x\x03Yhi\x01\n").as_bytes(), b"xYhi");
+        let long = vec![b'a'; 400];
+        assert_eq!(clip_row(&long).as_bytes().len(), MAX_ROW);
+        assert_eq!(clip_row(b"\x03\x02hi").as_bytes(), b"\x03\x02hi");
+    }
 }

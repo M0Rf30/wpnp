@@ -82,6 +82,8 @@ pub enum Event {
     },
     /// A system line (`0xD2`, legacy `0xD3`): notices, command replies, third-party chat lines.
     System(RawString),
+    /// A prompt line (`0xD3`): drawn after a `> ` prompt (06-chat §5.14).
+    Prompt(RawString),
     /// The host asked this client to move to another channel (`0x190`). The session ends with
     /// [`Disconnect::Redirected`] right after.
     Redirect(ChannelName),
@@ -89,6 +91,30 @@ pub enum Event {
     Unknown(Frame),
     /// The session ended; the last event.
     Disconnected(Disconnect),
+}
+
+impl Event {
+    /// Whether the text of this event is parsed for `03 X` colour escapes (`Some(true)`: topic,
+    /// MOTD, system and prompt lines) or has bytes `00`–`1F` removed (`Some(false)`: chat and
+    /// action lines); `None` for events without room text (06-chat §7.3).
+    #[must_use]
+    pub fn carries_colour(&self) -> Option<bool> {
+        match self {
+            Event::Topic(_) | Event::Motd(_) | Event::System(_) | Event::Prompt(_) => Some(true),
+            Event::Chat { .. } | Event::Action { .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The MOTD pieces of an [`Event::Motd`]: the payload split at `\n` (06-chat §5.12).
+    pub fn motd_lines(&self) -> impl Iterator<Item = &[u8]> {
+        let text = match self {
+            Event::Motd(t) => t.as_bytes(),
+            _ => &[],
+        };
+        let lines = wpnp_proto::chat::format::motd_lines(text);
+        lines.take(if text.is_empty() { 0 } else { usize::MAX })
+    }
 }
 
 /// Receiving end of a session's [`Event`]s. A `Stream`; ends after [`Event::Disconnected`].

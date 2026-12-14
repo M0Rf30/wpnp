@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use bytes::BytesMut;
 use serde_json::Value;
 use wpnp_proto::Payload;
+use wpnp_proto::chat::format::{Color, motd_lines, parse, strip_controls};
 use wpnp_proto::chat::{
     Announce, ChannelName, ClientMessage, HostMessage, ListEntry, ListRequest, Login, NameRules,
     UserFlags, id,
@@ -442,4 +443,115 @@ fn tolerant_receivers() {
     // Truncated user entry: malformed, dropped.
     let f = Frame::new(id::USER_LISTED, &b"Al\0\x01\x02"[..]);
     assert!(HostMessage::from_frame(&f).is_err());
+}
+
+/// Colour names of the `render` lists: `slotNN`, an RGB hex, or `default` (the start colour).
+fn colour_name(c: Color) -> String {
+    match c {
+        Color::Slot(n) => format!("slot{n:02}"),
+        c => format!("{:06X}", c.rgb().unwrap()),
+    }
+}
+
+/// Render one frame the way 06-chat §7.3 says the original client builds its line.
+fn render_frame(id: u16, p: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let cstr = |s: &[u8]| -> (Vec<u8>, usize) {
+        let n = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        (s[..n].to_vec(), (n + 1).min(s.len()))
+    };
+    let mut out: Vec<(Color, Vec<u8>)> = Vec::new();
+    let mut add = |c: Color, t: &[u8]| out.push((c, t.to_vec()));
+    match id {
+        0xC9 | 0xCB => {
+            let (name, n) = cstr(p);
+            let (text, n2) = cstr(&p[n..]);
+            let flag = p.get(n + n2) == Some(&1) && id == 0xC9;
+            let name = strip_controls(&name)
+                .iter()
+                .copied()
+                .filter(|&b| b != b' ')
+                .collect::<Vec<_>>();
+            let text = strip_controls(&text);
+            if id == 0xCB {
+                add(Color::Slot(3), &[&name[..], b" "].concat());
+                add(Color::Slot(1), &text);
+            } else if flag {
+                add(Color::Slot(8), b"<");
+                add(Color::Slot(2), &name);
+                add(Color::Slot(8), b"> ");
+                add(Color::Slot(1), &text);
+            } else {
+                add(Color::Slot(2), &[b"<", &name[..], b"> "].concat());
+                add(Color::Slot(1), &text);
+            }
+        }
+        0xD2 | 0xD3 | 0x12C | 0x78 => {
+            let (text, _) = cstr(p);
+            let (start, prefix): (Color, &[u8]) = match id {
+                0xD2 => (Color::Slot(8), b""),
+                0xD3 => (Color::Slot(1), b""),
+                0x12C => (Color::Slot(7), b""),
+                _ => (Color::Slot(6), b""),
+            };
+            if id == 0xD3 {
+                add(Color::Slot(8), b"> ");
+            }
+            let _ = prefix;
+            if id == 0x78 {
+                for line in motd_lines(p) {
+                    add(Color::Slot(6), &[line, b" "].concat());
+                }
+            } else {
+                for s in parse(&text, start) {
+                    add(s.color, s.text);
+                }
+            }
+        }
+        _ => panic!("unhandled frame {id:#x}"),
+    }
+    out.into_iter().map(|(c, t)| (colour_name(c), t)).collect()
+}
+
+fn check_render(name: &str, got: &[(String, Vec<u8>)], v: &Value, default: Color) {
+    let want: Vec<(String, Vec<u8>)> = v["render"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let c = r[0].as_str().unwrap();
+            let c = if c == "default" {
+                colour_name(default)
+            } else {
+                c.to_owned()
+            };
+            (c, r[1].as_str().unwrap().as_bytes().to_vec())
+        })
+        .collect();
+    assert_eq!(got, &want[..], "{name}");
+}
+
+#[test]
+fn format_vectors() {
+    let mut seen = 0;
+    for v in vectors() {
+        if v["kind"] != "format" {
+            continue;
+        }
+        let name = v["name"].as_str().unwrap();
+        if v.get("input_hex").is_some() {
+            let input = hex(&v, "input_hex");
+            let got: Vec<_> = parse(&input, Color::BODY)
+                .into_iter()
+                .map(|s| (colour_name(s.color), s.text.to_vec()))
+                .collect();
+            check_render(name, &got, &v, Color::BODY);
+        } else if v.get("type").is_some() {
+            let got = render_frame(v["type"].as_u64().unwrap() as u16, &hex(&v, "payload"));
+            check_render(name, &got, &v, Color::BODY);
+        } else {
+            panic!("unhandled format vector {name}");
+        }
+        seen += 1;
+    }
+    assert!(seen >= 8, "{seen}");
 }

@@ -34,7 +34,7 @@ pub use server_msg::{
     BanEntry, ChannelInfo, ChannelInfoExt, ChannelMember, FileOffer, ResumeHit, SearchHit,
     ServerMsg, Stats, Whois, WhoisMod,
 };
-pub use text::Text;
+pub use text::{Text, strip_controls};
 pub use types::{
     AudioInfo, BITRATE_TABLE, Cmp, Constraint, DirFile, FREQ_TABLE, Level, LinkSpeed, MediaType,
     SearchRequest, ShareFile, index_words, ip_to_u32, link_digest, quantize_bitrate, quantize_freq,

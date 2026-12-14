@@ -475,7 +475,10 @@ impl Host {
     /// Replace the MOTD lines sent to users who join from now on.
     pub fn set_motd(&self, lines: Vec<RawString>) {
         self.with(|s| {
-            s.cfg.motd = lines;
+            s.cfg.motd = lines
+                .into_iter()
+                .map(|l| state::clip_row(l.as_bytes()))
+                .collect();
             s.emit(HostEvent::SettingsChanged);
         });
     }

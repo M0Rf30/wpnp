@@ -6,6 +6,13 @@ update the code. Newest first.
 
 Format: `- <file> §<section>: <what changed> (<why: live capture / original client / review>)`
 
+2026-12-14 (SpecChatFormat: text formatting of room text)
+
+- 06-chat.md §7: rewritten as "Text formatting": the colour escape grammar, the full palette (28 fixed entries `30`–`4B` plus scheme slots `01`–`08`; the earlier note that the palette beyond defaults was UNVERIFIED is withdrawn), per-frame line formats, sanitising and limits, wrapping/fonts, third-party `#cN#` conventions, classification and recommendations (original client analysis; host documentation)
+- 06-chat.md §5.6/§5.10/§5.12: the original client deletes `00`–`1F` from chat/action text (so colour escapes never arrive in `0xC9`/`0xCB` usefully); `0x78` is split at `\n`; the action line is name + space + text in slot 03 (original client)
+- 07-opennap.md §7.1: new "Text formatting" for channels/PMs: WinMX strips bytes below 20h from 403/824, no mIRC/ANSI handling; other clients UNVERIFIED (original client)
+- vectors/chat.json, vectors/opennap.json: new `"kind": "format"` cases (`fmt-*`)
+
 2026-12-14 (SpecOpenNap: re-test of the OpenNap fixes, mx build ad6b0c85)
 
 - 07-opennap.md §9.3: a `203` for a firewalled uploader is answered with `204 … 0` even when the downloader is firewalled too; the downloader decides (opennap-ng; a `404` text instead makes `mx nap get` wait ~60 s) (live capture, mx vs ng)

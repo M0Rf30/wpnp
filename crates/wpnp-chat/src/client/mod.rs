@@ -160,7 +160,8 @@ impl Core {
                 name: l.name,
                 text: l.text,
             }),
-            HostMessage::System(t) | HostMessage::NameLine(t) => self.emit(Event::System(t)),
+            HostMessage::System(t) => self.emit(Event::System(t)),
+            HostMessage::NameLine(t) => self.emit(Event::Prompt(t)),
             HostMessage::Redirect(t) => match ChannelName::parse(t.as_bytes()) {
                 Ok(ch) => {
                     self.emit(Event::Redirect(ch.clone()));

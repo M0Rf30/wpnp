@@ -569,7 +569,7 @@ impl State {
         self.cfg.motd = if rest.trim_ascii().is_empty() {
             Vec::new()
         } else {
-            vec![raw(rest)]
+            vec![super::state::clip_row(rest)]
         };
         self.emit(HostEvent::SettingsChanged);
         self.say(id, "MOTD set.");

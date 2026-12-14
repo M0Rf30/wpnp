@@ -227,7 +227,7 @@ The client removes the user matching name (and ip/port).
 | Offset | Size | Type | Name | Meaning |
 |---|---|---|---|---|
 | 0 | var | cstr | sender | display name (§3.4), ≤ 60 bytes |
-| n | var | cstr | text | message, < 901 bytes, may contain colour codes (§7) |
+| n | var | cstr | text | message, < 901 bytes; the original client deletes `00`–`1F` (so colour escapes) from it, see §7.3 |
 | m | 1 | u8 | flag | optional; `01` = the sender's access level is at least the *flagged-message threshold* (default 140, i.e. admin-ish). Appended only for recipients whose level is at least the *flagged-message viewer level* (default 40, so by default every ordinary user gets it); all other recipients get the form without it. It is **not** tied to the op level (120) or the view-IP level |
 
 Which name is carried: recipients whose level is **above** the *long-name viewer level* (default 255, so nobody) receive the sender's
@@ -252,7 +252,7 @@ key and adds the new one. Used after a user changes name/line/files (client `0x6
 `0x0070` is the same without the flags. VERIFIED live (seen when a user's level changed).
 
 ### 5.10 `0x00CB` action line — H→C
-`[name cstr][text cstr]`: an emote line, shown as the name followed by the text (exact rendering UNVERIFIED).
+`[name cstr][text cstr]`: an emote line, shown as the name, a space and the text in the action colour (§7.3); control bytes are stripped as in chat lines.
 With an empty name it is a plain line (legacy remap, §4.1). The original host emits it for `/me`, `/emote`, `/action`.
 
 ### 5.11 `0x00D2` system line — H→C
@@ -260,7 +260,7 @@ Payload one cstr, shown as a plain line; usually carries colour codes (§7). Liv
 notices and also for ordinary chat lines formatted as `03 02 <nick 03 02> 03 01 text`. VERIFIED live.
 
 ### 5.12 `0x0078` MOTD line — H→C
-Payload cstr, one MOTD line (original host). VERIFIED (code); live hosts used `0xD2`.
+Payload cstr, one MOTD piece (original host); the client splits it at `\n` into several lines and draws each in the MOTD colour, escapes honoured (§7.3). VERIFIED (code); live hosts used `0xD2`.
 
 ### 5.13 `0x0190` redirect — H→C
 Payload: full channel name (§1) of the channel to move to, with or without NUL (live: with; original host: without).
@@ -291,12 +291,191 @@ reply `0xD2` "You don't have a voice."); apply flood check (§9.4); broadcast `0
 sender. `0xCA` is processed as `/me text`: allowed for level ≥ voice level + 10 (else `0xD2` "You don't have permission
 to do that."), then `0xCB [sender display name][text]` to all.
 
-## 7. Colour codes
+## 7. Text formatting
 
-Inside text lines a byte `03` followed by one byte `X` selects colour `X` for the following text. Values seen live:
-`01`–`09` and several printable ASCII characters (`:` `>` `?` `@` `B` `C` `D` `G` `H` `I` `J`). The index is the raw
-byte; the palette beyond the original defaults is UNVERIFIED. Default system line colour: `08`. Typical sequences:
-`03 01` (default text), `03 02` (name highlight), `03 06`. Receivers should skip the pair when the colour is unknown.
+Does the text of a room need a parser? **Yes, but a very small one: colour escapes.** The original client draws a line
+as runs of one colour in one font. It has no bold, underline, italic, emoticon or link handling (§7.9). Everything else
+people associate with WinMX rooms (large "text pictures", coloured names, `@`/`+` badges, coloured MOTDs) is built by
+hosts from plain text plus colour escapes.
+
+### 7.1 The colour escape
+
+A byte `03` followed by one byte `X` switches the colour of all following text until the next escape. VERIFIED (original
+client; seen live from every third-party host). Receiver algorithm for one text field:
+
+1. Current colour = the colour in force at the start of the field (§7.4).
+2. Scan left to right. On `03`: if it is the last byte, or the next byte is `00`, drop only the `03`. Otherwise drop
+   both bytes and set the current colour to the palette entry for `X` (§7.2).
+3. Any other byte is drawn in the current colour. The colour carries over when the line wraps (§7.7).
+4. Adjacent escapes (`03 02 03 01`) are legal; the later one wins. A community report says WinMX 3.53 *lost text*
+   after two escapes in a row (UNVERIFIED here); senders should not emit the pattern.
+
+There is no reset escape and no stack: to return to body colour a host sends `03 01`. `X` is a raw byte, not a decimal
+number: `03 02` means slot 2, while `03 32` (ASCII `2`) means the fixed entry for `2`. Control bytes other than `03`
+(`01`–`02`, `04`–`1F`, including the mIRC `02 0F 16 1D 1F` family) mean nothing to the original client (§7.5).
+
+### 7.2 Palette
+
+256 entries. Entries not listed here are mid grey `7F7F7F`.
+
+**Scheme slots `01`–`08`** come from the user's colour scheme (a dark and a light default ship with the client; the
+user may edit them), so their RGB differs per client. Entry `00` is the view background.
+
+| X | Slot | Used for | Dark default | Light default |
+|---|---|---|---|---|
+| `01` | MessageText | chat body | FFFFFF | 000000 |
+| `02` | MessageUserName | sender name | FFFF00 | FF0000 |
+| `03` | ActionText | emote lines, plain system text | FF00FF | UNVERIFIED |
+| `04` | JoinText | user joined | 80FF00 | 004000 |
+| `05` | PartText | user left | FF8080 | 804000 |
+| `06` | ChannelMOTD | MOTD lines | 80FFFF | UNVERIFIED |
+| `07` | TopicChange | topic | 0000FF | UNVERIFIED |
+| `08` | ServerError | system/error lines, `<` `>` of flagged senders | FF0000 | 800040 |
+
+**Fixed entries `30`–`4B`** (ASCII `0`…`K`), identical in every scheme:
+
+| X | RGB | X | RGB | X | RGB | X | RGB |
+|---|---|---|---|---|---|---|---|
+| `0` | FFFFFF | `7` | 80FF00 | `>` | C0C0C0 | `E` | 408000 |
+| `1` | 000000 | `8` | FFFF00 | `?` | 404040 | `F` | 808000 |
+| `2` | 0000FF | `9` | FF8000 | `@` | 000080 | `G` | 804000 |
+| `3` | 0080FF | `:` | FF0000 | `A` | 004080 | `H` | 800000 |
+| `4` | 00FFFF | `;` | FF0080 | `B` | 008080 | `I` | 800040 |
+| `5` | 00FF80 | `<` | FF00FF | `C` | 008040 | `J` | 800080 |
+| `6` | 00FF00 | `=` | 8000FF | `D` | 008000 | `K` | 400080 |
+
+Live bytes seen from hosts (`01`–`09`, `:` `>` `?` `@` `B` `C` `D` `G` `H` `I` `J`) all fall in these two groups; `09` is
+not a defined entry and draws grey [INFERENCE: hosts mean a scheme-like colour there]. Hosts advertise "40 colours" or
+"1–255"; only the 28 fixed entries plus the 8 slots exist in WinMX 3.54, the rest render grey. The mapping from a host
+operator's number `N` (`#c<N>#`, §7.8) to the wire byte is host-internal: values `N` < 10 were seen as the byte `N`
+(`#c2#` → `03 02`, `#c1#` → `03 01`, matching the default host format below); for larger `N` the live bytes (`:` = `3A`
+for `N` = 10 would fit "N + 30h") are UNVERIFIED. A client never needs the `N` table: it sees only wire bytes.
+
+### 7.3 Where colour is honoured (original client) and line formats
+
+The client builds each line itself and prepends an escape for its slot; text from the host is appended after it.
+
+| Frame | Rendered as (`␣`= space, `⟨n⟩` = `03 n`) | Host text sanitised? |
+|---|---|---|
+| `0xC9` chat | `⟨02⟩<name>␣⟨01⟩text` | **yes**: bytes `00`–`1F` dropped from text, bytes `00`–`20` dropped from name |
+| `0xC9` with flag `01` | `⟨08⟩<⟨02⟩name⟨08⟩>␣⟨01⟩text` | same |
+| `0xCB` action | `⟨03⟩name␣text` | same as chat |
+| `0xD2` system | text as is if it starts with `03`; otherwise `⟨08⟩` + text | **no** |
+| `0x78` MOTD | each `\n`-separated piece: `⟨06⟩piece␣` | **no** |
+| `0x12C` topic | `⟨07⟩` + text | **no** |
+| `0xD3` prompt | `⟨08⟩>␣⟨01⟩text` | no |
+| join / part (client-built) | `⟨04⟩`/`⟨05⟩` + name, address… | n/a |
+
+The `<name>` decoration is drawn by the client, not sent by the host. Consequences:
+
+- A chat or action line from the original client can never contain a colour: the client strips `01`–`1F` to spaces
+  when sending (§6) and any receiving original client would delete the `03` from text it got anyway (the digit/letter
+  after it stays as literal text, e.g. `x03Yhi` shows `Yhi`).
+- Coloured chat is therefore only produced by **hosts**: they send chat as `0xD2` lines carrying their own escapes.
+  Live hosts (Ouka Chat Server 5.80b, FXServer 1.3.10, WCS 1.8.8, RCS 1.3.1, E-Serv) all do: `03 02 <name 03 02> 03 01 text`
+  is the default shape (see the host templates in §7.8).
+- A multi-line MOTD/picture can be one `0x78` payload with `\n` between lines, or several frames.
+- Third-party chat clients (RoboMX, Nushi, Rabbit, Ouka client) also honour `03 X`; they additionally have per-client
+  switches to turn colour off (§7.8). No source states that they interpret other control bytes.
+
+### 7.4 Start colour
+
+The original client always emits an escape at the start of every line it builds, so no line starts uncoloured. A new
+client should start every field at slot 01 (body text) after the line-format prefix of §7.3, and `0xD2` lines without a
+leading `03` in slot 08 as the original does.
+
+### 7.5 What to strip, what to show raw
+
+| Input | Do |
+|---|---|
+| `03 X` in `0xD2`, `0x78`, `0x12C`, `0xD3` | parse (§7.1) |
+| `03` in `0xC9`/`0xCB` text or name | original: drop the byte (all `00`–`1F`), keep the rest. A tolerant client may parse it as colour; this deviates from WinMX and from what colour-off clients show |
+| other bytes `01`–`1F` (not `0A`/`0D`) | drop; never render as glyph boxes |
+| `0D` or `0A` inside a field | line break (§7.7) |
+| `09` (tab) | not expanded by the original client; show a space |
+| literal `#c5#`, `#NEWLINE#` and friends | show as typed: they are host-side markup (§7.8) that a host resolves before sending; an unconverted one means the room does not support colour |
+| `http://…`, smileys, `*bold*`, mIRC codes | show as plain text |
+
+### 7.6 Limits
+
+| Field | Limit |
+|---|---|
+| sender name | < 62 bytes (the host enforces ≤ 60) |
+| chat/action text | ≤ 900 bytes; longer lines show "Msg overflow" in the original client and are dropped |
+| topic | ≤ 250 bytes shown (primary side 400) |
+| client formatting buffer | 4096 bytes per line |
+| back-scroll | 16380 display lines |
+
+Hosts split long text pictures into many short frames. Flood limits are a host matter (§9.4): hosts exempt operators
+(WCS access flag `F`, Ouka "text pictures") from them.
+
+### 7.7 Wrapping, fonts and ASCII art
+
+1. Colour escapes are removed before text is measured. At most 800 raw bytes are measured at a time.
+2. A line breaks at a CR (optionally followed by LF); otherwise at the last space that follows a non-space before the
+   view width; if there is no such space, hard at the width. The active colour continues on the next display line.
+3. Text is single-byte ANSI of the system code page (CP1252 on Western systems); it is drawn with `DrawText` without
+   tab expansion or `&` handling. UTF-8 is not interpreted [INFERENCE: non-ASCII from a UTF-8 sender appears as mojibake].
+4. The room view uses one font for everything: the user's *Large font* setting, which by default is a copy of the
+   proportional "MS Sans Serif 8 pt" font. ASCII art therefore lines up only if the user picks a fixed-width font. Hosts
+   publish art made for a fixed font (see sources), and tools such as KM's Large Text Maker, CLTM exist for that reason.
+5. A client that wants art to align must draw room text in a fixed-width font, preserve runs of spaces and not collapse
+   or trim them, and not break a line inside a picture row (a row is one `0xD2`/`0x78` piece).
+
+### 7.8 Third-party conventions (not part of the wire protocol)
+
+These live in host configuration and in users' typing. They are all converted to the escapes of §7.1 before leaving the
+host, except where noted.
+
+- `#c<N>#`: the in-text colour code a user or an operator types; the host template (WCS `ColourCode=#c%d#`, announced to
+  clients by the extension frame `0x9904`) turns it into `03 byte`. `#c?#` is a random colour; `/colour` (WCS, "1–255")
+  or `#Colour` (Ouka) lists them. RoboServer documents ~40. Seen on the host side only, therefore a client shows
+  unconverted ones literally. Per-user permission (WCS access flag `C`) decides whether the host converts them at all; RoboServer
+  `/disablecolors` and Ouka `#ATSCmd MctOff` turn colour off per client (for bots).
+- Multi-line: `#NEWLINE#` (WCS, flag `N`), `#\r\n#` (Ouka, RoboServer, MCMA add-on). The host turns it into separate frames or `\n`.
+- Name/text templates: WCS `TextFormat=#c2#<%s#c2#> #c1#%s` (default) and `TextFormat1=#c8#<%s#c8#> #c1#%s`; Ouka
+  `#c2#<%NAME%#c2#> #c1#%TEXT%`, `#c10#<#c2#%NAME%#c10#> …`, `#c8#<…`. This is why live chat looks like `03 02 <nick 03 02> 03 01 text`.
+- Rank badges: `@` (admin) and `+` prefixed to the name by the host (WCS flags `@`/`+`; RoboServer rank symbols).
+- Variables in topic/MOTD/welcome: `%ROOMNAME% %NAME% %IP% %USERS% %TIME% %DATE%` and similar, resolved by the host.
+- Fancy join: some hosts print the joiner's IP in a fixed colour.
+- Compatibility: old 3.31 clients ignore colour; hosts often reject 3.31 and Nushi clients.
+
+### 7.9 Classification
+
+| Feature | Original WinMX 3.54 | In practice (hosts/clients) | Third-party only |
+|---|---|---|---|
+| `03 X` colour in system/MOTD/topic lines | **interprets** | yes, everywhere | |
+| `03 X` in chat/action text | strips the `03` | hosts avoid it by using `0xD2` | |
+| scheme slots `01`–`08`, fixed palette | yes | yes | |
+| `#c<N>#`, `#c?#`, `#NEWLINE#`, `#\r\n#`, `TextFormat` | no (shown literally) | host config | yes |
+| `@`/`+` rank prefix | no (it draws `<`/`>` in error colour for flagged senders) | yes | yes |
+| ASCII art / text pictures | draws, font-dependent | yes, MOTDs and `/text` tools | |
+| bold / italic / underline | **none** | none seen | none seen |
+| emoticons / smileys | **none** (drawn as text) | not seen in any source | RoboMX-class clients may substitute; UNVERIFIED |
+| hyperlinks | **none** (no detection, no click) | pasted URLs stay plain text | UNVERIFIED |
+| timestamps | optional prefix by the client | | |
+
+### 7.10 Recommendations
+
+- Client: implement §7.1 with the palette of §7.2 on `0xD2`, `0x78`, `0x12C`, `0xD3`; use a fixed-width font in the room
+  view; keep `0xC9`/`0xCB` text escape-free as the original does (or document the deviation). Make scheme slots themeable
+  and keep the 28 fixed colours constant. Optional extras (links, emoticons) are client features, not protocol, and must
+  not change what is sent.
+- Host: when sending chat from others, wrap it as `0xD2` with your own escapes; strip `00`–`1F` (except your own escapes)
+  from user-supplied text; convert `#c<N>#` only for users you allow; never send colour in `0xC9`/`0xCB`. Offer a
+  per-user colour-off switch for bots. Keep each text-picture row in one frame ≤ 250 bytes.
+- Sending: the original client strips `01`–`1F` to spaces, so a new client that wants to send colour must do it using the
+  host's own `#c<N>#` template (from `0x9904`, §12), not by sending `03`.
+
+### 7.11 Test vectors
+
+`vectors/chat.json` cases with `"kind": "format"`: `input_hex` (the text field), `render` (list of `[colour, text]`
+runs after §7.1, where colour is `slotNN`, an RGB hex, or `default`), and for line formats `frame` + `lines`.
+
+Sources: `winmxworld.com/tutorials/large_text_makers.html`, `…/roboserver_hosting.html`, `…/ouka_server.html`,
+`…/ocs_5.x_versions.html`, `…/oldwcs.html`, `winmxworld.com/help/omega_wcs.html`, `archive.winmxworld.com/KingMacro/WCS/`
+(README), `forums.cricketmx.com/viewtopic.php?t=971`, `winmx4u.com/Oukahelp/oukahelp/files_language.htm`,
+`winmxworld.com/goodies/chat_clients.html`; original client analysis.
 
 ## 8. Redirect
 

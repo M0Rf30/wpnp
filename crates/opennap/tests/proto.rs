@@ -1410,3 +1410,21 @@ fn link_search_writes_audio_numbers_bare_and_the_client_form_quotes_them() {
     assert!(text.contains(r#"BITRATE "AT LEAST" "128""#), "{text}");
     assert!(text.contains(r#"SIZE "AT LEAST" 1000"#), "{text}");
 }
+
+#[test]
+fn format_vectors_strip_403_text() {
+    let mut seen = 0;
+    for v in vectors() {
+        if v["kind"] != "format" {
+            continue;
+        }
+        assert_eq!(v["type"], 403, "unhandled format vector {}", v["name"]);
+        let payload = v["payload_ascii"].as_str().unwrap();
+        let text = payload.splitn(3, ' ').nth(2).unwrap();
+        let want: String = v["render"][1][1].as_str().unwrap().to_owned();
+        let got = opennap::proto::strip_controls(text.as_bytes());
+        assert_eq!(&got[..], want.as_bytes(), "{}", v["name"]);
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+}

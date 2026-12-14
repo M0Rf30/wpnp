@@ -1157,7 +1157,7 @@
   "dir": "S2C",
   "type": 10018,
   "frame_hex": "590022273a6e61702d6d31207231742049009401426f746820796f7520616e642072316620617265206669726577616c6c65643b20796f752063616e6e6f742062726f777365206f7220646f776e6c6f61642066726f6d207468656d2e",
-  "payload_ascii": ":nap-m1 r1t I\u0000\u0094\u0001Both you and r1f are firewalled; you cannot browse or download from them.",
+  "payload_ascii": ":nap-m1 r1t I\u0000\u0001Both you and r1f are firewalled; you cannot browse or download from them.",
   "note": "fix confirmed: delivered to the tester on opennap-ng less than 0.4 s after its 203"
  },
  {
@@ -1237,5 +1237,47 @@
   "raw_ascii": "SENDwmxu \"C:\\share\\wpnp test artist - napsample one.mp3\" 200000",
   "raw_hex": "53454e44776d78752022433a5c73686172655c77706e70207465737420617274697374202d206e617073616d706c65206f6e652e6d70332220323030303030",
   "note": "firewalled WinMX uploader pushing to a direct mx downloader: the mx side sent '1' on connect and '0' (offset) after this line, then the file bytes followed"
+ },
+ {
+  "kind": "format",
+  "name": "fmt-403-strip",
+  "source": "original-client",
+  "peer": "analysis",
+  "dir": "S2C",
+  "type": 403,
+  "payload_ascii": "#room nick hi\u0003Ayou",
+  "frame_hex": "1200930123726f6f6d206e69636b2068690341796f75",
+  "note": "WinMX deletes bytes below 20h from nick and text of 403: the ^C vanishes, 'A' stays",
+  "render": [
+   [
+    "slot02",
+    "<nick> "
+   ],
+   [
+    "slot01",
+    "hiAyou"
+   ]
+  ]
+ },
+ {
+  "kind": "format",
+  "name": "fmt-403-mirc-bold",
+  "source": "original-client",
+  "peer": "analysis",
+  "dir": "S2C",
+  "type": 403,
+  "payload_ascii": "#room nick \u0002bold\u0002 \u00034,1red",
+  "frame_hex": "1900930123726f6f6d206e69636b2002626f6c64022003342c31726564",
+  "note": "mIRC bold and colour bytes are deleted, the digits stay as text",
+  "render": [
+   [
+    "slot02",
+    "<nick> "
+   ],
+   [
+    "slot01",
+    "bold 4,1red"
+   ]
+  ]
  }
 ]

@@ -347,6 +347,38 @@ member of that channel`, `permission denied: channel is moderated`, `permission 
 Cloaked moderators speak as `Operator` to normal users. WinMX sends `/list` as 617, `/join` as 400, `/part` as 401,
 public lines as 402, `/me` as 824 and decodes 403/824/405/406/407/408/409/410/618/617/404 (captured).
 
+### 7.1 Text formatting
+
+Channel text on a Napster-protocol server is plain bytes: the protocol defines no colour, bold or emote markup, and the
+manual of the reference server describes none. What a client does with control bytes is client policy.
+
+WinMX 3.54 as a client (original client; all VERIFIED by code analysis unless marked):
+
+| Message | Limits | Bytes < 20h in nick/text | Drawn as |
+|---|---|---|---|
+| 403 public line | channel ≤ 61, nick ≤ 61, text ≤ 470 | **deleted** | same room view as WPN chat: `<nick> text` with slots 02/01 (`06-chat.md` §7.3) |
+| 824 emote | same | deleted | action line (slot 03) |
+| 410 topic | ≤ 250 | not stripped | topic line (slot 07), so a `03 X` in a topic is coloured |
+| 205 private message | nick ≤ 61, text ≤ 900 | no stripping seen | PM window; whether it honours `03 X` is UNVERIFIED |
+| 621 MOTD | | not examined | OpenNap server-messages window; UNVERIFIED |
+| unknown type | | | printed as `<type>> <payload>` |
+
+Consequences: mIRC-style `02` (bold), `03nn,nn` (colour), `0F`, `16`, `1F` are not interpreted; the control bytes vanish
+and any digits or commas after them are shown as ordinary text. ANSI escapes are not interpreted either (the `1B` is
+deleted, the rest shows). There are no emoticons, no link detection and no bold/italic in the view. A text length of
+470 bytes bounds one line. The nick and text on the wire are single-byte ANSI (system code page).
+
+Behaviour of other Napster-protocol clients and servers (Napster 2.x, Lopster, TekNap, opennap-ng filters on control
+bytes) was **not found documented** in public sources reached in this pass: UNVERIFIED. Servers relay the text bytes
+untouched in the traces captured here [INFERENCE for control bytes: no capture contained any].
+
+Recommendation for a client: on 402/403/824/205 strip bytes below 20h (keep `\n` only as a break if you accept it),
+draw the rest as plain text in a fixed-width-capable view, do not parse mIRC codes unless a user setting opts in (then
+document it as a client extension, `06-chat.md` §7.5), and on 410/621 parse the `03 X` escape of `06-chat.md` §7.1 only if
+you want WinMX parity. A server should pass text through without recoding and may strip bytes below 20h.
+
+Vectors: `vectors/opennap.json` entries with `"kind": "format"` (`render` as in `06-chat.md` §7.11).
+
 ## 8. Moderator and administrator commands
 
 All require a level; otherwise `404 "permission denied"` (or the command's own text). Format `[`:`sender] …` is used
