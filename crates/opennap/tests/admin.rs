@@ -159,6 +159,8 @@ async fn muzzle_blocks_speech_until_lifted() {
     bob.send(ty::CHANNEL_JOIN, "#room").await;
     bob.wait(ty::CHANNEL_JOIN_OK).await;
     m.send(ty::MUZZLE, "bob \"quiet\"").await;
+    // Another connection: wait until the server has handled mo's command.
+    m.barrier().await;
     bob.expect_notice("muzzled by mo").await;
     bob.send(ty::CHANNEL_PUBLIC, "#room hello").await;
     bob.expect_notice("muzzled").await;
@@ -168,6 +170,7 @@ async fn muzzle_blocks_speech_until_lifted() {
     m.send(ty::WHOIS, "bob").await;
     assert!(m.wait(ty::WHOIS_REPLY).await.contains("Muzzled"));
     m.send(ty::UNMUZZLE, "bob").await;
+    m.barrier().await;
     bob.expect_notice("unmuzzled").await;
     bob.send(ty::PRIVATE_MSG, "mo hello again").await;
     assert_eq!(m.wait(ty::PRIVATE_MSG).await, "bob hello again");
