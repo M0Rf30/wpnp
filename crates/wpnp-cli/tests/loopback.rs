@@ -87,6 +87,7 @@ impl Proc {
     }
 }
 
+#[cfg(unix)]
 impl Proc {
     /// Stop (`STOP`) or resume (`CONT`) the process.
     fn signal(&self, sig: &str) {
@@ -527,14 +528,22 @@ fn share_survives_a_primary_restart() {
         ),
     );
     sharer.wait_for("sharing 1 file(s)");
+    // "sharing" is printed once the share list is sent, which can be before the primary has
+    // indexed it, so look again until it shows up.
     let search = || {
-        run(
-            home.path(),
-            &cat(
-                &net,
-                &["search", "walrus", "ember", "--timeout", "3s", "--json"],
-            ),
-        )
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let out = run(
+                home.path(),
+                &cat(
+                    &net,
+                    &["search", "walrus", "ember", "--timeout", "3s", "--json"],
+                ),
+            );
+            if out.lines().count() > 0 || Instant::now() >= deadline {
+                return out;
+            }
+        }
     };
     assert_eq!(search().lines().count(), 1);
 
@@ -1046,6 +1055,8 @@ fn nap_share_survives_a_server_restart() {
     assert_eq!(hit["size"], 40_000);
 }
 
+// Pauses the downloader with SIGSTOP/SIGCONT.
+#[cfg(unix)]
 #[test]
 fn nap_transfer_survives_a_server_restart() {
     let home = TempDir::new().unwrap();
