@@ -7,29 +7,47 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
+authors = ["Gianluca Boiano <morf3089@gmail.com>"]
 repository = "https://github.com/M0Rf30/wpnp"
+homepage = "https://github.com/M0Rf30/wpnp#readme"
 
 [workspace.dependencies]
-wpnp-crypto = { path = "crates/wpnp-crypto" }
-serde_json = "1"
-thiserror = "2"
-hex = "0.4"
-tokio-util = { version = "0.7", default-features = false }
-bytes = "1"
-wpnp-proto = { path = "crates/wpnp-proto" }
-tokio = "1"
-tracing = "0.1"
-rand = "0.9"
-futures-util = { version = "0.3", default-features = false }
-wpnp-net = { path = "crates/wpnp-net" }
-wpnp-chat = { path = "crates/wpnp-chat" }
-wpnp-transfer = { path = "crates/wpnp-transfer" }
-md-5 = "0.10"
-sha2 = "0.10"
-flate2 = "1"
-argon2 = "0.5"
+# Crates of this workspace, published in lock step.
+opennap = { path = "crates/opennap", version = "0.1.0" }
+wpnp-chat = { path = "crates/wpnp-chat", version = "0.1.0" }
+wpnp-cipher = { path = "crates/wpnp-cipher", version = "0.1.0" }
+wpnp-net = { path = "crates/wpnp-net", version = "0.1.0" }
+wpnp-primary = { path = "crates/wpnp-primary", version = "0.1.0" }
+wpnp-proto = { path = "crates/wpnp-proto", version = "0.1.0", default-features = false }
+wpnp-share = { path = "crates/wpnp-share", version = "0.1.0" }
+wpnp-transfer = { path = "crates/wpnp-transfer", version = "0.1.0" }
+
+# Third party.
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+assert_cmd = "2.2.2"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+futures-util = { version = "0.3.34", default-features = false }
+hex = "0.4.3"
+indicatif = "0.18.6"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
+md-5 = "0.11.0"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = "1.54.2"
+tokio-util = { version = "0.7.20", default-features = false }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [workspace.lints.rust]
+missing_docs = "warn"
 unsafe_code = "forbid"
 unused_lifetimes = "warn"
 

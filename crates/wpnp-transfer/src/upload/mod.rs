@@ -3,7 +3,6 @@
 
 mod hub;
 mod sched;
-pub(crate) mod serve;
 
 use std::time::Duration;
 

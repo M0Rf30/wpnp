@@ -14,7 +14,7 @@ use std::time::Duration;
 use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
-use wpnp_crypto::KeyBlock;
+use wpnp_cipher::KeyBlock;
 
 use crate::conn::{GREETING_DIGIT, HANDSHAKE_TIMEOUT, read_exact};
 use crate::error::{Error, Result};

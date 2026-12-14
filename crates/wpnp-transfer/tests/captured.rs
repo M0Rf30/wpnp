@@ -12,8 +12,9 @@ use wpnp_proto::frame::Frame;
 use wpnp_proto::transfer::direct::RangeRecord;
 use wpnp_proto::transfer::{ClientMessage, PrimaryMessage};
 use wpnp_proto::types::FileHash;
+use wpnp_share::hash::hash_file;
+use wpnp_share::share::ShareIndex;
 use wpnp_transfer::event::{DownloadEvent, TransferEvent, UploadEvent};
-use wpnp_transfer::hash::hash_file;
 use wpnp_transfer::{DownloadRequest, RangePolicy, TransferConfig, TransferManager};
 
 mod common;
@@ -21,14 +22,11 @@ use common::{FakeSignal, TempDir, fast_config, name, share_of, wait_event};
 
 const SAMPLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/spec/vectors/transfer-sample-200000.bin"
+    "/tests/data/transfer-sample-200000.bin"
 );
 
 fn vectors() -> Vec<serde_json::Value> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/transfer.json"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/transfer.json");
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
@@ -241,7 +239,7 @@ async fn our_downloader_asks_like_the_original() {
         cfg,
         signal,
         name("foxtrot106_56610"),
-        wpnp_transfer::ShareIndex::from_files([]),
+        ShareIndex::from_files([]),
     );
     let ClientMessage::RequestFile(r) = ClientMessage::from_frame(&frame(&msgs[0]))
         .unwrap()

@@ -15,10 +15,7 @@ use wpnp_proto::frame::Frame;
 use wpnp_proto::types::{LineType, RawString};
 
 fn vectors() -> Vec<Value> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/chat.json"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/chat.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

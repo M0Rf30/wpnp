@@ -3,15 +3,12 @@
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
-use wpnp_crypto::HandshakePair;
+use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, Connection, HandshakeOptions};
 use wpnp_proto::secondary::{ClientId, Login, PrimaryMessage, SecondaryMessage};
 
 pub fn vectors(file: &str) -> Vec<Value> {
-    let path = format!(
-        "{}/../../docs/spec/vectors/{file}",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     match serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}")) {
         Value::Array(cases) => cases,

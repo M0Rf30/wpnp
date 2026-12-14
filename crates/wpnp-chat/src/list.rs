@@ -3,7 +3,7 @@
 //! The list is requested with `0x238D` on the primary link, at most once per 300 s, and the
 //! primary answers with `0x238E` entries spread over about 40 s. The session of
 //! `wpnp_net::secondary` hands the entries over as undecoded
-//! [`PrimaryMessage::Unknown`] frames in its event stream.
+//! `PrimaryMessage::Unknown` frames in its event stream.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;

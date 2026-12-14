@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use wpnp_crypto::HandshakePair;
+use wpnp_cipher::HandshakePair;
 use wpnp_net::Error;
 use wpnp_net::conn::{self, HandshakeOptions, accept_block};
 use wpnp_net::listener::{ClassifyOptions, Incoming, classify};
@@ -74,7 +74,7 @@ async fn key_block_carries_its_id_and_continues_into_the_handshake() {
         assert_eq!(conn.info().pair, pair);
         let mut answer = [0u8; 16];
         wire.read_exact(&mut answer).await.expect("answer");
-        assert_eq!(wpnp_crypto::KeyBlock(answer).id(), Some(pair.acceptor_id()));
+        assert_eq!(wpnp_cipher::KeyBlock(answer).id(), Some(pair.acceptor_id()));
     }
 }
 
@@ -96,7 +96,7 @@ async fn blocks_with_a_similar_prefix_are_still_blocks() {
 async fn garbage_is_unrecognized_and_the_bytes_are_kept() {
     let bad = (0u8..=255)
         .map(|i| [i; 16])
-        .find(|b| wpnp_crypto::KeyBlock(*b).id().is_none())
+        .find(|b| wpnp_cipher::KeyBlock(*b).id().is_none())
         .expect("a malformed block");
     assert_ne!(&bad[..3], b"GET");
     let (incoming, _wire) = classify_bytes(&bad).await;

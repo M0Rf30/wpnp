@@ -956,7 +956,7 @@ async fn a_loop_in_the_topology_is_refused() {
 fn stream_vector(name: &str) -> (Vec<u8>, usize, Vec<(u16, String)>) {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/opennap.json"
+        "/tests/data/opennap.json"
     ))
     .expect("vectors");
     let all: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -1016,7 +1016,7 @@ fn captured_digests_are_reproduced() {
     ] {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../docs/spec/vectors/opennap.json"
+            "/tests/data/opennap.json"
         ))
         .expect("vectors");
         let all: serde_json::Value = serde_json::from_str(&text).expect("json");

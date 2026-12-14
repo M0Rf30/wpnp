@@ -1,14 +1,21 @@
 [package]
 name = "wpnp-chat"
-description = "WPNP chat channels: channel client, channel host, channel list query"
+description = "WinMX Peer Network chat channels: channel client, channel host, channel list query"
+readme = "README.md"
+keywords = ["winmx", "wpn", "chat", "p2p", "tokio"]
+categories = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/wpnp-chat"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
 [dependencies]
-wpnp-crypto.workspace = true
+wpnp-cipher.workspace = true
 wpnp-proto.workspace = true
 wpnp-net.workspace = true
 bytes.workspace = true

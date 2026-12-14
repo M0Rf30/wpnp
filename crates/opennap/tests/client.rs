@@ -27,7 +27,7 @@ use opennap::proto::{
 };
 use tokio::net::TcpListener;
 use wpnp_proto::types::{FileHash, MediaInfo, RawString};
-use wpnp_transfer::share::{ShareFile as Local, ShareIndex, Snapshot};
+use wpnp_share::share::{ShareFile as Local, ShareIndex, Snapshot};
 
 fn local(path: &str, size: u64, digest: [u8; 16], media: MediaInfo) -> Local {
     Local {

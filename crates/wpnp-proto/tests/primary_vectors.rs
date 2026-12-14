@@ -1,6 +1,6 @@
 //! Drives `docs/spec/vectors/primary.json`: P-frames, node records, UDP link packets, whois,
 //! the result datagram and its conversion to `0x177A`. (The datagram cipher cases of the same
-//! file are checked in `wpnp-node`, which depends on `wpnp-crypto`.)
+//! file are checked in `wpnp-primary`, which depends on `wpnp-cipher`.)
 
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
@@ -18,10 +18,7 @@ use wpnp_proto::udp::{
 };
 
 fn vectors() -> Vec<Value> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/primary.json"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/primary.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -236,7 +233,7 @@ fn m_example_is_an_m_packet() {
 }
 
 /// Every captured datagram payload of the file decodes to a typed message and encodes back to
-/// the same bytes (cipher cases are checked in `wpnp-node`). The one known exception is a
+/// the same bytes (cipher cases are checked in `wpnp-primary`). The one known exception is a
 /// vector whose layout differs from the spec text (see `docs/spec/QUESTIONS.md`).
 #[test]
 fn every_capture_round_trips() {

@@ -5,7 +5,7 @@
 //!
 //! [`Client::connect_addr`] connects and logs in (`2`, or `6` with a registration e-mail); the
 //! returned [`Client`] is usable at once and [`Event::Ready`] marks the first `214`. Shares of the
-//! configured [`ShareIndex`](wpnp_transfer::share::ShareIndex) are announced WinMX style
+//! configured [`ShareIndex`](wpnp_share::share::ShareIndex) are announced WinMX style
 //! (`100 "C:\<path>" <hash>-<size> …`) and served on the data port. Searches are a stream of
 //! [`SearchHit`](crate::proto::SearchHit)s that ends at `202`. Downloads follow `203` → `204`
 //! (→ `500` for a firewalled uploader) and run as [`Download`] handles; uploads are accepted
@@ -29,7 +29,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
-use wpnp_transfer::rate::Flow;
+use wpnp_share::rate::Flow;
 
 pub use config::{ClientConfig, DEFAULT_CLIENT_INFO, ReconnectPolicy, ShareStyle};
 pub use data::DataServer;
@@ -598,7 +598,7 @@ impl Client {
     // ---- shares ----
 
     /// Bring the server up to date after the share index changed (call after
-    /// [`ShareIndex::rescan`](wpnp_transfer::share::ShareIndex::rescan)): `102` for vanished
+    /// [`ShareIndex::rescan`](wpnp_share::share::ShareIndex::rescan)): `102` for vanished
     /// files, `100`/`870`/`10300` for new ones.
     pub fn resync_shares(&self) -> Result<()> {
         self.cmd(Cmd::ResyncShares)

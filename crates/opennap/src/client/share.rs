@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use wpnp_transfer::names::extension;
-use wpnp_transfer::share::{ShareFile as LocalFile, Snapshot};
+use wpnp_share::names::extension;
+use wpnp_share::share::{ShareFile as LocalFile, Snapshot};
 
 use super::config::ShareStyle;
 use crate::proto::{

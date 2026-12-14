@@ -10,10 +10,7 @@ use wpnp_proto::secondary::{PrimaryMessage, SecondaryMessage};
 use wpnp_proto::types::{LineType, PeerId};
 
 fn vectors() -> Vec<Value> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/secondary.json"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/secondary.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

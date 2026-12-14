@@ -1,15 +1,22 @@
 [package]
 name = "wpnp-net"
-description = "WPNP networking: encrypted framed connections, peer-cache client and server, secondary client"
+description = "WinMX Peer Network networking: encrypted framed connections, peer-cache client and server, secondary client"
+readme = "README.md"
+keywords = ["winmx", "wpn", "p2p", "tokio", "protocol"]
+categories = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/wpnp-net"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
 [dependencies]
-wpnp-crypto.workspace = true
-wpnp-proto.workspace = true
+wpnp-cipher.workspace = true
+wpnp-proto = { workspace = true, features = ["codec"] }
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
 rand.workspace = true

@@ -327,8 +327,8 @@ async fn serve_stream_writes_digit_block_iv_records() {
     assert_eq!(all.len(), 1 + 16 + 12 + 4 * 12);
     assert_eq!(all[0], b'8');
     assert_eq!(
-        wpnp_crypto::KeyBlock(common::array(&all[1..17])).id(),
-        Some(wpnp_crypto::CACHE_ANSWER_ID)
+        wpnp_cipher::KeyBlock(common::array(&all[1..17])).id(),
+        Some(wpnp_cipher::CACHE_ANSWER_ID)
     );
 }
 

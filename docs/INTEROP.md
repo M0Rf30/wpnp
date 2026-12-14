@@ -1,9 +1,11 @@
 # Interop test report: clean-room `mx` against original WinMX 3.54 beta 4
 
+`mx` is the former name of the `wpnp` command-line client; this report keeps the name of the build that was tested.
+
 Date: 2026-12-13. Isolated bed (internal network 198.18.77.0/24, no route to the live network): original
 instances (primaries `wmx1`, `wmx2`; secondaries `wmx5` on the mx primary, `wmx6`, `wmx7` on originals) next
 to `mx` instances (primary `mxp`; sharers; chat host; getters). Evidence is named by capture file and Unix
-epoch (UTC clock of the bed). Captures: `~/.cache/winmx-re/captures/interop/` (analysis room).
+epoch (UTC clock of the bed). Captures: the analysis room (not published).
 Timestamps below are epoch seconds. No binary addresses and no original code appear here.
 
 ## Results matrix
@@ -141,7 +143,7 @@ This is a gap of `mx cache-serve`, not of the primary. What a cache must impleme
 
 Date: 2026-12-14. Isolated internal network (198.18.78.0/24); one WinMX 3.54 beta 4 instance (wine bed, instance `nwmx`);
 opennap-ng servers `s1`, `s3`; `mx` build `4c2b18a0` as servers `m1`, `m2` and as clients/sharers. Captures:
-`~/.cache/winmx-re/work/nap/caps/` (analysis room), named below; epochs are Unix seconds (bed clock).
+the analysis room (not published), named below; epochs are Unix seconds (bed clock).
 Vectors: `docs/spec/vectors/opennap.json` (`interop_*`). Spec: `docs/spec/07-opennap.md`.
 
 ## Results matrix
@@ -238,7 +240,7 @@ notes, 10019 forwarding/inbound port, 404 encapsulation, 823 tolerance), §14.3 
 
 ## OpenNap re-test (2026-12-14, `mx` build sha256 prefix ad6b0c85; same bed, fresh containers)
 
-Captures in `~/.cache/winmx-re/work/nap/caps/` (names below); epochs are Unix seconds. Vectors: `interop2_*` in
+Captures in the analysis room (not published; names below); epochs are Unix seconds. Vectors: `interop2_*` in
 `docs/spec/vectors/opennap.json`. The first-round text above is kept as history.
 
 ### Updated results

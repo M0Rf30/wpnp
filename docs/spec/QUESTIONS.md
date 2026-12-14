@@ -75,7 +75,7 @@ captured exchange is replayed against both our uploader and our downloader. Rema
    already received (mismatch: part file discarded); the content hash is verified at the end when known. Part
    files are `<dest>.wpnp-part` and are never shared.
 
-## ImplPrimary (wpnp-node, wpnp-proto plink/udp)
+## ImplPrimary (wpnp-primary, wpnp-proto plink/udp)
 
 - **05 §2, `0x1F68` S→P layout** is missing. Implemented as NODE, NAME, PATH like `UploadReady`.
 - **L (browse) chunk layout** is unspecified. Implemented as concatenated `SharedFile` records per chunk.
@@ -91,7 +91,7 @@ captured exchange is replayed against both our uploader and our downloader. Rema
 - **`Z` hop-8 keepalive** (§5.2) is UNVERIFIED against the original.
 - **Plink session vectors**: `c2a_cipher` holds 96 bytes, i.e. five complete frames plus a cut-off one, while `c2a_plain_frames` lists only four. The test checks the listed frames are a prefix of the decrypted stream.
 
-### ImplPrimary — review follow-ups (wpnp-node, wpnp-proto plink/search)
+### ImplPrimary — review follow-ups (wpnp-primary, wpnp-proto plink/search)
 
 - **UDP `'n'` and `'z'` are not acted on.** 04 §7.5 lists them as optional/unverified. An `'n'`
   datagram answered with an announcement is an unauthenticated reflector, so it gets no

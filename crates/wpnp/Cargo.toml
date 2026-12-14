@@ -1,0 +1,52 @@
+[package]
+name = "wpnp"
+description = "Facade over the wpnp crates: WinMX Peer Network protocol, networking, transfers, chat, primary node and OpenNap behind features"
+readme = "README.md"
+keywords = ["winmx", "wpn", "p2p", "protocol", "opennap"]
+categories = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/wpnp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "README.md", "LICENSE-*"]
+
+[features]
+default = ["net", "transfer", "chat"]
+# Everything.
+full = ["net", "transfer", "chat", "primary", "opennap", "cipher", "share", "proto"]
+# `wpnp::cipher`: the obfuscation primitives.
+cipher = ["dep:wpnp-cipher"]
+# `wpnp::proto`: wire formats (pure data).
+proto = ["dep:wpnp-proto"]
+# `wpnp::share`: share index, file hash, MP3 analysis, direct connection primitives.
+share = ["dep:wpnp-share", "proto"]
+# `wpnp::net`: encrypted connections, secondary client, peer-cache client and server.
+net = ["dep:wpnp-net", "cipher", "proto"]
+# `wpnp::transfer`: uploads and downloads over the WPN.
+transfer = ["dep:wpnp-transfer", "net", "share"]
+# `wpnp::chat`: chat channel client and host.
+chat = ["dep:wpnp-chat", "net"]
+# `wpnp::primary`: the primary node.
+primary = ["dep:wpnp-primary", "net"]
+# `wpnp::opennap`: OpenNap client and server.
+opennap = ["dep:opennap", "share"]
+
+[dependencies]
+opennap = { workspace = true, optional = true }
+wpnp-chat = { workspace = true, optional = true }
+wpnp-cipher = { workspace = true, optional = true }
+wpnp-net = { workspace = true, optional = true }
+wpnp-primary = { workspace = true, optional = true }
+wpnp-proto = { workspace = true, optional = true }
+wpnp-share = { workspace = true, optional = true }
+wpnp-transfer = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

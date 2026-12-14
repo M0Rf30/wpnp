@@ -22,7 +22,7 @@ use opennap::client::{
 use opennap::proto::{ClientMsg, FileOffer, LinkSpeed, NickPath, ServerMsg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use wpnp_transfer::download::part_path;
+use wpnp_share::names::part_path;
 
 const MD5: &str = "00000000000000000000000000000000";
 

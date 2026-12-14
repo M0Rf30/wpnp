@@ -46,8 +46,8 @@ pub enum Error {
     /// A server-side refusal carried as text (`404`, `206`, ...).
     #[error("refused by server: {0}")]
     Refused(Text),
-    /// A transfer was cancelled by its owner ([`Download::cancel`](crate::client::Download::cancel),
-    /// [`DataServer::cancel_upload`](crate::client::DataServer::cancel_upload)).
+    /// A transfer was cancelled by its owner (`Download::cancel`, `DataServer::cancel_upload`
+    /// of the client).
     #[error("cancelled")]
     Cancelled,
     /// A direct transfer failed.

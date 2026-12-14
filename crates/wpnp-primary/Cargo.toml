@@ -1,0 +1,35 @@
+[package]
+name = "wpnp-primary"
+description = "WinMX Peer Network primary node: P-links, UDP node exchange, secondary sessions, search flood, relayed transactions"
+readme = "README.md"
+keywords = ["winmx", "wpn", "p2p", "tokio", "primary"]
+categories = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/wpnp-primary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
+
+[dependencies]
+wpnp-cipher.workspace = true
+wpnp-proto = { workspace = true, features = ["codec"] }
+wpnp-net.workspace = true
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+rand.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true, features = ["codec"] }
+tracing.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "macros"] }
+
+[lints]
+workspace = true

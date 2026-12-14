@@ -40,7 +40,7 @@ pub const MAX_OUTSTANDING: usize = 0x400;
 pub const MAX_CHALLENGES: usize = 0x200;
 
 /// A 6-byte token. Both tokens of an exchange must pass the UDP token validity check of
-/// 01-crypto §9 (`wpnp_crypto::udp_token_valid`), including tokA (§3.2).
+/// 01-crypto §9 (`wpnp_cipher::udp_token_valid`), including tokA (§3.2).
 pub type Token = [u8; 6];
 
 /// The subtype byte of a `C` packet (§3).

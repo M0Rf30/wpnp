@@ -179,3 +179,18 @@ impl Payload for Announce {
         Ok(())
     }
 }
+
+/// What a primary node needs from a channel host (06-chat §11): the UDP `'G'` announcement for
+/// an `'N'` query and the entry of its own channel in the channel list. Implemented by the
+/// channel host (`wpnp-chat`), taken by the primary node (`wpnp-primary`).
+pub trait ChannelAnnouncer: Send + Sync {
+    /// The UDP `'G'` announcement answering a P-frame `'N'` with this token, or `None` when the
+    /// host must not answer: channel not visible, no user, a zero user limit or an empty base
+    /// name.
+    fn announce(&self, token: u32) -> Option<Announce>;
+
+    /// The entry for the node's own channel in the channel list it builds for its secondaries
+    /// (the requester also lists its own hosted channel, 06-chat §11 step 3); same conditions
+    /// as [`announce`](Self::announce).
+    fn listing(&self) -> Option<ListEntry>;
+}

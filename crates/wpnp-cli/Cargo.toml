@@ -1,0 +1,49 @@
+[package]
+name = "wpnp-cli"
+description = "Command-line client and server for the WinMX Peer Network and OpenNap: search, browse, download, share, chat, primary node, peer cache"
+readme = "README.md"
+keywords = ["winmx", "opennap", "p2p", "cli", "wpnp"]
+categories = ["command-line-utilities", "network-programming"]
+documentation = "https://docs.rs/wpnp-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "README.md", "LICENSE-*"]
+
+[[bin]]
+name = "wpnp"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+opennap.workspace = true
+wpnp-chat.workspace = true
+wpnp-net.workspace = true
+wpnp-primary.workspace = true
+wpnp-proto.workspace = true
+wpnp-share.workspace = true
+wpnp-transfer.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+hex.workspace = true
+indicatif.workspace = true
+jiff.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

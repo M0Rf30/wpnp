@@ -233,7 +233,7 @@ pub struct Vector {
 pub fn vector(name: &str) -> Vector {
     let text = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/opennap.json"
+        "/tests/data/opennap.json"
     ))
     .expect("vectors file");
     let all: serde_json::Value = serde_json::from_str(&text).expect("vectors json");

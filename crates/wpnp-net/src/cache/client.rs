@@ -7,7 +7,7 @@ use rand::seq::SliceRandom;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, timeout, timeout_at};
-use wpnp_crypto::{CACHE_ANSWER_ID, ChainDecoder, KeyBlock};
+use wpnp_cipher::{CACHE_ANSWER_ID, ChainDecoder, KeyBlock};
 use wpnp_proto::cache::NodeRecord;
 
 use super::{CACHE_PORTS, CACHE_TIMEOUT, NodePool, PRIMARY_CACHE_HOST, fallback_hosts};

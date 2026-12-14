@@ -14,10 +14,10 @@ use wpnp_proto::transfer::{
     ClientMessage, RefusalStatus, UploadQueued, UploadReady, UploadRefused, UploadRequest,
 };
 use wpnp_proto::types::{PeerId, RawString, UserName};
+use wpnp_share::share::ShareFile;
 
 use super::{UploadConfig, UploadInfo, UploadState};
 use crate::event::UploadEvent;
-use crate::share::ShareFile;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {

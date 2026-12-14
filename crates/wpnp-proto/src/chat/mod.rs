@@ -26,7 +26,10 @@ pub use entry::{
     InfoUpdate, Login, MAX_INFO_UPDATE, MAX_NAME_LEN, UserEntry, UserEntryReal, UserFlags, UserKey,
     UserUpdate,
 };
-pub use list::{ANNOUNCE_LETTER, ANNOUNCE_MIN_LEN, Announce, ListEntry, ListRequest, MAX_USERS};
+pub use list::{
+    ANNOUNCE_LETTER, ANNOUNCE_MIN_LEN, Announce, ChannelAnnouncer, ListEntry, ListRequest,
+    MAX_USERS,
+};
 pub use names::NameRules;
 pub use text::{
     ActionLine, ChatLine, Keepalive, MAX_CHAT_TEXT, MAX_SEND_TEXT, MAX_SENDER, MAX_TOPIC, Marker,

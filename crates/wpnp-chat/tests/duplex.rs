@@ -12,7 +12,7 @@ use common::{raw, user};
 use futures_util::StreamExt;
 use tokio::io::duplex;
 use wpnp_chat::{ChannelLister, Client, ClientConfig, Error, Event, Host, HostConfig};
-use wpnp_crypto::HandshakePair;
+use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, HandshakeOptions};
 use wpnp_net::listener::{ClassifyOptions, Incoming, classify};
 use wpnp_net::secondary::{Event as SecEvent, Secondary, SecondaryConfig};

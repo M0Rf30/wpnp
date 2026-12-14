@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{array, hex_field, vectors};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use wpnp_crypto::{HandshakePair, KeyBlock};
+use wpnp_cipher::{HandshakePair, KeyBlock};
 use wpnp_net::Error;
 use wpnp_net::conn::{
     self, ConnInfo, ConnectOutcome, Connection, HandshakeOptions, Role, accept, accept_block,

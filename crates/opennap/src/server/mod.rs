@@ -12,7 +12,7 @@
 //! # Ok(()) }
 //! ```
 //!
-//! All protocol state lives in one [`core::Core`] behind a mutex; connection tasks frame bytes
+//! All protocol state lives in one `core::Core` behind a mutex; connection tasks frame bytes
 //! and call into it (no `await` ever happens with the lock held). Every outbound queue is
 //! bounded: a client that cannot keep up is disconnected, never buffered without limit.
 

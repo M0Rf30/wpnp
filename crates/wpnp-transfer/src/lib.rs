@@ -1,31 +1,30 @@
-//! WPNP file transfer, written from `docs/spec/05-transfer.md` (and 03 for the file index).
+//! WPNP file transfer, written from `docs/spec/05-transfer.md`: the upload server and queue, the
+//! downloader with resume, direct and firewalled (push) transfers, and the [`TransferManager`]
+//! that ties them to a primary session.
+//!
+//! The share index, file hash, MP3 analysis, rate limiting and the plain-text data connection
+//! primitives are in `wpnp-share`; this crate adds the WPN signalling on top of them.
 //!
 //! | Module | Spec | What |
 //! |---|---|---|
-//! | [`hash`] | 05 §6 | the file hash |
-//! | [`mp3`] | 05 §7.3 | MPEG audio analysis for bitrate / sample rate / duration |
-//! | [`share`] | 03 §8, §11, §12; 05 §5.1, §7 | share index: scan, hash cache, search, browse, login entries |
 //! | [`upload`] | 05 §4, §5 | upload slots and queue, GET (offset and range mode) and push |
-//! | [`direct`] | 05 §4 | the plain-text direct connection primitives, usable without WPN signalling |
 //! | [`download`] | 05 §2, §4 | downloads with resume, direct and firewalled |
-//! | [`manager`] | 05 §2 | [`TransferManager`]: ties the above to a primary session; re-attachable, with by-id control, pause/resume, rate limits and an upload hold |
+//! | [`event`] | 05 §2 | transfer events |
+//! | [`manager`] | 05 §2 | [`TransferManager`]: re-attachable, with by-id control, pause/resume, rate limits and an upload hold |
 
-pub mod direct;
 pub mod download;
 mod error;
 pub mod event;
-pub mod hash;
 pub mod manager;
-pub mod mp3;
-pub mod names;
-pub mod rate;
-pub mod share;
-mod stream;
 pub mod upload;
 
 pub use download::{DownloadConfig, DownloadHandle, DownloadRequest, ExistsPolicy, RangePolicy};
 pub use error::{DownloadError, Error, Result};
 pub use event::{Direction, DownloadEvent, TransferEvent, TransferEvents, UploadEvent};
 pub use manager::{Signal, TransferConfig, TransferManager};
-pub use share::{ScanDiff, ShareConfig, ShareFile, ShareIndex, ShareRoot, Snapshot};
 pub use upload::{UploadConfig, UploadInfo, UploadState};
+
+/// The examples of the README, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

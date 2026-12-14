@@ -18,7 +18,7 @@ use serde_json::Value;
 use tokio_util::codec::{Decoder, Encoder};
 
 fn vectors() -> Vec<Value> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/vectors/opennap.json");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opennap.json");
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 

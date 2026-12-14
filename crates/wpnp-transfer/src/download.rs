@@ -38,14 +38,14 @@ use wpnp_proto::transfer::{
     TransferFailure,
 };
 use wpnp_proto::types::{FileHash, PeerId, RawString, UserName};
+use wpnp_share::hash::hash_file;
+use wpnp_share::names::{part_path, safe_file_name};
+use wpnp_share::rate::{Flow, Flows};
+use wpnp_share::stream::{BoxedStream, Duplex, connect_and_greet};
 
 use crate::error::{DownloadError, Error, Result};
 use crate::event::{DownloadEvent, EventSink};
-use crate::hash::hash_file;
 use crate::manager::Signal;
-use crate::rate::{Flow, Flows};
-use crate::share::PART_SUFFIX;
-use crate::stream::{BoxedStream, Duplex, connect_and_greet};
 
 const PROGRESS_STEP: u64 = 64 * 1024;
 const BUF: usize = 32 * 1024;
@@ -143,13 +143,10 @@ pub struct DownloadRequest {
 
 impl DownloadRequest {
     /// Download the file of a search result into `dir`, under a name derived from the remote path
-    /// by [`safe_file_name`](crate::names::safe_file_name), queueing if the uploader is busy.
+    /// by [`safe_file_name`], queueing if the uploader is busy.
     #[must_use]
     pub fn from_result_in(r: &SearchResult, dir: &Path) -> Self {
-        Self::from_result(
-            r,
-            dir.join(crate::names::safe_file_name(r.file.path.as_bytes())),
-        )
+        Self::from_result(r, dir.join(safe_file_name(r.file.path.as_bytes())))
     }
 
     /// Download the file of a search result to `dest`, queueing if the uploader is busy.
@@ -246,14 +243,6 @@ pub(crate) struct DownloadHub {
     /// Paused downloads by id, with what is needed to start them again.
     paused: Mutex<HashMap<u64, DownloadRequest>>,
     flows: Flows,
-}
-
-/// Path of the part file of `dest`.
-#[must_use]
-pub fn part_path(dest: &Path) -> PathBuf {
-    let mut s = dest.as_os_str().to_owned();
-    s.push(PART_SUFFIX);
-    PathBuf::from(s)
 }
 
 impl DownloadHub {

@@ -15,10 +15,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rand::Rng;
+use rand::RngExt;
 use rand::seq::IndexedRandom;
 use tokio::time::Instant;
-use wpnp_crypto::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
+use wpnp_cipher::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
 use wpnp_proto::Payload;
 use wpnp_proto::cache::NodeRecord;
 use wpnp_proto::udp::{LinkChallenge, LinkNoSlot, UdpMessage};
@@ -265,7 +265,7 @@ impl SeedResponder {
             .into_iter()
             .filter(|n| n.ip != *from.ip())
             .collect::<Vec<_>>()
-            .choose_multiple(&mut rand::rng(), self.records)
+            .sample(&mut rand::rng(), self.records)
             .copied()
             .collect();
         let records = nodes.len();

@@ -5,12 +5,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rand::Rng;
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use wpnp_crypto::HandshakePair;
+use wpnp_cipher::HandshakePair;
 use wpnp_proto::Payload;
 use wpnp_proto::cache::{NodeRecord, sanitize_nodes};
 use wpnp_proto::frame::Frame;
@@ -452,7 +452,7 @@ impl Secondary {
 
     /// Ask for a user's details (`0x1389`). A `0x138B` answer becomes [`Error::WhoisFailed`].
     ///
-    /// At most [`MAX_PENDING_WHOIS`] requests may wait at once (the primary ignores more).
+    /// At most 128 requests may wait at once (the primary ignores more).
     pub async fn whois(&self, user: &UserRef) -> Result<WhoisReply> {
         check_target(user)?;
         let _slot = PendingSlot::take(&self.shared.pending_whois, MAX_PENDING_WHOIS)

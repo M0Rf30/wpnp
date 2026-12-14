@@ -6,7 +6,8 @@
 //! node does before answering `0x58`). Every protocol failure closes the connection without a
 //! message (06-chat §3.3).
 //!
-//! The primary node announces the channel through [`ChannelAnnouncer`].
+//! The primary node announces the channel through [`ChannelAnnouncer`] (`wpnp_proto::chat`),
+//! which [`Host`] implements.
 
 mod commands;
 mod config;
@@ -23,9 +24,9 @@ use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use wpnp_crypto::{HandshakePair, KeyBlock};
+use wpnp_cipher::{HandshakePair, KeyBlock};
 use wpnp_net::conn;
-use wpnp_proto::chat::{Announce, ChannelName, ListEntry, UserEntry};
+use wpnp_proto::chat::{Announce, ChannelAnnouncer, ChannelName, ListEntry, UserEntry};
 use wpnp_proto::types::{RawString, UserName};
 
 pub use config::{Account, CommandLevels, HostConfig, PasswordCheck, normalize_base};
@@ -217,19 +218,6 @@ pub struct HostSnapshot {
     pub users: Vec<UserInfo>,
     /// The active bans.
     pub bans: Vec<BanInfo>,
-}
-
-/// What a primary node needs from a channel host (06-chat §11).
-pub trait ChannelAnnouncer: Send + Sync {
-    /// The UDP `'G'` announcement answering a P-frame `'N'` with this token, or `None` when the
-    /// host must not answer: channel not visible, no user, a zero user limit or an empty base
-    /// name.
-    fn announce(&self, token: u32) -> Option<Announce>;
-
-    /// The entry for the node's own channel in the channel list it builds for its secondaries
-    /// (the requester also lists its own hosted channel, 06-chat §11 step 3); same conditions
-    /// as [`announce`](Self::announce).
-    fn listing(&self) -> Option<ListEntry>;
 }
 
 /// A hosted channel. Cheap to clone; clones share the channel.

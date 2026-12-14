@@ -1,32 +1,81 @@
 [package]
 name = "opennap"
-description = "OpenNap (Napster protocol): framing and messages, client, server and server links"
+description = "OpenNap (Napster protocol) for WinMX interoperability: framing and messages, client, server and server links"
+readme = "README.md"
+keywords = ["opennap", "napster", "winmx", "p2p", "tokio"]
+categories = ["network-programming", "asynchronous"]
+documentation = "https://docs.rs/opennap"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
+[features]
+default = ["client", "server"]
+# The client: login, search, browse, chat and direct transfers.
+client = ["dep:wpnp-share", "dep:futures-util", "dep:rand", "dep:tokio", "dep:tracing", "tokio/fs"]
+# The server and server-to-server links.
+server = ["dep:argon2", "dep:flate2", "dep:futures-util", "dep:rand", "dep:sha2", "dep:tokio"]
+
+# The framing and the messages (`opennap::proto`) need only these.
 [dependencies]
-wpnp-proto.workspace = true
-wpnp-transfer.workspace = true
 bytes.workspace = true
-futures-util = { workspace = true, features = ["std", "sink"] }
 md-5.workspace = true
-rand.workspace = true
-sha2.workspace = true
-flate2.workspace = true
-argon2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros", "fs"] }
 tokio-util = { workspace = true, features = ["codec"] }
-tracing.workspace = true
+
+wpnp-share = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["std", "sink"], optional = true }
+rand = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"], optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+wpnp-proto.workspace = true
+flate2.workspace = true
 hex.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "macros"] }
+
+[[test]]
+name = "admin"
+required-features = ["server"]
+
+[[test]]
+name = "channels"
+required-features = ["server"]
+
+[[test]]
+name = "link"
+required-features = ["server"]
+
+[[test]]
+name = "server"
+required-features = ["server"]
+
+[[test]]
+name = "server_control"
+required-features = ["server"]
+
+[[test]]
+name = "client"
+required-features = ["client"]
+
+[[test]]
+name = "transfer"
+required-features = ["client"]
+
+[[test]]
+name = "transfer_control"
+required-features = ["client"]
 
 [lints]
 workspace = true

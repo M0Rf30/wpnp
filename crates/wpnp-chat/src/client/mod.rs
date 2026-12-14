@@ -17,7 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
-use wpnp_crypto::HandshakePair;
+use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, FrameReader, FrameWriter};
 use wpnp_proto::chat::{
     ChannelName, ClientMessage, HostMessage, InfoUpdate, Login, Outgoing, UserEntry,

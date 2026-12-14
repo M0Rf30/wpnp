@@ -17,15 +17,15 @@ use wpnp_proto::transfer::direct::{
 };
 use wpnp_proto::transfer::{StartTransfer, UploadCancelled, UploadRequest};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
+use wpnp_share::rate::Flows;
+use wpnp_share::serve::{open_shared, send_from_offset, send_ranges};
+use wpnp_share::share::ShareIndex;
+use wpnp_share::stream::{LineError, connect_and_greet, read_line, timed_out};
 
 use super::sched::{Claim, Out, Scheduler};
-use super::serve::{open_shared, send_from_offset, send_ranges};
 use super::{UploadConfig, UploadInfo};
 use crate::event::{EventSink, UploadEvent};
 use crate::manager::Signal;
-use crate::rate::Flows;
-use crate::share::ShareIndex;
-use crate::stream::{LineError, connect_and_greet, read_line, timed_out};
 
 /// Progress events are sent after this many bytes.
 const PROGRESS_STEP: u64 = 64 * 1024;

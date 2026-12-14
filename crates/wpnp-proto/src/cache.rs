@@ -1,7 +1,7 @@
 //! Peer-cache data formats (02-peer-cache): node records, the byte layout of a cache session and
 //! the community blocklist.
 //!
-//! The chain cipher that protects the records of a cache session lives in `wpnp-crypto`; this
+//! The chain cipher that protects the records of a cache session lives in `wpnp-cipher`; this
 //! module only handles the plaintext shapes.
 
 use std::collections::HashSet;
@@ -145,7 +145,7 @@ pub fn sanitize_nodes(records: impl IntoIterator<Item = NodeRecord>) -> Vec<Node
 
 /// The pieces of a cache session byte stream (02-peer-cache §3), borrowed from the raw bytes.
 ///
-/// The records are still chain-encoded; decode them with `wpnp-crypto` and then
+/// The records are still chain-encoded; decode them with `wpnp-cipher` and then
 /// [`NodeRecord::decode_list`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CacheSession<'a> {

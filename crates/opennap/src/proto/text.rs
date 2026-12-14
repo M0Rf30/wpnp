@@ -5,13 +5,75 @@ use std::fmt;
 use std::ops::Deref;
 
 use bytes::Bytes;
-use wpnp_transfer::names::{decode_cp1252, encode_cp1252};
 
 /// Display helper for the nick and text of `403` public and `824` emote lines: removes the bytes
 /// `00`–`1F` as the original client does (07 §7.1). Servers pass the text through untouched.
 #[must_use]
 pub fn strip_controls(text: &[u8]) -> Cow<'_, [u8]> {
-    wpnp_proto::chat::format::strip_controls(text)
+    if text.iter().any(|&b| b < 0x20) {
+        Cow::Owned(text.iter().copied().filter(|&b| b >= 0x20).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Windows-1252 code points of bytes 0x80..=0x9F (`None` where the code page has no mapping).
+const CP1252_HIGH: [Option<char>; 32] = [
+    Some('\u{20AC}'),
+    None,
+    Some('\u{201A}'),
+    Some('\u{0192}'),
+    Some('\u{201E}'),
+    Some('\u{2026}'),
+    Some('\u{2020}'),
+    Some('\u{2021}'),
+    Some('\u{02C6}'),
+    Some('\u{2030}'),
+    Some('\u{0160}'),
+    Some('\u{2039}'),
+    Some('\u{0152}'),
+    None,
+    Some('\u{017D}'),
+    None,
+    None,
+    Some('\u{2018}'),
+    Some('\u{2019}'),
+    Some('\u{201C}'),
+    Some('\u{201D}'),
+    Some('\u{2022}'),
+    Some('\u{2013}'),
+    Some('\u{2014}'),
+    Some('\u{02DC}'),
+    Some('\u{2122}'),
+    Some('\u{0161}'),
+    Some('\u{203A}'),
+    Some('\u{0153}'),
+    None,
+    Some('\u{017E}'),
+    Some('\u{0178}'),
+];
+
+/// Encode as Windows-1252; `None` when a character has no byte in that code page.
+fn encode_cp1252(s: &str) -> Option<Vec<u8>> {
+    s.chars()
+        .map(|c| match u32::from(c) {
+            v @ (0..=0x7F | 0xA0..=0xFF) => Some(v as u8),
+            _ => CP1252_HIGH
+                .iter()
+                .position(|&h| h == Some(c))
+                .map(|i| 0x80 + i as u8),
+        })
+        .collect()
+}
+
+/// Decode Windows-1252 for display (unmapped bytes become U+FFFD).
+fn decode_cp1252(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| match c {
+            0x80..=0x9F => CP1252_HIGH[usize::from(c - 0x80)].unwrap_or('\u{FFFD}'),
+            _ => char::from(c),
+        })
+        .collect()
 }
 
 /// A protocol string: arbitrary bytes, cheap to clone.

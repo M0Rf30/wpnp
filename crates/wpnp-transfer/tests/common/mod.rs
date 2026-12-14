@@ -17,8 +17,8 @@ use wpnp_proto::transfer::{
     ClientMessage, PrimaryMessage, StartTransfer, TransferFailure, UploadRequest,
 };
 use wpnp_proto::types::{LineType, PeerId, QueueStatus, RawString, UserName};
+use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::manager::{Signal, TransferConfig, TransferManager};
-use wpnp_transfer::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::{
     DownloadConfig, RangePolicy, Result, TransferEvent, TransferEvents, UploadConfig,
 };

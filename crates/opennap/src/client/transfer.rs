@@ -3,7 +3,7 @@
 //!
 //! The wire is the plain-text conversation of 05-transfer §4 with the OpenNap differences of
 //! 07 §9.4/§9.5: offsets only, the OpenNap nick as the name, no hash. Connecting and sending
-//! file bytes reuse the primitives of [`wpnp_transfer::direct`].
+//! file bytes reuse the primitives of [`wpnp_share::direct`].
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -15,11 +15,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use wpnp_transfer::direct::{connect_greeted, open_shared, send_from_offset_paced};
-use wpnp_transfer::download::part_path;
-use wpnp_transfer::names::safe_file_name;
-use wpnp_transfer::rate::{Flow, Throttle};
-use wpnp_transfer::share::ShareFile as LocalFile;
+use wpnp_share::direct::{connect_greeted, open_shared, send_from_offset_paced};
+use wpnp_share::names::part_path;
+use wpnp_share::names::safe_file_name;
+use wpnp_share::rate::{Flow, Throttle};
+use wpnp_share::share::ShareFile as LocalFile;
 
 use super::events::{Browse, Event, TransferEvent};
 use super::share::{proto_file, virtual_path};
@@ -81,7 +81,7 @@ impl DownloadRequest {
     }
 
     /// Download a search result into `dir` under a name made safe by
-    /// [`safe_file_name`](wpnp_transfer::names::safe_file_name).
+    /// [`safe_file_name`](wpnp_share::names::safe_file_name).
     #[must_use]
     pub fn from_hit(hit: &SearchHit, dir: impl Into<PathBuf>) -> Self {
         let mut r = Self::new(

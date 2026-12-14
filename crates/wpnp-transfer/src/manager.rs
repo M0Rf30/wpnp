@@ -3,7 +3,7 @@
 //!
 //! Wiring:
 //!
-//! * Session events: pass every [`Event`](wpnp_net::secondary::Event) of the session to
+//! * Session events: pass every [`Event`] of the session to
 //!   [`TransferManager::handle_event`] (or let [`spawn_event_pump`](TransferManager::spawn_event_pump)
 //!   do it); transfer messages are consumed, the rest is handed back.
 //! * Listener: [`serve`](TransferManager::serve) runs the accept loop with the port-sharing
@@ -25,12 +25,12 @@ use wpnp_proto::secondary::{IndexAddFile, PrimaryMessage as SecondaryReply};
 use wpnp_proto::transfer::direct::SendRequest;
 use wpnp_proto::transfer::{self, PrimaryMessage};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
+use wpnp_share::share::{ScanDiff, ShareIndex};
+use wpnp_share::stream::{Duplex, LineError, read_line};
 
 use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadRequest};
 use crate::error::Result;
 use crate::event::{Direction, EventSink, ScanSummary, TransferEvent, TransferEvents};
-use crate::share::{ScanDiff, ShareIndex};
-use crate::stream::{Duplex, LineError, read_line};
 use crate::upload::{UploadConfig, UploadHub, UploadInfo};
 
 /// What the transfer code needs from the primary session. Implemented for
@@ -289,7 +289,7 @@ impl TransferManager {
     /// [`Disconnected`](Event::Disconnected) event (through its event pump) before this call: it
     /// ends the downloads still waiting for the old primary, and one that arrives later would end
     /// the downloads of the new session as well. The share index is not sent to the new primary
-    /// here; a login carries it ([`Snapshot::index_entries`](crate::share::Snapshot::index_entries)).
+    /// here; a login carries it ([`Snapshot::index_entries`](wpnp_share::share::Snapshot::index_entries)).
     pub fn reattach(&self, signal: Arc<dyn Signal>, local_name: UserName) {
         self.inner.signal.set(Some(signal));
         self.inner.uploads.set_local(local_name);

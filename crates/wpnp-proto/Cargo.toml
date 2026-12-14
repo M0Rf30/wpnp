@@ -1,11 +1,18 @@
 [package]
 name = "wpnp-proto"
-description = "WPNP wire formats: packet framing, secondary-primary messages, search model, peer-cache node records, blocklist"
+description = "WinMX Peer Network wire formats: packet framing, secondary-primary messages, search model, peer-cache node records, chat and transfer messages"
+readme = "README.md"
+keywords = ["winmx", "wpn", "p2p", "protocol", "codec"]
+categories = ["network-programming", "parser-implementations", "encoding"]
+documentation = "https://docs.rs/wpnp-proto"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
 [features]
 default = ["codec"]

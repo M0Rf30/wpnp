@@ -10,7 +10,7 @@ use bytes::BytesMut;
 use common::{hex_field, user, vector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wpnp_chat::{Client, ClientConfig, Event};
-use wpnp_crypto::{HandshakePair, KeyBlock, SessionKeys};
+use wpnp_cipher::{HandshakePair, KeyBlock, SessionKeys};
 use wpnp_proto::chat::{ChannelName, HostMessage, UserEntry, UserFlags};
 use wpnp_proto::types::LineType;
 

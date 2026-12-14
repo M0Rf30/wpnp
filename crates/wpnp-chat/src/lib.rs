@@ -16,8 +16,8 @@ pub mod list;
 pub use client::{Client, ClientConfig, Disconnect, Event, Events};
 pub use error::{Error, Result};
 pub use host::{
-    Account, BanInfo, ChannelAnnouncer, Host, HostConfig, HostEvent, HostEvents, HostSnapshot,
-    PasswordCheck, RejectReason, UserInfo,
+    Account, BanInfo, Host, HostConfig, HostEvent, HostEvents, HostSnapshot, PasswordCheck,
+    RejectReason, UserInfo,
 };
 pub use list::ChannelLister;
 
@@ -32,3 +32,8 @@ pub(crate) fn raw(bytes: &[u8]) -> wpnp_proto::types::RawString {
         RawString::new(v).unwrap_or_default()
     })
 }
+
+/// The examples of the README, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

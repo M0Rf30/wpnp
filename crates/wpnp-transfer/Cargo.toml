@@ -1,15 +1,23 @@
 [package]
 name = "wpnp-transfer"
-description = "WPNP file transfer: share index, file hash and MP3 metadata, upload server and queue, downloader with resume, firewalled (push) transfers"
+description = "WinMX Peer Network file transfer: upload server and queue, downloader with resume, firewalled (push) transfers"
+readme = "README.md"
+keywords = ["winmx", "wpn", "p2p", "file-sharing", "tokio"]
+categories = ["network-programming", "asynchronous", "filesystem"]
+documentation = "https://docs.rs/wpnp-transfer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
 [dependencies]
 wpnp-proto.workspace = true
 wpnp-net.workspace = true
+wpnp-share.workspace = true
 bytes.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 thiserror.workspace = true

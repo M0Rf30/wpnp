@@ -1,0 +1,24 @@
+[package]
+name = "wpnp-cipher"
+description = "WinMX Peer Network obfuscation primitives (not cryptographically secure): key blocks, session stream cipher, cache chain cipher, UDP cipher and token"
+readme = "README.md"
+keywords = ["winmx", "wpn", "obfuscation", "p2p", "protocol"]
+categories = ["encoding"]
+documentation = "https://docs.rs/wpnp-cipher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+include = ["src/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

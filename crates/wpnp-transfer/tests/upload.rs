@@ -13,8 +13,8 @@ use wpnp_proto::transfer::{
     ClientMessage, PrimaryMessage, RefusalStatus, UploadCancelled, UploadRequest,
 };
 use wpnp_proto::types::{FileHash, LineType, MediaInfo, PeerId};
+use wpnp_share::share::{ShareFile, ShareIndex};
 use wpnp_transfer::event::{TransferEvent, UploadEvent};
-use wpnp_transfer::share::{ShareFile, ShareIndex};
 use wpnp_transfer::{TransferConfig, TransferManager, UploadConfig};
 
 mod common;

@@ -16,3 +16,8 @@ pub mod listener;
 pub mod secondary;
 
 pub use error::{Error, Result};
+
+/// The examples of the README, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

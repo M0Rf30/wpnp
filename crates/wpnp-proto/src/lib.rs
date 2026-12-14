@@ -48,3 +48,8 @@ pub trait Payload: Sized {
         Ok(b.freeze())
     }
 }
+
+/// The examples of the README, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

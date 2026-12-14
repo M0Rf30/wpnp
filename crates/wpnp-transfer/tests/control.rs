@@ -5,11 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wpnp_proto::transfer::ClientMessage;
+use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 use wpnp_transfer::event::{Direction, DownloadEvent, TransferEvent, UploadEvent};
 use wpnp_transfer::manager::{Signal, TransferManager};
-use wpnp_transfer::{
-    DownloadError, DownloadRequest, ShareConfig, ShareIndex, ShareRoot, UploadState,
-};
+use wpnp_transfer::{DownloadError, DownloadRequest, UploadState};
 
 mod common;
 use common::{FakeSignal, Peer, Relay, TempDir, fast_config, name, pattern, share_of, wait_event};

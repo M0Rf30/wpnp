@@ -8,10 +8,7 @@ use wpnp_proto::Payload;
 use wpnp_proto::cache::{Blocklist, CacheSession, NodeRecord, sanitize_nodes};
 
 fn vectors() -> Vec<Value> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/spec/vectors/peer-cache.json"
-    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/peer-cache.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -74,7 +71,7 @@ fn every_cache_vector() {
                 assert_eq!(&out[..], &all[..]);
             }
             "chain_encode" => {
-                // The cipher is wpnp-crypto's; the plaintext records must still parse.
+                // The cipher is wpnp-cipher's; the plaintext records must still parse.
                 seen[1] += 1;
                 let iv = hex(&v, "iv");
                 let encoded = hex(&v, "encoded");

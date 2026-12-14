@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use rand::Rng;
+use rand::RngExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
-use wpnp_crypto::{CACHE_ANSWER_ID, HandshakePair, KeyBlock, SessionKeys, StreamCipher};
+use wpnp_cipher::{CACHE_ANSWER_ID, HandshakePair, KeyBlock, SessionKeys, StreamCipher};
 use wpnp_proto::frame::Frame;
 
 use crate::error::{Error, Result};

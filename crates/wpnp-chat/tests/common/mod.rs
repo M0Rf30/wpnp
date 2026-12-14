@@ -83,10 +83,7 @@ pub fn system(e: &Event) -> Option<String> {
 }
 
 pub fn vectors() -> Vec<serde_json::Value> {
-    let path = format!(
-        "{}/../../docs/spec/vectors/chat.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/data/chat.json", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     serde_json::from_str(&text).unwrap()
 }

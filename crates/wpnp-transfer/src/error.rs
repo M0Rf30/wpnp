@@ -7,7 +7,7 @@ use wpnp_proto::types::RawString;
 /// Result alias using [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Errors of the share index, the upload server and the manager.
+/// Errors of the upload server and the manager.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -20,9 +20,9 @@ pub enum Error {
     /// The session with the primary is gone.
     #[error("session closed")]
     SessionClosed,
-    /// The share configuration is not usable.
-    #[error("invalid share configuration: {0}")]
-    Config(String),
+    /// The share index could not be built or rescanned.
+    #[error(transparent)]
+    Share(#[from] wpnp_share::Error),
     /// A download of the same file from the same user is already running.
     #[error("a download of this file from this user is already in progress")]
     AlreadyDownloading,
@@ -30,9 +30,6 @@ pub enum Error {
     /// destination without a file name).
     #[error("invalid download request: {0}")]
     InvalidRequest(&'static str),
-    /// Another task panicked or was cancelled while holding the work.
-    #[error("background task failed: {0}")]
-    Task(String),
 }
 
 impl From<wpnp_net::Error> for Error {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
-use wpnp_transfer::share::Snapshot;
+use wpnp_share::share::Snapshot;
 
 use super::config::ClientConfig;
 use super::events::{Event, EventTx};
@@ -132,7 +132,7 @@ impl Data {
         self.cfg
             .share
             .as_ref()
-            .map(wpnp_transfer::share::ShareIndex::snapshot)
+            .map(wpnp_share::share::ShareIndex::snapshot)
             .unwrap_or_default()
     }
 

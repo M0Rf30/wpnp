@@ -5,8 +5,9 @@ use std::time::Duration;
 use wpnp_net::secondary::{Disconnect, Event};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::PrimaryMessage as SecondaryReply;
+use wpnp_share::share::ShareIndex;
 use wpnp_transfer::event::{DownloadEvent, TransferEvent, UploadEvent};
-use wpnp_transfer::{DownloadError, DownloadRequest, RangePolicy, ShareIndex};
+use wpnp_transfer::{DownloadError, DownloadRequest, RangePolicy};
 
 mod common;
 use common::{

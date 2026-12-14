@@ -1,7 +1,7 @@
 //! UDP datagrams of a primary (04-primary §7.0, §7, §10.3, §10.5, §11).
 //!
 //! Every type here works on the **cleartext payload** of a datagram, i.e. after the datagram
-//! cipher of `wpnp-crypto` is removed (or before it is applied). [`UdpMessage::decode`] dispatches
+//! cipher of `wpnp-cipher` is removed (or before it is applied). [`UdpMessage::decode`] dispatches
 //! on the type letter; [`UdpMessage`] implements [`Payload`] for the whole payload, letter included.
 //!
 //! * [`link`] — `A`–`E` link set-up (§7.1).

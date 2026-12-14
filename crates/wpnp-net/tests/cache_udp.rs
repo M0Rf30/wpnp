@@ -10,7 +10,7 @@ use common::{hex_field, vectors};
 use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
-use wpnp_crypto::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
+use wpnp_cipher::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
 use wpnp_net::cache::{
     CacheEvent, CacheServer, CacheStatsSnapshot, SeedLimits, SeedResponder, SeedStep,
 };

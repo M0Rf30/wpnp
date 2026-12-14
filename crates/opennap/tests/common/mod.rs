@@ -12,7 +12,7 @@ use opennap::proto::{ClientMsg, Frame, Login, NapCodec, ServerMsg, Text};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::codec::Framed;
-use wpnp_transfer::share::{ShareConfig, ShareIndex, ShareRoot};
+use wpnp_share::share::{ShareConfig, ShareIndex, ShareRoot};
 
 /// Upper bound for anything the tests wait for.
 pub const LIMIT: Duration = Duration::from_secs(10);

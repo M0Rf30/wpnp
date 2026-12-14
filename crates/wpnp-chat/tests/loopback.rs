@@ -6,7 +6,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use common::{client_cfg, join, raw, recv, start_host, system, text, until, user};
-use wpnp_chat::{ChannelAnnouncer, Client, Error, Event, HostEvent, RejectReason};
+use wpnp_chat::{Client, Error, Event, HostEvent, RejectReason};
+use wpnp_proto::chat::ChannelAnnouncer;
 use wpnp_proto::chat::InfoUpdate;
 use wpnp_proto::types::LineType;
 

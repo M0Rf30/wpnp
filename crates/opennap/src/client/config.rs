@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use wpnp_transfer::share::ShareIndex;
+use wpnp_share::share::ShareIndex;
 
 use crate::proto::{LinkSpeed, Text};
 

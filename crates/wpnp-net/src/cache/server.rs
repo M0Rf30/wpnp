@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use rand::Rng;
+use rand::RngExt;
 use rand::seq::IndexedRandom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{Instant, timeout, timeout_at};
-use wpnp_crypto::{CACHE_ANSWER_ID, ChainEncoder, KeyBlock};
+use wpnp_cipher::{CACHE_ANSWER_ID, ChainEncoder, KeyBlock};
 use wpnp_proto::cache::NodeRecord;
 
 use super::udp::{SEED_UDP_PORTS, SeedLimits, SeedResponder, SeedStep};
@@ -78,7 +78,7 @@ where
 {
     let eligible: Vec<NodeRecord> = nodes.iter().copied().filter(|r| r.c2 > 0).collect();
     let chosen: Vec<NodeRecord> = eligible
-        .choose_multiple(&mut rand::rng(), CACHE_MODE_MAX_RECORDS)
+        .sample(&mut rand::rng(), CACHE_MODE_MAX_RECORDS)
         .copied()
         .collect();
     let mut out = BytesMut::new();
@@ -94,7 +94,7 @@ const MAX_DRAIN_BYTES: usize = 4096;
 
 /// End a connection after the last reply byte without provoking a reset: shut down the write
 /// side (the peer sees the end of the reply), then read and discard whatever the peer still
-/// sends until it closes, `drain_timeout` has passed, or [`MAX_DRAIN_BYTES`] arrived.
+/// sends until it closes, `drain_timeout` has passed, or 4096 bytes arrived.
 ///
 /// Closing a socket that has unread input, or whose peer writes after the close, makes the
 /// TCP stack answer with a reset that can destroy a reply the peer has not read yet; the
@@ -411,7 +411,7 @@ impl CacheServer {
     pub fn session_bytes(&self) -> Bytes {
         let pool = self.source.nodes();
         let chosen: Vec<NodeRecord> = pool
-            .choose_multiple(&mut rand::rng(), self.records)
+            .sample(&mut rand::rng(), self.records)
             .copied()
             .collect();
         let list = encode_node_list(random_iv(), &chosen);
