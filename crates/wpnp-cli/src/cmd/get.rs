@@ -372,7 +372,10 @@ mod tests {
         std::fs::write(p("README"), b"x").unwrap();
         assert_eq!(unique_dest(dir.path(), "README"), p("README (1)"));
         // A dangling symlink counts as taken.
-        std::os::unix::fs::symlink("/nonexistent/target", p("link")).unwrap();
-        assert_eq!(unique_dest(dir.path(), "link"), p("link (1)"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/target", p("link")).unwrap();
+            assert_eq!(unique_dest(dir.path(), "link"), p("link (1)"));
+        }
     }
 }

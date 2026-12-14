@@ -161,21 +161,20 @@ pub fn spawn_stdin() -> tokio::sync::mpsc::UnboundedReceiver<String> {
     rx
 }
 
-/// Resolves on SIGINT or SIGTERM.
+/// Resolves on Ctrl-C, and on SIGTERM where it exists.
 pub async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let term = signal(SignalKind::terminate());
-    match term {
-        Ok(mut term) => {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
             }
-        }
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
+            return;
         }
     }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// The address the kernel would use for outgoing traffic, found without sending anything.

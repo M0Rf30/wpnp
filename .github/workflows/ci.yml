@@ -86,6 +86,9 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
+    env:
+      # cargo-fuzz sets its own sanitizer flags.
+      RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
@@ -94,5 +97,6 @@ jobs:
           tool: cargo-fuzz
       - run: |
           for t in $(cargo fuzz list); do
-            cargo fuzz run "$t" -- -max_total_time=30
+            # The prebuilt cargo-fuzz is a musl binary and would default to that target.
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=30
           done
