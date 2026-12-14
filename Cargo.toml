@@ -21,7 +21,7 @@ wpnp-cipher = { path = "crates/wpnp-cipher", version = "0.1.0" }
 wpnp-net = { path = "crates/wpnp-net", version = "0.1.0" }
 wpnp-primary = { path = "crates/wpnp-primary", version = "0.1.0" }
 wpnp-proto = { path = "crates/wpnp-proto", version = "0.1.0", default-features = false }
-wpnp-share = { path = "crates/wpnp-share", version = "0.1.0" }
+wpnp-share = { path = "crates/wpnp-share", version = "0.1.1" }
 wpnp-transfer = { path = "crates/wpnp-transfer", version = "0.1.0" }
 
 # Third party.
