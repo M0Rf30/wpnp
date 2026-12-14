@@ -15,7 +15,7 @@ homepage = "https://github.com/M0Rf30/wpnp#readme"
 
 [workspace.dependencies]
 # Crates of this workspace. Each is versioned on its own (see CHANGELOG.md).
-opennap = { path = "crates/opennap", version = "0.2.0" }
+opennap = { path = "crates/opennap", version = "0.2.1" }
 wpnp-chat = { path = "crates/wpnp-chat", version = "0.2.0" }
 wpnp-cipher = { path = "crates/wpnp-cipher", version = "0.2.0" }
 wpnp-net = { path = "crates/wpnp-net", version = "0.2.0" }

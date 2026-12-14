@@ -6,6 +6,10 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+`opennap` and `wpnp-cli` only; the other crates stay at 0.2.0.
+
 ### Fixed
 
 - `opennap` server: channel level and limit (`823`/`826`) from a link follow the older-stamp-wins
