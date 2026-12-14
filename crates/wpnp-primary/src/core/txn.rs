@@ -1,8 +1,9 @@
 //! Cross-node user operations: whois `K`, private messages `J`, browse `L`, rename `H`
 //! (04-primary §11).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::time::Instant;
@@ -24,9 +25,14 @@ use wpnp_proto::udp::{Token, UdpMessage};
 
 use super::{Core, SessionId};
 use crate::events::NodeMetrics;
+use crate::index::IndexedFile;
 
 /// Pending records per family (04-primary §11.1).
 const MAX_PM_BROWSE: usize = 64;
+/// Pending PMs of one secondary.
+const MAX_PM_PER_SESSION: usize = 8;
+/// Browse or PM records a responder keeps for one source address.
+const MAX_IN_PER_IP: usize = 4;
 /// Pending whois requests.
 const MAX_WHOIS: usize = 128;
 /// Chunk window of a browse (§11.5).
@@ -35,6 +41,8 @@ const WINDOW: usize = 40;
 const CHUNK_BYTES: usize = 1000;
 /// Datagrams a browse chunk may be requested again before the browse is abandoned.
 const CHUNK_TRIES: u8 = 3;
+/// Bytes a browse record may send beyond three times its listing.
+const BROWSE_SLACK: usize = 16 << 10;
 /// Browse entries are only queued while the secondary's queue has this much room.
 const QUEUE_ROOM: usize = 16;
 /// Waiting browse entries at which no further chunks are requested.
@@ -42,6 +50,8 @@ const BACKLOG_HIGH: usize = 512;
 /// Local browses of one secondary that may wait for queue room at the same time.
 const MAX_LOCAL_BROWSES: usize = 2;
 const TIMED_OUT: &str = "Request timed out.";
+/// What a browser is told when the node cannot hold another listing for it.
+const BUSY: &str = "The server is busy. Try again later.";
 
 pub(crate) struct WhoisOut {
     pub(crate) session: SessionId,
@@ -74,7 +84,7 @@ pub(crate) enum Pending {
     Local {
         peer: PeerId,
         user: UserName,
-        files: std::vec::IntoIter<SharedFile>,
+        files: std::vec::IntoIter<IndexedFile>,
     },
     /// The end of a browse.
     Done { peer: PeerId, user: UserName },
@@ -109,8 +119,12 @@ pub(crate) struct TxOut {
 pub(crate) enum InKind {
     Pm,
     Browse {
-        chunks: Vec<Bytes>,
+        /// The packed listing, shared with the other records of the same index version.
+        chunks: Arc<Vec<Bytes>>,
         error: Option<RawString>,
+        /// Chunk bytes sent so far; the record answers no more once a few times the listing
+        /// went out (a request of ~250 bytes asks for up to 120 chunks).
+        served: usize,
     },
 }
 
@@ -309,12 +323,13 @@ impl Core {
             self.local_pm(id, &sender, p, now);
             return;
         }
-        let pending = self
-            .tx_out
-            .values()
-            .filter(|t| t.family == Family::Pm)
-            .count();
-        if pending >= MAX_PM_BROWSE {
+        let (mut pending, mut mine) = (0, 0);
+        for t in self.tx_out.values().filter(|t| t.family == Family::Pm) {
+            pending += 1;
+            mine += usize::from(matches!(&t.kind, TxKind::Pm { session, .. } if *session == id));
+        }
+        if pending >= MAX_PM_BROWSE || mine >= MAX_PM_PER_SESSION {
+            self.pm_status(id, &p.peer, &p.user, TIMED_OUT);
             return;
         }
         let req = PmRequest {
@@ -461,7 +476,7 @@ impl Core {
             let msg = match s.backlog.front_mut() {
                 None => return,
                 Some(Pending::Local { peer, user, files }) => {
-                    if let Some(file) = files.next() {
+                    if let Some(file) = files.find_map(|f| f.to_shared()) {
                         ToSecondary::BrowseEntry(BrowseEntry {
                             peer: peer.clone(),
                             user: user.clone(),
@@ -510,19 +525,59 @@ impl Core {
         }
     }
 
-    /// Shared files of a local user, in path order.
-    fn user_files(&self, id: SessionId) -> Vec<SharedFile> {
-        let Some(s) = self.sessions.get(&id) else {
-            return Vec::new();
-        };
-        let mut files: Vec<_> = s.index.iter().collect();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        files
-            .into_iter()
-            .filter_map(super::super::index::IndexedFile::to_shared)
-            .collect()
+    /// The entries of a local user's index in path order (cheap handles, not copies of the
+    /// paths).
+    fn user_entries(&self, id: SessionId) -> Vec<IndexedFile> {
+        self.sessions
+            .get(&id)
+            .map(|s| s.index.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
+    /// Bytes of the listings that browse records and the cache hold, each counted once.
+    fn browse_bytes_held(&self) -> usize {
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let lists = self
+            .tx_in
+            .values()
+            .filter_map(|e| match &e.kind {
+                InKind::Browse { chunks, .. } => Some(chunks),
+                InKind::Pm => None,
+            })
+            .chain(self.browse_cache.values().map(|(_, c)| c));
+        for chunks in lists {
+            if seen.insert(Arc::as_ptr(chunks)) {
+                total += chunks.iter().map(Bytes::len).sum::<usize>();
+            }
+        }
+        total
+    }
+
+    /// The packed listing of local user `id` for a browse by another node. Browses of the same
+    /// index version share one listing; a new one is refused (`None`) when the held listings
+    /// would pass `max_browse_snapshot_bytes`.
+    fn browse_snapshot(&mut self, id: SessionId) -> Option<Arc<Vec<Bytes>>> {
+        let version = self.sessions.get(&id)?.index_version;
+        if let Some((v, chunks)) = self.browse_cache.get(&id)
+            && *v == version
+        {
+            return Some(Arc::clone(chunks));
+        }
+        let files: Vec<SharedFile> = self
+            .user_entries(id)
+            .iter()
+            .filter_map(IndexedFile::to_shared)
+            .collect();
+        let chunks = Arc::new(pack_chunks(&files, CHUNK_BYTES));
+        drop(files);
+        let size: usize = chunks.iter().map(Bytes::len).sum();
+        if self.browse_bytes_held().saturating_add(size) > self.env.cfg.max_browse_snapshot_bytes {
+            return None;
+        }
+        self.browse_cache.insert(id, (version, Arc::clone(&chunks)));
+        Some(chunks)
+    }
     pub(super) fn on_browse_request(
         &mut self,
         id: SessionId,
@@ -537,10 +592,6 @@ impl Core {
         };
         let (ip, port) = (*addr_.ip(), addr_.port());
         if Some(ip) == self.own_ip {
-            let files = self
-                .lookup_user(user.0.as_bytes())
-                .map(|u| self.user_files(u))
-                .unwrap_or_default();
             let running = self.sessions.get(&id).map_or(0, |s| {
                 s.backlog
                     .iter()
@@ -549,14 +600,18 @@ impl Core {
             });
             if running >= MAX_LOCAL_BROWSES {
                 self.browse_done(id, peer, user);
-            } else {
-                let listing = Pending::Local {
-                    peer: peer.clone(),
-                    user: user.clone(),
-                    files: files.into_iter(),
-                };
-                self.browse_push(id, listing);
+                return;
             }
+            let files = self
+                .lookup_user(user.0.as_bytes())
+                .map(|u| self.user_entries(u))
+                .unwrap_or_default();
+            let listing = Pending::Local {
+                peer: peer.clone(),
+                user: user.clone(),
+                files: files.into_iter(),
+            };
+            self.browse_push(id, listing);
             return;
         }
         let pending = self
@@ -681,7 +736,7 @@ impl Core {
     fn b_packet(family: Family, tok1: Token, e: &TxIn) -> TxPacket {
         let data = match &e.kind {
             InKind::Pm => Bytes::new(),
-            InKind::Browse { chunks, error } => BrowseOpened {
+            InKind::Browse { chunks, error, .. } => BrowseOpened {
                 chunks: u16::try_from(chunks.len()).unwrap_or(u16::MAX),
                 error: error.clone(),
             }
@@ -704,8 +759,17 @@ impl Core {
             self.send_udp(from, &UdpMessage::Tx(b));
             return;
         }
-        let count = self.tx_in.keys().filter(|k| k.0 == letter).count();
-        if count >= MAX_PM_BROWSE {
+        // Nothing has proved yet that `from` is the real sender, so a record costs little
+        // and is limited per address as well as in total.
+        if !self.routable(*from.ip()) {
+            return;
+        }
+        let (mut count, mut from_ip) = (0, 0);
+        for k in self.tx_in.keys().filter(|k| k.0 == letter) {
+            count += 1;
+            from_ip += usize::from(k.1.ip() == from.ip());
+        }
+        if count >= MAX_PM_BROWSE || from_ip >= MAX_IN_PER_IP {
             return;
         }
         let kind = match t.family {
@@ -714,15 +778,21 @@ impl Core {
                 let Ok(open) = BrowseOpen::decode(&t.data) else {
                     return;
                 };
+                let error = |text: &str| InKind::Browse {
+                    chunks: Arc::new(Vec::new()),
+                    error: Some(Self::raw(text)),
+                    served: 0,
+                };
                 match self.lookup_user(open.user.0.as_bytes()) {
-                    Some(u) => InKind::Browse {
-                        chunks: pack_chunks(&self.user_files(u), CHUNK_BYTES),
-                        error: None,
+                    Some(u) => match self.browse_snapshot(u) {
+                        Some(chunks) => InKind::Browse {
+                            chunks,
+                            error: None,
+                            served: 0,
+                        },
+                        None => error(BUSY),
                     },
-                    None => InKind::Browse {
-                        chunks: Vec::new(),
-                        error: Some(Self::raw(OFFLINE_TEXT)),
-                    },
+                    None => error(OFFLINE_TEXT),
                 }
             }
         };
@@ -798,7 +868,7 @@ impl Core {
             return;
         }
         e.touched = now;
-        match (&e.kind, t.family) {
+        match (&mut e.kind, t.family) {
             (InKind::Pm, Family::Pm) => {
                 if e.done {
                     if let Some(r) = e.reply.clone() {
@@ -815,18 +885,29 @@ impl Core {
                 e.done = true;
                 self.deliver_remote_pm(from, t.token1, tok2, &req, now);
             }
-            (InKind::Browse { chunks, .. }, Family::Browse) => {
+            (InKind::Browse { chunks, served, .. }, Family::Browse) => {
                 if !(2..=242).contains(&t.data.len()) {
                     return;
                 }
                 let Ok(req) = BrowseChunkRequest::decode(&t.data) else {
                     return;
                 };
+                // A few full sends of the listing cover every resend a real browser makes.
+                let allowed = chunks
+                    .iter()
+                    .map(Bytes::len)
+                    .sum::<usize>()
+                    .saturating_mul(3)
+                    .saturating_add(BROWSE_SLACK);
                 let packets: Vec<TxPacket> = req
                     .indices
                     .iter()
                     .filter_map(|&i| {
                         let data = chunks.get(usize::from(i))?.clone();
+                        if *served >= allowed {
+                            return None;
+                        }
+                        *served += data.len();
                         let d = BrowseChunk { index: i, data }.to_bytes().ok()?;
                         Some(TxPacket::with_tokens(
                             Family::Browse,
@@ -1053,6 +1134,10 @@ impl Core {
         // Responder records.
         self.tx_in
             .retain(|_, e| now.saturating_duration_since(e.touched) < t.tx_record);
+        // A cached listing lives as long as a record uses it.
+        self.browse_cache.retain(|id, (_, chunks)| {
+            Arc::strong_count(chunks) > 1 && self.sessions.contains_key(id)
+        });
         self.pm_waiting
             .retain(|_, w| now.saturating_duration_since(w.created()) < t.pm_ack);
     }

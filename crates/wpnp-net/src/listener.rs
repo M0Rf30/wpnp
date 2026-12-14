@@ -125,7 +125,7 @@ impl<S> Incoming<S> {
 /// Send the greeting digit, then classify the connection by its first bytes: read 3 bytes and
 /// compare with `GET`; otherwise read one more and compare the four with `SEND`; otherwise read
 /// 12 more and treat the 16 bytes as a key block (05-transfer §4.1).
-pub async fn classify<S>(mut stream: S, opts: &ClassifyOptions) -> Result<Incoming<S>>
+pub async fn classify<S>(mut stream: S, opts: ClassifyOptions) -> Result<Incoming<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

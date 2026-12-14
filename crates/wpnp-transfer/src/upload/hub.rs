@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -70,14 +70,15 @@ impl UploadHub {
 
     fn apply<R>(&self, f: impl FnOnce(&mut Scheduler, &mut Vec<Out>) -> R) -> R {
         let mut out = Vec::new();
-        let (r, slots) = {
-            let mut s = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
-            let r = f(&mut s, &mut out);
-            (r, s.slots())
-        };
+        // The lock is held while the outputs are sent (all of it is non-blocking: queues and
+        // channels), so two callers cannot emit their messages, events and slot text out of
+        // order.
+        let mut sched = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = f(&mut sched, &mut out);
+        let slots = sched.slots();
         for o in out {
             match o {
-                Out::Msg(m) => match m.to_frame() {
+                Out::Msg(msg) => match msg.to_frame() {
                     Ok(frame) => {
                         if let Err(e) = self.signal.send_frame(frame) {
                             tracing::debug!(error = %e, "cannot send transfer message");
@@ -90,7 +91,14 @@ impl UploadHub {
                     user,
                     path,
                     event,
-                } => self.events.upload(id, &user, &path, event),
+                } => {
+                    // A record that ends before it sends keeps no rate limit.
+                    if matches!(event, UploadEvent::Cancelled | UploadEvent::Expired) {
+                        self.flows.remove(id);
+                    }
+                    self.events.upload(id, &user, &path, event);
+                }
+                Out::Stop(id) => self.abort(id),
             }
         }
         self.publish_slots(slots, false);
@@ -120,12 +128,8 @@ impl UploadHub {
 
     /// Publish the current slot text unconditionally.
     pub(crate) fn publish_current(&self) {
-        let slots = self
-            .sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .slots();
-        self.publish_slots(slots, true);
+        let s = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish_slots(s.slots(), true);
     }
 
     /// `0x1FB8`: a downloader asks for one of our files.
@@ -208,33 +212,46 @@ impl UploadHub {
         v
     }
 
-    pub(crate) fn knows(&self, id: u64) -> bool {
-        self.sched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .knows(id)
-    }
-
     /// Cancel upload `id`: drop it from the queue or stop its connection. `false` when there is
     /// no such upload.
     pub(crate) fn cancel(&self, id: u64) -> bool {
         let now = Instant::now();
         match self.apply(|s, out| s.cancel_id(id, now, out)) {
             None => false,
-            Some(false) => {
-                self.flows.remove(id);
-                true
-            }
+            Some(false) => true,
             Some(true) => {
-                // `notify_one` keeps the permit, so a connection that has not started sending yet
-                // stops as soon as it does.
-                self.stop_for(id).notify_one();
+                self.abort(id);
                 true
             }
         }
     }
 
-    /// The stop switch of upload `id`, created on first use.
+    /// Limit the speed of upload `id`; `false` when there is no such upload. The scheduler is
+    /// locked so the upload cannot end (and drop its flow) between the check and the change.
+    pub(crate) fn set_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        let s = self.sched.lock().unwrap_or_else(PoisonError::into_inner);
+        if !s.knows(id) {
+            return false;
+        }
+        self.flows.set_rate(id, rate);
+        true
+    }
+
+    /// Stop the data connection of upload `id`. The switch exists from the claim to the end of
+    /// the connection, so a connection that has not started sending yet stops as soon as it
+    /// does (`notify_one` keeps the permit); one that has ended is not touched.
+    fn abort(&self, id: u64) {
+        if let Some(n) = self
+            .aborts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+        {
+            n.notify_one();
+        }
+    }
+
+    /// The stop switch of the claimed upload `id`.
     fn stop_for(&self, id: u64) -> Arc<Notify> {
         Arc::clone(
             self.aborts
@@ -265,10 +282,26 @@ impl UploadHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&claim.id);
-        self.flows.remove(claim.id);
         self.events.upload(claim.id, user, path, event);
         let now = Instant::now();
         self.apply(|s, out| s.release(claim.id, now, out));
+        // After the release: `set_rate` only acts on records of the scheduler, so nothing can
+        // create the flow again.
+        self.flows.remove(claim.id);
+    }
+
+    /// Claim the reserved slot of `user`/`path` and register its stop switch in the same step,
+    /// so a cancel that finds the record sending always finds the switch.
+    fn claim(&self, user: &UserName, path: &RawString) -> Option<Claim> {
+        let now = Instant::now();
+        self.apply(|s, _| {
+            let claim = s.claim(user, path, now)?;
+            self.aborts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(claim.id, Arc::default());
+            Some(claim)
+        })
     }
 
     /// A connection that started with `GET`: serve it (05-transfer §4.2). Any refusal is the
@@ -280,19 +313,20 @@ impl UploadHub {
         let (req, early) =
             match read_line_prefix(&mut stream, self.cfg.request_timeout, parse_get).await {
                 Ok(r) => r,
-                Err(LineError::Invalid) => {
-                    invalid_request(&mut stream).await;
-                    return;
-                }
                 Err(LineError::Io(e)) => {
                     tracing::debug!(error = %e, "GET: no request line");
+                    return;
+                }
+                // `Invalid`, and any failure a later version adds.
+                Err(_) => {
+                    invalid_request(&mut stream).await;
                     return;
                 }
             };
         // Range records that came in the same read as the line are the start of the record
         // stream (05-transfer §4.2).
         let mut stream = Prefixed::new(Bytes::from(early), stream);
-        let Some(claim) = self.apply(|s, _| s.claim(&req.name, &req.path)) else {
+        let Some(claim) = self.claim(&req.name, &req.path) else {
             tracing::debug!(user = %req.name, path = %req.path, "GET without a reserved slot");
             invalid_request(&mut stream).await;
             return;
@@ -327,7 +361,7 @@ impl UploadHub {
 
     /// `0x1FD6`: connect to the downloader and push the file (05-transfer §4.3).
     pub(crate) fn on_start_upload(self: &Arc<Self>, st: StartTransfer) {
-        let Some(claim) = self.apply(|s, _| s.claim(&st.user, &st.path)) else {
+        let Some(claim) = self.claim(&st.user, &st.path) else {
             tracing::debug!(user = %st.user, "start upload without a reserved slot");
             return;
         };
@@ -346,7 +380,7 @@ impl UploadHub {
             ));
         }
         let (file, size) = open_shared(&claim.file).await?;
-        let addr = SocketAddr::from((st.ip, st.port));
+        let addr = SocketAddrV4::new(st.ip, st.port);
         let mut stream =
             connect_and_greet(addr, self.cfg.connect_timeout, self.cfg.greeting_timeout).await?;
         let local = self

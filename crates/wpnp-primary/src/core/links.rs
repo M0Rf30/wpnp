@@ -30,6 +30,8 @@ pub(crate) struct Link {
     pub(crate) last_tx: Instant,
     /// Origins this link introduced that the node table did not know (hop > 0 frames).
     pub(crate) new_origins: WindowCounter,
+    /// Frames received in the current second.
+    pub(crate) rate: WindowCounter,
 }
 
 impl Link {
@@ -49,6 +51,8 @@ const KEEPALIVE_HOP: u8 = 8;
 const B_SPACING: std::time::Duration = std::time::Duration::from_secs(40);
 /// Window of the per-link budget of new origins.
 const NEW_ORIGIN_WINDOW: std::time::Duration = std::time::Duration::from_mins(1);
+/// Window of the per-link frame budget.
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 /// Probes in flight at the same time.
 const MAX_PROBES: usize = 3;
 
@@ -77,6 +81,7 @@ impl Core {
                 last_rx: now,
                 last_tx: now,
                 new_origins: WindowCounter::default(),
+                rate: WindowCounter::default(),
             },
         );
         Admission::Accept(id)
@@ -98,6 +103,7 @@ impl Core {
                 last_rx: now,
                 last_tx: now,
                 new_origins: WindowCounter::default(),
+                rate: WindowCounter::default(),
             },
         );
         self.tasks.spawn(net::connect_link(
@@ -313,6 +319,15 @@ impl Core {
             return;
         };
         link.last_rx = now;
+        // One peer must not make the node process and relay frames at line rate.
+        if !link.rate.allow(
+            now,
+            RATE_WINDOW,
+            u64::from(self.env.cfg.link_frames_per_second),
+        ) {
+            NodeMetrics::inc(&self.metrics().frames_dropped);
+            return;
+        }
         let (peer, queue) = (link.peer, link.queue.clone());
         let h = frame.header;
 
@@ -414,7 +429,7 @@ impl Core {
             }
             b'S' | b'T' | b'U' | b'V' => match frame.body() {
                 Ok(PBody::KeywordSearch(k)) => {
-                    if let Some(q) = keyword_query(&k) {
+                    if let Some(q) = keyword_query(&k, self.env.cfg.max_search_terms) {
                         self.on_remote_search(h.origin, h.udp_port, h.sequence, &q, now);
                     }
                 }

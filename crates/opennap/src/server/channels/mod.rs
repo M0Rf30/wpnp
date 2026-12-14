@@ -120,10 +120,7 @@ impl Core {
 
     pub fn valid_channel(&self, name: &str) -> bool {
         let b = name.as_bytes();
-        if b.len() < 2 || b.len() > self.cfg.max_channel_length + 1 && self.cfg.irc_channels {
-            return false;
-        }
-        if b.len() > self.cfg.max_channel_length {
+        if b.len() < 2 || b.len() > self.cfg.max_channel_length {
             return false;
         }
         if self.cfg.irc_channels && !(b[0] == b'#' || b[0] == b'&') {
@@ -498,6 +495,14 @@ impl Core {
         let op = a.id.is_some_and(|i| c.ops.contains(&i)) || a.level >= Level::Moderator;
         if !member && a.level < Level::Moderator {
             self.reply_notice(a, "You are not a member of that channel");
+            return;
+        }
+        // a muzzled user does not speak, and a topic is speech
+        let muzzled = a.id.is_some_and(|i| {
+            c.muzzled.contains(&i) || self.users.get(&i).is_some_and(|u| u.muzzled)
+        });
+        if muzzled {
+            self.reply_notice(a, "You are muzzled");
             return;
         }
         if c.modes & cmode::TOPIC != 0 && !op {

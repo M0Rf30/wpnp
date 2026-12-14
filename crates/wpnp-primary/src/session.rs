@@ -1,7 +1,8 @@
 //! Per-secondary bookkeeping that is independent of the network: rate limits and the recent
 //! search table (04-primary §8.2, §8.3, §10.2, §10.4).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -43,31 +44,95 @@ impl SearchLimiter {
     }
 }
 
-/// `{secondary's search id, relay sequence}` of the last 8 searches of a secondary.
+/// One entry of the recent-search table.
+#[derive(Debug)]
+struct RecentSearch {
+    search_id: u32,
+    sequence: u32,
+    created: Instant,
+    results: u32,
+}
+
+/// `{secondary's search id, relay sequence, creation time}` of the last 8 searches of a
+/// secondary, with the number of results each took in.
 #[derive(Debug, Default)]
 pub(crate) struct RecentSearches {
-    entries: VecDeque<(u32, u32)>,
+    entries: VecDeque<RecentSearch>,
 }
 
 impl RecentSearches {
-    pub(crate) fn add(&mut self, search_id: u32, sequence: u32) {
+    pub(crate) fn add(&mut self, search_id: u32, sequence: u32, now: Instant) {
         if self.entries.len() >= RECENT {
             self.entries.pop_front();
         }
-        self.entries.push_back((search_id, sequence));
+        self.entries.push_back(RecentSearch {
+            search_id,
+            sequence,
+            created: now,
+            results: 0,
+        });
     }
 
-    /// The secondary's search id for a relay sequence.
-    pub(crate) fn by_sequence(&self, sequence: u32) -> Option<u32> {
-        self.entries
-            .iter()
-            .find(|(_, s)| *s == sequence)
-            .map(|(id, _)| *id)
+    /// Whether `sequence` belongs to a search that is still known.
+    pub(crate) fn knows(&self, sequence: u32) -> bool {
+        self.entries.iter().any(|e| e.sequence == sequence)
+    }
+
+    /// Count one result for the search of relay `sequence` and return the secondary's search id;
+    /// `None` when there is no such search, it is older than `ttl` or already took `max` results.
+    pub(crate) fn take_result(
+        &mut self,
+        sequence: u32,
+        now: Instant,
+        ttl: Duration,
+        max: u32,
+    ) -> Option<u32> {
+        let e = self.entries.iter_mut().find(|e| e.sequence == sequence)?;
+        if e.results >= max || now.saturating_duration_since(e.created) >= ttl {
+            return None;
+        }
+        e.results += 1;
+        Some(e.search_id)
     }
 
     /// Forget a search (`0x1775`).
     pub(crate) fn remove(&mut self, search_id: u32) {
-        self.entries.retain(|(id, _)| *id != search_id);
+        self.entries.retain(|e| e.search_id != search_id);
+    }
+}
+
+/// Token bucket for the index messages of one secondary: it holds `burst` messages and gains
+/// `per_second` of them every second.
+#[derive(Debug)]
+pub(crate) struct IndexBucket {
+    /// Messages available, scaled by 1000 so a refill needs no floating point.
+    milli: u64,
+    last: Instant,
+}
+
+impl IndexBucket {
+    pub(crate) fn new(burst: u64, now: Instant) -> Self {
+        Self {
+            milli: burst.saturating_mul(1000),
+            last: now,
+        }
+    }
+
+    /// Take `n` messages; `false` (nothing taken) when the bucket holds fewer.
+    pub(crate) fn take(&mut self, n: u64, now: Instant, per_second: u64, burst: u64) -> bool {
+        let elapsed =
+            u64::try_from(now.saturating_duration_since(self.last).as_millis()).unwrap_or(u64::MAX);
+        self.last = now;
+        self.milli = self
+            .milli
+            .saturating_add(elapsed.saturating_mul(per_second))
+            .min(burst.saturating_mul(1000));
+        let cost = n.saturating_mul(1000);
+        if self.milli < cost {
+            return false;
+        }
+        self.milli -= cost;
+        true
     }
 }
 
@@ -124,6 +189,12 @@ impl WindowCounter {
         true
     }
 
+    /// Whether the counter's window is still running (a counter that is not can be forgotten).
+    pub(crate) fn active(&self, now: Instant, window: Duration) -> bool {
+        self.start
+            .is_some_and(|s| now.saturating_duration_since(s) < window)
+    }
+
     /// Events counted in the current window.
     pub(crate) fn used(&mut self, now: Instant, window: Duration) -> u64 {
         self.roll(now, window);
@@ -134,6 +205,26 @@ impl WindowCounter {
     pub(crate) fn add(&mut self, n: u64) {
         self.count = self.count.saturating_add(n);
     }
+}
+
+/// Count one event from `ip` in a per-address table of at most `cap` counters; `false` when `ip`
+/// already had `max` events in the window. A full table first forgets the counters whose window
+/// ended; if it is still full the event is let through uncounted, so the table stays bounded.
+pub(crate) fn allow_from(
+    table: &mut HashMap<Ipv4Addr, WindowCounter>,
+    ip: Ipv4Addr,
+    now: Instant,
+    window: Duration,
+    max: u64,
+    cap: usize,
+) -> bool {
+    if !table.contains_key(&ip) && table.len() >= cap {
+        table.retain(|_, c| c.active(now, window));
+        if table.len() >= cap {
+            return true;
+        }
+    }
+    table.entry(ip).or_default().allow(now, window, max)
 }
 
 #[cfg(test)]
@@ -175,15 +266,70 @@ mod tests {
     }
 
     #[test]
+    fn per_address_counters_are_independent_and_bounded() {
+        let base = Instant::now();
+        let w = Duration::from_secs(1);
+        let (a, b) = (Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2));
+        let mut table = HashMap::new();
+        assert!(allow_from(&mut table, a, base, w, 1, 2));
+        assert!(
+            !allow_from(&mut table, a, base, w, 1, 2),
+            "a is over its limit"
+        );
+        assert!(allow_from(&mut table, b, base, w, 1, 2), "b has its own");
+        let c = Ipv4Addr::new(3, 3, 3, 3);
+        assert!(
+            allow_from(&mut table, c, base, w, 1, 2),
+            "full table: uncounted"
+        );
+        assert_eq!(table.len(), 2);
+        assert!(
+            allow_from(&mut table, c, t(base, 2), w, 1, 2),
+            "expired counters make room"
+        );
+        assert!(!allow_from(&mut table, c, t(base, 2), w, 1, 2));
+    }
+
+    #[test]
     fn recent_table_keeps_eight() {
+        let (base, ttl) = (Instant::now(), Duration::from_secs(600));
         let mut r = RecentSearches::default();
         for i in 0..10 {
-            r.add(i, 1000 + i);
+            r.add(i, 1000 + i, base);
         }
-        assert_eq!(r.by_sequence(1000), None);
-        assert_eq!(r.by_sequence(1009), Some(9));
+        assert!(!r.knows(1000));
+        assert_eq!(r.take_result(1009, base, ttl, 5), Some(9));
         r.remove(9);
-        assert_eq!(r.by_sequence(1009), None);
+        assert!(!r.knows(1009));
+    }
+
+    #[test]
+    fn a_search_takes_a_bounded_number_of_results_for_a_bounded_time() {
+        let (base, ttl) = (Instant::now(), Duration::from_secs(600));
+        let mut r = RecentSearches::default();
+        r.add(7, 1000, base);
+        for _ in 0..3 {
+            assert_eq!(r.take_result(1000, base, ttl, 3), Some(7));
+        }
+        assert_eq!(r.take_result(1000, base, ttl, 3), None, "over the cap");
+        r.add(8, 2000, base);
+        assert_eq!(r.take_result(2000, t(base, 599), ttl, 3), Some(8));
+        assert_eq!(r.take_result(2000, t(base, 600), ttl, 3), None, "expired");
+    }
+
+    #[test]
+    fn index_bucket_allows_a_burst_then_the_rate() {
+        let base = Instant::now();
+        let mut b = IndexBucket::new(100, base);
+        assert!(b.take(100, base, 10, 100), "the burst");
+        assert!(!b.take(1, base, 10, 100), "empty");
+        assert!(b.take(10, t(base, 1), 10, 100), "ten per second refill");
+        assert!(!b.take(1, t(base, 1), 10, 100));
+        assert!(
+            b.take(100, t(base, 1000), 10, 100),
+            "refill is capped at the burst"
+        );
+        assert!(!b.take(1, t(base, 1000), 10, 100));
     }
 
     #[test]

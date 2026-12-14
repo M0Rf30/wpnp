@@ -1602,3 +1602,14 @@ fn the_codec_survives_random_streams_in_random_chunks() {
         assert!(buf.len() <= 2048 + HEADER_LEN + 64);
     }
 }
+
+#[test]
+fn unquoted_free_text_with_inner_quotes_survives_decoding() {
+    use opennap::proto::ServerMsg;
+    for (ty, payload) in [
+        (ty::CHANNEL_EMOTE, &b"#c nick waves \"hi\" bye"[..]),
+        (ty::DIRECT_BROWSE_ERROR, &b"nick User \"x\" is offline"[..]),
+    ] {
+        ServerMsg::decode(ty, payload).expect("decodes");
+    }
+}

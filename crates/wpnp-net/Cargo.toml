@@ -14,6 +14,11 @@ homepage.workspace = true
 authors.workspace = true
 include = ["src/**", "examples/**", "tests/**", "data/**", "README.md", "LICENSE-*"]
 
+[features]
+# `HandshakeOptions::local_block`, to fix a side's key block for test vectors. A fixed block makes
+# the session keys predictable: never enable it in a real client or server.
+test-vectors = []
+
 [dependencies]
 wpnp-cipher.workspace = true
 wpnp-proto = { workspace = true, features = ["codec"] }
@@ -27,6 +32,7 @@ tracing.workspace = true
 socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]
+wpnp-net = { path = ".", features = ["test-vectors"] }
 hex.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "macros"] }

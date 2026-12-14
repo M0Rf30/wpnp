@@ -50,7 +50,7 @@ async fn legacy_client_gets_legacy_frames() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut c = conn::connect(a, HandshakePair::Chat, &HandshakeOptions::default())
+    let mut c = conn::connect(a, HandshakePair::Chat, HandshakeOptions::default())
         .await
         .unwrap()
         .into_session()
@@ -145,7 +145,7 @@ async fn shared_listener_hand_off() {
     let h = host.clone();
     let server = tokio::spawn(async move {
         // What a primary node's port-sharing listener does for a 0x57 block.
-        match classify(b, &ClassifyOptions::default()).await.unwrap() {
+        match classify(b, ClassifyOptions::default()).await.unwrap() {
             Incoming::KeyBlock {
                 stream, block, id, ..
             } => {
@@ -216,7 +216,7 @@ async fn channel_list_query_and_rate_limit() {
         let mut c = conn::accept(
             theirs,
             &[HandshakePair::Secondary],
-            &HandshakeOptions::default(),
+            HandshakeOptions::default(),
         )
         .await
         .unwrap();
@@ -381,7 +381,7 @@ async fn raw_0x1450_lines_are_chat_actions_and_commands() {
     let (a, b) = duplex(16 * 1024);
     let h = host.clone();
     tokio::spawn(async move { h.serve(b, PEER).await });
-    let mut c = conn::connect(a, HandshakePair::Chat, &HandshakeOptions::default())
+    let mut c = conn::connect(a, HandshakePair::Chat, HandshakeOptions::default())
         .await
         .unwrap()
         .into_session()

@@ -98,7 +98,7 @@ async fn live_capture_connector_handshake() {
     let outcome = connect(
         ours,
         HandshakePair::Secondary,
-        &opts_with(Some(connector_block)),
+        opts_with(Some(connector_block)),
     )
     .await
     .expect("handshake");
@@ -154,7 +154,7 @@ async fn live_capture_acceptor_handshake() {
     let mut conn = accept(
         ours,
         &[HandshakePair::Secondary],
-        &opts_with(Some(acceptor_block)),
+        opts_with(Some(acceptor_block)),
     )
     .await
     .expect("accept");
@@ -184,11 +184,11 @@ async fn round_trip_every_pair() {
     ] {
         let (a, b) = duplex(1 << 16);
         let server = tokio::spawn(async move {
-            accept(b, &[pair], &HandshakeOptions::default())
+            accept(b, &[pair], HandshakeOptions::default())
                 .await
                 .expect("accept")
         });
-        let client = connect(a, pair, &HandshakeOptions::default())
+        let client = connect(a, pair, HandshakeOptions::default())
             .await
             .expect("connect")
             .into_session()
@@ -232,7 +232,7 @@ async fn acceptor_rejects_unserved_ids_and_garbage() {
     // 0x57 connector against an acceptor that serves only 0x52.
     let (a, mut wire) = duplex(4096);
     let task = tokio::spawn(async move {
-        accept(a, &[HandshakePair::Secondary], &HandshakeOptions::default())
+        accept(a, &[HandshakePair::Secondary], HandshakeOptions::default())
             .await
             .err()
     });
@@ -253,7 +253,7 @@ async fn acceptor_rejects_unserved_ids_and_garbage() {
         .expect("a malformed block");
     let (a, mut wire) = duplex(4096);
     let task = tokio::spawn(async move {
-        accept(a, &[HandshakePair::Secondary], &HandshakeOptions::default())
+        accept(a, &[HandshakePair::Secondary], HandshakeOptions::default())
             .await
             .err()
     });
@@ -269,7 +269,7 @@ async fn acceptor_rejects_unserved_ids_and_garbage() {
 async fn connector_rejects_bad_greeting_and_wrong_answer() {
     let (a, mut wire) = duplex(4096);
     wire.write_all(b"x").await.expect("digit");
-    let err = connect(a, HandshakePair::Secondary, &HandshakeOptions::default())
+    let err = connect(a, HandshakePair::Secondary, HandshakeOptions::default())
         .await
         .expect_err("bad greeting");
     assert!(matches!(err, Error::BadGreeting(b'x')));
@@ -280,7 +280,7 @@ async fn connector_rejects_bad_greeting_and_wrong_answer() {
     wire.write_all(&conn::random_block(0x58).0)
         .await
         .expect("block");
-    let err = connect(a, HandshakePair::Secondary, &HandshakeOptions::default())
+    let err = connect(a, HandshakePair::Secondary, HandshakeOptions::default())
         .await
         .expect_err("wrong id");
     assert!(matches!(err, Error::UnexpectedBlockId(0x58)));
@@ -294,7 +294,7 @@ async fn cache_mode_answer_is_reported_with_the_stream() {
         .await
         .expect("block");
     wire.write_all(b"trailing").await.expect("rest");
-    let outcome = connect(a, HandshakePair::Secondary, &HandshakeOptions::default())
+    let outcome = connect(a, HandshakePair::Secondary, HandshakeOptions::default())
         .await
         .expect("handshake");
     let ConnectOutcome::Cache(mut stream) = outcome else {
@@ -310,7 +310,7 @@ async fn cache_mode_answer_is_reported_with_the_stream() {
     wire.write_all(&conn::random_block(0x54).0)
         .await
         .expect("block");
-    let err = connect(a, HandshakePair::Primary, &HandshakeOptions::default())
+    let err = connect(a, HandshakePair::Primary, HandshakeOptions::default())
         .await
         .expect_err("not allowed");
     assert!(matches!(err, Error::UnexpectedBlockId(0x54)));
@@ -320,7 +320,7 @@ async fn cache_mode_answer_is_reported_with_the_stream() {
 async fn silent_acceptor_times_out_after_eight_seconds() {
     let (a, _wire) = duplex(4096);
     let start = tokio::time::Instant::now();
-    let err = connect(a, HandshakePair::Secondary, &HandshakeOptions::default())
+    let err = connect(a, HandshakePair::Secondary, HandshakeOptions::default())
         .await
         .expect_err("timeout");
     assert!(matches!(err, Error::Timeout(_)));
@@ -336,7 +336,7 @@ async fn accept_block_continues_after_a_classifier() {
             a,
             block,
             &[HandshakePair::Primary],
-            &HandshakeOptions::default(),
+            HandshakeOptions::default(),
         )
         .await
         .expect("accept")

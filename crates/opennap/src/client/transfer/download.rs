@@ -121,9 +121,9 @@ pub(super) async fn download_inner(
         }
     };
     if have > size {
-        let _ = tokio::fs::remove_file(&part).await;
+        set_aside(&part).await;
         return Err(Error::Transfer(
-            "the partial file is larger than the file; it was removed".into(),
+            "the partial file is larger than the file; it was renamed to .bad".into(),
         ));
     }
     let _ = progress.send(NapProgress {
@@ -132,6 +132,7 @@ pub(super) async fn download_inner(
     });
     let generation = sh.generation();
     sh.send(ClientMsg::DownloadBegin);
+    let end_guard = DownloadEndGuard { sh, generation };
     sh.emit(NapEvent::Transfer(NapTransferEvent::DownloadStarted {
         id,
         nick: req.nick.clone(),
@@ -140,7 +141,7 @@ pub(super) async fn download_inner(
         offset: have,
     }));
     let r = receive(&mut conn, &part, offset, have, size, idle, progress, flow).await;
-    sh.send_in(generation, ClientMsg::DownloadEnd);
+    drop(end_guard);
     r?;
     let _ = tokio::fs::remove_file(&req.dest).await;
     tokio::fs::rename(&part, &req.dest).await?;
@@ -149,6 +150,27 @@ pub(super) async fn download_inner(
         size,
         resumed_from: have,
     })
+}
+
+/// Sends `DownloadEnd` when dropped, so a download cancelled mid-transfer still balances the
+/// `DownloadBegin`.
+struct DownloadEndGuard<'a> {
+    sh: &'a Data,
+    generation: u64,
+}
+
+impl Drop for DownloadEndGuard<'_> {
+    fn drop(&mut self) {
+        self.sh.send_in(self.generation, ClientMsg::DownloadEnd);
+    }
+}
+
+/// Move a part file that does not match the uploader's file aside instead of deleting it: the
+/// peer is not authenticated, so one bad answer must not destroy a large partial download.
+async fn set_aside(part: &std::path::Path) {
+    let mut bad = part.as_os_str().to_owned();
+    bad.push(".bad");
+    let _ = tokio::fs::rename(part, bad).await;
 }
 
 /// Turn a part file that already holds the whole file into the result.
@@ -212,9 +234,10 @@ pub(super) async fn receive(
             .map_err(|_| timed_out("data"))??;
         if old != new {
             drop(out);
-            let _ = tokio::fs::remove_file(part).await;
+            set_aside(part).await;
             return Err(Error::Transfer(
-                "the data differs from the partial file; the partial file was removed".into(),
+                "the data differs from the partial file; the partial file was renamed to .bad"
+                    .into(),
             ));
         }
     }
@@ -311,10 +334,15 @@ pub(super) async fn write_list(sh: &Data, conn: &mut Conn) -> Result<()> {
         out.push(b'\n');
     }
     out.push(b'\n');
-    conn.write_all(&out).await?;
-    conn.flush().await?;
-    let _ = conn.shutdown().await;
-    Ok(())
+    let idle = sh.cfg.data_idle_timeout;
+    tokio::time::timeout(idle, async {
+        conn.write_all(&out).await?;
+        conn.flush().await?;
+        let _ = conn.shutdown().await;
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| timed_out("share list"))?
 }
 
 pub(super) async fn serve_list(sh: &Arc<Data>, mut conn: Conn) -> Result<()> {
@@ -327,10 +355,15 @@ pub(super) async fn serve_list(sh: &Arc<Data>, mut conn: Conn) -> Result<()> {
 /// The browser asked the server to let it browse us (`640`) and we are firewalled: connect to
 /// its data port and push the list.
 pub(crate) fn push_list(sh: &Arc<Data>, ip: std::net::Ipv4Addr, port: u16) {
+    let Ok(slot) = Arc::clone(&sh.push_slots).try_acquire_owned() else {
+        tracing::debug!("too many share list pushes; ignoring the request");
+        return;
+    };
     let sh = Arc::clone(sh);
     tokio::spawn(async move {
+        let _slot = slot;
         let limit = sh.cfg.data_connect_timeout;
-        let r: Result<()> = async {
+        let r = async {
             let stream = dial(SocketAddr::new(IpAddr::V4(ip), port), limit).await?;
             let mut conn = BufReader::new(stream);
             let mut hello = b"SENDLIST ".to_vec();
@@ -338,8 +371,11 @@ pub(crate) fn push_list(sh: &Arc<Data>, ip: std::net::Ipv4Addr, port: u16) {
             hello.push(b'\n');
             conn.write_all(&hello).await?;
             write_list(&sh, &mut conn).await
-        }
-        .await;
+        };
+        let r: Result<()> = tokio::select! {
+            r = r => r,
+            () = sh.token.cancelled() => Err(Error::Closed),
+        };
         if let Err(e) = r {
             tracing::debug!("pushing the share list failed: {e}");
         }
@@ -369,6 +405,7 @@ pub(crate) async fn read_list_into(
     mut conn: Conn,
     expected_nick: NapText,
     max: usize,
+    max_bytes: usize,
     idle: Duration,
     mut sink: impl FnMut(NapShareFile),
 ) -> Result<NapText> {
@@ -380,16 +417,18 @@ pub(crate) async fn read_list_into(
         NapText::copy(trim_end(&line))
     };
     let mut count = 0;
+    let mut bytes = 0usize;
     loop {
         let n = read_list_line(&mut conn, &mut line, idle).await?;
         let l = trim_end(&line);
         if n == 0 || l.is_empty() {
             break;
         }
+        bytes = bytes.saturating_add(n);
         if let Ok(f) = NapShareFile::parse_list_line(l) {
             sink(f);
             count += 1;
-            if count >= max {
+            if count >= max || bytes >= max_bytes {
                 break;
             }
         }
@@ -402,10 +441,11 @@ pub(crate) async fn read_list(
     conn: Conn,
     expected_nick: NapText,
     max: usize,
+    max_bytes: usize,
     idle: Duration,
 ) -> Result<Browse> {
     let mut files: Vec<NapShareFile> = Vec::new();
-    let nick = read_list_into(conn, expected_nick, max, idle, |f| files.push(f)).await?;
+    let nick = read_list_into(conn, expected_nick, max, max_bytes, idle, |f| files.push(f)).await?;
     Ok(Browse {
         nick,
         files,

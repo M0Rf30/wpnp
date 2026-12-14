@@ -160,6 +160,8 @@ pub(crate) struct Core {
     pub(crate) links: HashMap<LinkId, links::Link>,
     pub(crate) probes_out: HashMap<Ipv4Addr, udp::OutProbe>,
     pub(crate) probes_in: HashMap<SocketAddrV4, udp::InProbe>,
+    /// Datagrams received from each address in the current second.
+    pub(crate) udp_rate: HashMap<Ipv4Addr, WindowCounter>,
     pub(crate) tried: HashMap<Ipv4Addr, Instant>,
     pub(crate) last_attempt: Option<Instant>,
     pub(crate) last_b: Option<Instant>,
@@ -181,11 +183,14 @@ pub(crate) struct Core {
     pub(crate) results_seen: HashMap<(Ipv4Addr, u32), (u32, Instant)>,
     pub(crate) tx_out: HashMap<(Ipv4Addr, Token), txn::TxOut>,
     pub(crate) tx_in: HashMap<(u8, SocketAddrV4, Token), txn::TxIn>,
+    /// Packed browse listings of local users by session and index version, shared by the
+    /// responder records that use them.
+    pub(crate) browse_cache: HashMap<SessionId, (u64, Arc<Vec<Bytes>>)>,
     pub(crate) whois_out: HashMap<Token, txn::WhoisOut>,
     pub(crate) pm_waiting: HashMap<[u8; 12], txn::PmWaiting>,
     pub(crate) m_out: HashMap<(Ipv4Addr, Token), transfer::MOut>,
     pub(crate) m_in: HashMap<(SocketAddrV4, Token), transfer::MIn>,
-    pub(crate) channel_tokens: VecDeque<(u32, Instant)>,
+    pub(crate) channel_tokens: VecDeque<chat::ChannelQuery>,
     pub(crate) last_channel_query: Option<Instant>,
     /// When a channel announcement last went to each origin.
     pub(crate) announced: HashMap<Ipv4Addr, Instant>,
@@ -193,6 +198,11 @@ pub(crate) struct Core {
     pub(crate) remote_searches: WindowCounter,
     /// Index entries examined in the current second.
     pub(crate) scanned: WindowCounter,
+    /// Result datagrams sent to each origin of a search in the current second.
+    pub(crate) result_rate: HashMap<Ipv4Addr, WindowCounter>,
+    /// Where the next search starts among the sessions, so that a search cut off by its budget
+    /// does not always leave the same sessions unsearched.
+    pub(crate) search_rotor: usize,
     /// Bytes of all session indexes, and per source address.
     pub(crate) index_total: usize,
     pub(crate) index_by_ip: HashMap<Ipv4Addr, usize>,
@@ -238,6 +248,7 @@ impl Core {
             links: HashMap::new(),
             probes_out: HashMap::new(),
             probes_in: HashMap::new(),
+            udp_rate: HashMap::new(),
             tried: HashMap::new(),
             last_attempt: None,
             last_b: None,
@@ -247,6 +258,7 @@ impl Core {
             results_seen: HashMap::new(),
             tx_out: HashMap::new(),
             tx_in: HashMap::new(),
+            browse_cache: HashMap::new(),
             whois_out: HashMap::new(),
             pm_waiting: HashMap::new(),
             m_out: HashMap::new(),
@@ -256,6 +268,8 @@ impl Core {
             announced: HashMap::new(),
             remote_searches: WindowCounter::default(),
             scanned: WindowCounter::default(),
+            result_rate: HashMap::new(),
+            search_rotor: 0,
             index_total: 0,
             index_by_ip: HashMap::new(),
         }

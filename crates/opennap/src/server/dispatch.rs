@@ -3,9 +3,10 @@
 use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 use super::actor::Actor;
-use super::core::{Core, mode};
+use super::core::{Core, after, mode};
 use super::{LinkId, UserId};
 use crate::proto::{Args, Level, NapFrame, ty};
 
@@ -49,7 +50,7 @@ impl Core {
             c.flood_count += 1;
             if c.flood_count >= flood.0 {
                 // the reference server stops reading from the client until the window ends
-                c.flood_pause = Some(c.flood_start + flood.1);
+                c.flood_pause = Some(after(c.flood_start, flood.1));
                 let ip = c.peer;
                 let nick = self.nick_of(id);
                 self.mod_notice(mode::FLOOD, &format!("Flooding from {nick}!{ip}"), false);
@@ -128,11 +129,12 @@ impl Core {
     /// The password that command `f` of `id` needs hashed before the lock is taken: `701`
     /// (own password), `753` and `10200` (for an admin). `None` when the command does not
     /// hash, is not allowed or does not parse; the handler then answers without hashing.
-    pub fn password_to_hash(&self, id: UserId, f: &NapFrame) -> Option<Vec<u8>> {
+    pub fn password_to_hash(&self, id: UserId, f: &NapFrame) -> Option<Zeroizing<Vec<u8>>> {
         match f.ty {
             ty::CHANGE_PASSWORD => {
                 let u = self.users.get(&id)?;
-                (u.is_local() && self.store.get(&u.nick).is_some()).then(|| f.payload.to_vec())
+                (u.is_local() && self.store.get(&u.nick).is_some())
+                    .then(|| Zeroizing::new(f.payload.to_vec()))
             }
             ty::SET_PASSWORD | ty::REGISTER => {
                 if self.level_of(id) < Level::Admin {
@@ -140,7 +142,7 @@ impl Core {
                 }
                 let mut args = Args::new(&f.payload);
                 args.word()?;
-                args.word().map(<[u8]>::to_vec)
+                args.word().map(|w| Zeroizing::new(w.to_vec()))
             }
             _ => None,
         }
@@ -230,8 +232,8 @@ impl Core {
 }
 
 impl Core {
-    /// Once-a-second housekeeping. Returns a deferred store write to run off the lock.
-    pub fn tick(&mut self) -> Option<super::store::Persist> {
+    /// Once-a-second housekeeping.
+    pub fn tick(&mut self) {
         use crate::proto::{Out, ty};
 
         let now = Instant::now();
@@ -271,14 +273,23 @@ impl Core {
         if now.duration_since(self.last_expire) >= std::time::Duration::from_secs(3600) {
             self.last_expire = now;
             if self.cfg.nick_expire_days > 0 {
-                let before =
-                    super::core::unix_now().saturating_sub(self.cfg.nick_expire_days * 86400);
+                let before = super::core::unix_now()
+                    .saturating_sub(self.cfg.nick_expire_days.saturating_mul(86400));
                 self.store.expire(before);
             }
         }
         let keep = std::time::Duration::from_secs(600);
         self.ips.retain(|_, s| {
+            // failed attempts count for a minute only (see `login_precheck`)
+            while s
+                .bad_logins
+                .front()
+                .is_some_and(|b| now.duration_since(*b).as_secs() >= 60)
+            {
+                s.bad_logins.pop_front();
+            }
             s.conns > 0
+                || s.hashing > 0
                 || !s.bad_logins.is_empty()
                 || s.last_login.is_some_and(|t| now.duration_since(t) < keep)
                 || s.last_register
@@ -286,6 +297,5 @@ impl Core {
         });
         self.expire_pending(now);
         self.flush_doomed();
-        self.store.take_dirty()
     }
 }

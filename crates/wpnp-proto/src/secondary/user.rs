@@ -2,6 +2,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 
+use super::check_peer_user;
 use crate::Payload;
 use crate::error::Result;
 use crate::types::{LineType, PeerId, QueueStatus, RawString, UserName};
@@ -21,11 +22,13 @@ impl Payload for Whois {
         let mut r = Reader::new("Whois", payload);
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
+        check_peer_user("Whois", &peer, &user)?;
         // Trailing bytes are ignored (03-secondary §3).
         Ok(Self { peer, user })
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
+        check_peer_user("Whois", &self.peer, &self.user)?;
         put_cstr(dst, &self.peer.0);
         put_cstr(dst, &self.user.0);
         Ok(())
@@ -129,10 +132,12 @@ impl Payload for SendPm {
         let peer = PeerId(r.cstr("peer ID")?);
         let user = UserName(r.cstr("user name")?);
         let text = r.cstr("text")?;
+        check_peer_user("SendPm", &peer, &user)?;
         Ok(Self { peer, user, text })
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
+        check_peer_user("SendPm", &self.peer, &self.user)?;
         put_cstr(dst, &self.peer.0);
         put_cstr(dst, &self.user.0);
         put_cstr(dst, &self.text);
@@ -210,6 +215,7 @@ impl Payload for PmAck {
         let user = UserName(r.cstr("user name")?);
         let message_id = r.array("message ID")?;
         let status = r.cstr("status")?;
+        check_peer_user("PmAck", &peer, &user)?;
         Ok(Self {
             peer,
             user,
@@ -219,6 +225,7 @@ impl Payload for PmAck {
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
+        check_peer_user("PmAck", &self.peer, &self.user)?;
         put_cstr(dst, &self.peer.0);
         put_cstr(dst, &self.user.0);
         dst.put_slice(&self.message_id);

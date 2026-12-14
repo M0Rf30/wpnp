@@ -42,7 +42,12 @@ pub(super) async fn read_request(
     mut buf: Vec<u8>,
     limit: Duration,
 ) -> Result<Option<(NapText, NapText, u64)>> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
+        let limit = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if limit.is_zero() {
+            return Err(timed_out("request line"));
+        }
         if buf.len() > MAX_REQUEST {
             return Ok(None);
         }
@@ -89,7 +94,13 @@ pub(crate) async fn dial(addr: SocketAddr, limit: Duration) -> std::io::Result<T
             format!("not a usable peer address: {addr}"),
         ));
     }
-    connect_greeted(addr, limit, limit).await
+    let IpAddr::V4(ip) = addr.ip() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not an IPv4 peer address: {addr}"),
+        ));
+    };
+    connect_greeted(std::net::SocketAddrV4::new(ip, addr.port()), limit, limit).await
 }
 
 pub(crate) async fn accept_loop(sh: Arc<Data>, listener: TcpListener) {
@@ -169,7 +180,10 @@ pub(super) async fn serve_get(sh: &Arc<Data>, mut conn: Conn) -> Result<()> {
         conn.consume(more.len());
         first.extend_from_slice(&more);
     }
-    if first.starts_with(b"LIST") && first.get(4) != Some(&b' ') {
+    if first
+        .strip_prefix(b"LIST")
+        .is_some_and(|rest| rest.iter().all(|b| matches!(b, b'\r' | b'\n' | 0 | b' ')))
+    {
         if !sh.transfers.take_list_grant() {
             return Ok(());
         }
@@ -195,10 +209,14 @@ pub(super) async fn serve_send(sh: &Arc<Data>, mut conn: Conn) -> Result<()> {
     if first.starts_with(b"LIST ") && first.get(5) != Some(&b'"') {
         conn.consume(5);
         let mut line = Vec::new();
-        (&mut conn)
-            .take(MAX_REQUEST as u64)
-            .read_until(b'\n', &mut line)
-            .await?;
+        tokio::time::timeout(
+            limit,
+            (&mut conn)
+                .take(MAX_REQUEST as u64)
+                .read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| timed_out("request line"))??;
         let nick = trim_end(&line).to_vec();
         if let Some(tx) = sh.transfers.take_list(&nick) {
             let _ = tx.send(conn);

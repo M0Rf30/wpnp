@@ -1,3 +1,5 @@
+# CI checks two lockfiles: the workspace's and `fuzz/Cargo.lock`
+# (`cargo deny --manifest-path fuzz/Cargo.toml check`).
 [graph]
 all-features = true
 
@@ -18,6 +20,11 @@ allow = [
     "Zlib",
     "CC0-1.0",
 ]
+# Unpublished crates (the fuzz targets) need no license of their own.
+private = { ignore = true }
+# libfuzzer-sys bundles LLVM's libFuzzer. It appears only in `fuzz/Cargo.lock`, so the check of
+# the workspace lockfile reports this exception as unused.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [bans]
 multiple-versions = "warn"

@@ -2,6 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 use tracing::{debug, trace};
 use wpnp_cipher::udp_token_valid;
@@ -19,6 +20,7 @@ use wpnp_proto::udp::{SeedAnswer, SeedQuery, SeedUpload, Token, UdpMessage};
 use super::Core;
 use crate::events::{NodeEvent, NodeMetrics, SeedKind};
 use crate::index::MAX_RESULTS;
+use crate::session::allow_from;
 use crate::table::{Filter, Touch};
 
 /// Smallest seed-query divisor a seed may set (04-primary §7.5).
@@ -36,6 +38,11 @@ fn next_divisor(current: u32, reply: u32) -> u32 {
 
 /// Responder records kept at most (04-primary §7.2).
 const MAX_PENDING: usize = 4091;
+/// Responder records kept for one address (its source ports share them).
+const MAX_PENDING_PER_IP: usize = 8;
+/// Window of the per-address datagram budget, and the addresses it tracks at most.
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+const MAX_RATE_ADDRESSES: usize = 8192;
 
 /// Initiator side of a link handshake with one node.
 pub(crate) struct OutProbe {
@@ -61,6 +68,18 @@ impl Core {
     pub(super) fn on_udp(&mut self, from: SocketAddrV4, data: &[u8], now: Instant) {
         if self.blocked(*from.ip()) {
             trace!(%from, "datagram from a blocklisted address");
+            return;
+        }
+        let per_second = u64::from(self.env.cfg.udp_datagrams_per_ip_per_second);
+        if !allow_from(
+            &mut self.udp_rate,
+            *from.ip(),
+            now,
+            RATE_WINDOW,
+            per_second,
+            MAX_RATE_ADDRESSES,
+        ) {
+            NodeMetrics::inc(&self.metrics().frames_dropped);
             return;
         }
         let Ok(msg) = UdpMessage::decode(data) else {
@@ -297,8 +316,15 @@ impl Core {
         let tok2 = match self.probes_in.get(&from) {
             Some(p) if p.tok1 == a.token => p.tok2,
             _ => {
-                if self.probes_in.len() >= MAX_PENDING && !self.probes_in.contains_key(&from) {
-                    return;
+                if !self.probes_in.contains_key(&from) {
+                    let from_ip = self
+                        .probes_in
+                        .keys()
+                        .filter(|k| k.ip() == from.ip())
+                        .count();
+                    if self.probes_in.len() >= MAX_PENDING || from_ip >= MAX_PENDING_PER_IP {
+                        return;
+                    }
                 }
                 let tok2 = Self::new_token();
                 self.probes_in.insert(
@@ -395,6 +421,8 @@ impl Core {
         });
         self.probes_in
             .retain(|_, p| now.saturating_duration_since(p.created) < t.pending_record);
+        self.udp_rate.retain(|_, c| c.active(now, RATE_WINDOW));
+        self.result_rate.retain(|_, c| c.active(now, RATE_WINDOW));
         let keep = t.retry_node * 2;
         self.tried
             .retain(|_, t0| now.saturating_duration_since(*t0) < keep);
@@ -408,13 +436,9 @@ impl Core {
             debug!(%from, "result from an unknown node");
             return;
         }
-        let Some((session, search_id)) = self
-            .sessions
-            .iter()
-            .find_map(|(id, s)| s.recent.by_sequence(r.search_id).map(|x| (*id, x)))
-        else {
+        if !self.sessions.values().any(|s| s.recent.knows(r.search_id)) {
             return;
-        };
+        }
         let seen = self
             .results_seen
             .entry((*from.ip(), r.search_id))
@@ -423,13 +447,36 @@ impl Core {
             return;
         }
         seen.0 += 1;
+        let (ttl, max) = (
+            self.env.cfg.timers.search_ttl,
+            self.env.cfg.max_results_per_search,
+        );
+        let Some((session, search_id)) = self.sessions.iter_mut().find_map(|(id, s)| {
+            s.recent
+                .take_result(r.search_id, now, ttl, max)
+                .map(|x| (*id, x))
+        }) else {
+            return;
+        };
         let payload = to_search_result(raw, search_id, from);
-        if self.send_frame(session, Frame::new(SEARCH_RESULT, payload)) {
-            NodeMetrics::inc(&self.metrics().results_delivered);
-            self.emit(NodeEvent::ResultDelivered {
-                secondary: self.session_name(session),
-                search_id,
-            });
+        // Results are lossy: a secondary whose queue is full misses some, it is not
+        // disconnected for them (nodes other than the searcher choose how many arrive).
+        let Some(s) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        match s.out.try_send(Frame::new(SEARCH_RESULT, payload)) {
+            Ok(()) => {
+                s.last_tx = now;
+                NodeMetrics::inc(&self.metrics().results_delivered);
+                self.emit(NodeEvent::ResultDelivered {
+                    secondary: self.session_name(session),
+                    search_id,
+                });
+            }
+            Err(TrySendError::Full(_)) => {
+                NodeMetrics::inc(&self.metrics().frames_dropped);
+            }
+            Err(TrySendError::Closed(_)) => self.drop_session(session),
         }
     }
 

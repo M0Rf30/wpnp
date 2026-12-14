@@ -761,7 +761,7 @@ async fn link_to_a_silent_peer_stays_up() {
     let ConnectOutcome::Session(c) = conn::connect_tcp(
         n.tcp_addr(),
         HandshakePair::Primary,
-        &HandshakeOptions::default(),
+        HandshakeOptions::default(),
     )
     .await
     .unwrap() else {
@@ -1086,4 +1086,128 @@ async fn malformed_rename_queued_keeps_the_session() {
 #[test]
 fn seed_divisor_starts_at_36000() {
     assert_eq!(NodeConfig::default().seed_divisor, 36_000);
+}
+
+/// A length rule of 03-secondary §9.1 broken after login (here a peer ID of 70 bytes in a whois)
+/// closes the connection, while a plainly malformed payload is only dropped (see
+/// `malformed_rename_queued_keeps_the_session`).
+#[tokio::test]
+async fn a_length_violation_after_login_closes_the_session() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let (s, _e) = login(&n, "alice123", Vec::new()).await;
+    n.wait_status(|st| st.secondaries == 1, LONG).await.unwrap();
+    let mut payload = vec![b'p'; 70];
+    payload.extend_from_slice(b"\0bob_1234\0");
+    s.send_frame(Frame::new(0x1389, payload)).unwrap();
+    n.wait_status(|st| st.secondaries == 0, LONG)
+        .await
+        .expect("the session of the violator is still up");
+    n.shutdown().await;
+}
+
+/// Every keyword term costs a scan of each path: a query over the term limit returns nothing,
+/// one within it is answered.
+#[tokio::test]
+async fn queries_over_the_term_limit_find_nothing() {
+    let n = start_tuned(
+        A_IP,
+        "nodea",
+        &[],
+        limits(),
+        None,
+        |c| c.max_search_terms = 3,
+        None,
+    )
+    .await;
+    let (s, _e) = login(&n, "alice123", vec![entry("Docs\\notes.txt", 10)]).await;
+    tokio::time::sleep(ms(300)).await;
+    let opts = SearchOptions::new().timeout(ms(800));
+    let mut many = s.search("notes -aa -bb -cc", opts).unwrap();
+    assert!(
+        timeout(Duration::from_secs(3), many.next())
+            .await
+            .is_ok_and(|r| r.is_none()),
+        "a query over the term limit was answered"
+    );
+    let mut few = s.search("notes -aa -bb", opts).unwrap();
+    let r = timeout(LONG, few.next()).await.unwrap().unwrap();
+    assert_eq!(r.file.path.as_bytes(), b"Docs\\notes.txt");
+    n.shutdown().await;
+}
+
+/// A secondary that sends more index messages than its budget (a burst of twice the file limit,
+/// then a trickle) is disconnected; one inside the budget stays.
+#[tokio::test]
+async fn a_session_flooding_the_index_is_disconnected() {
+    let n = start_tuned(
+        A_IP,
+        "nodea",
+        &[],
+        limits(),
+        None,
+        |c| {
+            c.max_files_per_secondary = 5;
+            c.index_ops_per_second = 1;
+        },
+        None,
+    )
+    .await;
+    let (_ok, _e1) = login(
+        &n,
+        "alice123",
+        (0..8).map(|i| entry(&format!("a\\{i}.txt"), i)).collect(),
+    )
+    .await;
+    tokio::time::sleep(ms(500)).await;
+    assert_eq!(
+        n.status().secondaries,
+        1,
+        "8 messages are inside the burst of 10"
+    );
+    let (_flood, _e2) = login(
+        &n,
+        "bobby123",
+        (0..40).map(|i| entry(&format!("b\\{i}.txt"), i)).collect(),
+    )
+    .await;
+    tokio::time::sleep(ms(700)).await;
+    assert_eq!(n.status().secondaries, 1);
+    let names: Vec<_> = n
+        .secondaries()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert!(names[0].0.as_bytes().starts_with(b"alice123"), "{names:?}");
+    n.shutdown().await;
+}
+
+/// A node holds listings for other nodes' browses only up to its snapshot budget; a browse that
+/// does not fit is answered with an error, and the browser just gets an empty listing.
+#[tokio::test]
+async fn browse_listings_are_bounded_by_the_snapshot_budget() {
+    let b = start_tuned(
+        B_IP,
+        "nodeb",
+        &[],
+        limits(),
+        None,
+        |c| c.max_browse_snapshot_bytes = 0,
+        None,
+    )
+    .await;
+    let a = start_with(A_IP, "nodea", &[rec(&b).await], limits(), None).await;
+    for (n, other) in [(&a, B_IP), (&b, A_IP)] {
+        n.wait_status(|s| s.links == [other], LONG)
+            .await
+            .expect("no link");
+    }
+    let (sb, _eb) = login(&b, "bobby123", vec![entry("x\\one.mp3", 1)]).await;
+    let (sa, _ea) = login(&a, "alice123", Vec::new()).await;
+    tokio::time::sleep(ms(300)).await;
+    let listing = sa.browse(&user_on(&b, &sb)).await.unwrap();
+    assert!(listing.is_empty(), "{listing:?}");
+    a.shutdown().await;
+    b.shutdown().await;
 }

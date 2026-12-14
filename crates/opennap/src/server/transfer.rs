@@ -7,16 +7,13 @@ use tokio::time::Instant;
 
 use super::UserId;
 use super::actor::Actor;
-use super::core::{Core, lossy};
+use super::core::{Core, both_firewalled, lossy};
 use super::files::md5_or_zeros;
 use crate::proto::{Args, Level, Out, ty};
 
-const BOTH_FIREWALLED: &str =
-    "Both you and {} are firewalled; you cannot browse or download from them.";
-
-fn both_firewalled(nick: &str) -> String {
-    BOTH_FIREWALLED.replacen("{}", nick, 1)
-}
+/// Requests a downloader may have outstanding at once; the oldest makes room for a new one,
+/// so one user can never crowd out the transfers of the others.
+const MAX_PENDING_PER_DOWNLOADER: usize = 64;
 
 impl Core {
     fn reply_raw(&mut self, a: &Actor, ty: u16, from: &str, rest: &[u8]) {
@@ -102,26 +99,37 @@ impl Core {
 
     /// Remember that `up` was asked by `dl`; only then may `up` answer with 608/609/619.
     fn note_pending(&mut self, up: UserId, dl: UserId) {
-        const MAX_PENDING: usize = 8192;
         let now = Instant::now();
-        if self.pending_xfers.len() >= MAX_PENDING {
-            self.expire_pending(now);
+        let q = self.pending_xfers.entry(dl).or_default();
+        q.retain(|(u, _)| *u != up);
+        if q.len() >= MAX_PENDING_PER_DOWNLOADER {
+            q.pop_front();
         }
-        if self.pending_xfers.len() < MAX_PENDING {
-            self.pending_xfers.insert((up, dl), now);
-        }
+        q.push_back((up, now));
     }
 
     /// Drop requests nobody answered in time.
     pub fn expire_pending(&mut self, now: Instant) {
         let keep = Duration::from_secs(300);
-        self.pending_xfers
-            .retain(|_, t| now.duration_since(*t) < keep);
+        self.pending_xfers.retain(|_, q| {
+            q.retain(|(_, t)| now.duration_since(*t) < keep);
+            !q.is_empty()
+        });
     }
 
     /// Consume the pending request of `dl` to `up`.
     fn take_pending(&mut self, up: UserId, dl: UserId) -> bool {
-        self.pending_xfers.remove(&(up, dl)).is_some()
+        let Some(q) = self.pending_xfers.get_mut(&dl) else {
+            return false;
+        };
+        let Some(i) = q.iter().position(|(u, _)| *u == up) else {
+            return false;
+        };
+        q.remove(i);
+        if q.is_empty() {
+            self.pending_xfers.remove(&dl);
+        }
+        true
     }
 
     /// `608`: the uploader agrees; the downloader (or, for a push, the uploader) learns where
@@ -243,5 +251,61 @@ impl Core {
             }
             _ => u.uploads = u.uploads.saturating_sub(1),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::{broadcast, mpsc};
+
+    use super::*;
+    use crate::server::config::ServerConfig;
+    use crate::server::core::ServerMetrics;
+    use crate::server::store::MemoryStore;
+
+    fn core() -> Core {
+        let (events, _) = broadcast::channel(4);
+        let (dial, _) = mpsc::channel(1);
+        Core::new(
+            ServerConfig::default(),
+            Box::new(MemoryStore::new(0)),
+            events,
+            Arc::new(ServerMetrics::default()),
+            dial,
+        )
+    }
+
+    #[test]
+    fn one_downloader_cannot_crowd_out_the_requests_of_another() {
+        let mut c = core();
+        let victim = UserId(1);
+        let flooder = UserId(2);
+        c.note_pending(UserId(1000), victim);
+        for up in 0..(MAX_PENDING_PER_DOWNLOADER as u64 * 3) {
+            c.note_pending(UserId(2000 + up), flooder);
+        }
+        assert!(
+            c.take_pending(UserId(1000), victim),
+            "the other downloader's request is still there"
+        );
+        // the flooder keeps its newest requests and loses the oldest
+        assert!(!c.take_pending(UserId(2000), flooder));
+        let newest = MAX_PENDING_PER_DOWNLOADER as u64 * 3 - 1;
+        assert!(c.take_pending(UserId(2000 + newest), flooder));
+        // an answer is accepted once
+        assert!(!c.take_pending(UserId(2000 + newest), flooder));
+    }
+
+    #[test]
+    fn requests_nobody_answered_expire() {
+        let mut c = core();
+        c.note_pending(UserId(9), UserId(1));
+        c.expire_pending(Instant::now() + Duration::from_secs(299));
+        assert!(c.take_pending(UserId(9), UserId(1)));
+        c.note_pending(UserId(9), UserId(1));
+        c.expire_pending(Instant::now() + Duration::from_secs(301));
+        assert!(c.pending_xfers.is_empty(), "expired entries do not linger");
     }
 }

@@ -132,7 +132,8 @@ pub enum UdpMessage {
     /// `'~'`: ping.
     Ping,
     /// Types the spec leaves unspecified (`'^'`, `'s'`–`'v'`) and unknown
-    /// letters; the whole payload.
+    /// letters; the whole payload. [`encode`](Payload::encode) refuses an empty payload and a
+    /// type byte that decodes to a typed message, as neither would round-trip.
     Opaque(Bytes),
 }
 
@@ -183,6 +184,37 @@ impl UdpMessage {
             Self::Opaque(b) => b.first().copied().unwrap_or(0),
         }
     }
+}
+
+/// Whether [`UdpMessage::decode_bytes`] dispatches `letter` to a typed message (never to
+/// [`UdpMessage::Opaque`]).
+fn is_typed_letter(letter: u8) -> bool {
+    matches!(
+        letter,
+        b'A' | b'B'
+            | b'C'
+            | b'D'
+            | b'E'
+            | b'5'
+            | b'2'
+            | b'3'
+            | b'4'
+            | b'Q'
+            | b'R'
+            | b'S'
+            | b'T'
+            | b'N'
+            | b'G'
+            | b'J'
+            | b'L'
+            | b'M'
+            | b'K'
+            | b'H'
+            | b'y'
+            | b'z'
+            | b'n'
+            | b'~'
+    )
 }
 
 impl Payload for UdpMessage {
@@ -291,6 +323,23 @@ impl Payload for UdpMessage {
                 Ok(())
             }
             Self::Opaque(b) => {
+                match b.first() {
+                    None => {
+                        return Err(Error::Invalid {
+                            msg: "UdpMessage",
+                            field: "opaque",
+                            reason: "an opaque datagram needs at least its type byte",
+                        });
+                    }
+                    Some(&l) if is_typed_letter(l) => {
+                        return Err(Error::Invalid {
+                            msg: "UdpMessage",
+                            field: "opaque",
+                            reason: "the type byte belongs to a typed message",
+                        });
+                    }
+                    Some(_) => {}
+                }
                 dst.put_slice(b);
                 Ok(())
             }

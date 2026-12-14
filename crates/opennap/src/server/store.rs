@@ -126,6 +126,10 @@ pub trait UserStore: Send + 'static {
     fn take_dirty(&mut self) -> Option<Persist> {
         None
     }
+    /// A [`Persist`] action returned an error (or panicked): the content has to be written
+    /// again, so the next [`UserStore::take_dirty`] must return an action even when nothing
+    /// changed in between. In-memory stores have nothing to retry.
+    fn persist_failed(&mut self) {}
 }
 
 impl UserStore for Box<dyn UserStore> {
@@ -155,6 +159,9 @@ impl UserStore for Box<dyn UserStore> {
     }
     fn take_dirty(&mut self) -> Option<Persist> {
         (**self).take_dirty()
+    }
+    fn persist_failed(&mut self) {
+        (**self).persist_failed();
     }
 }
 
@@ -238,17 +245,40 @@ pub struct FileStore {
 }
 
 impl FileStore {
-    /// Open (or start) the store at `path`. A missing file is an empty store; unreadable lines
-    /// are skipped.
+    /// Open (or start) the store at `path`. A missing file is an empty store.
+    ///
+    /// # Errors
+    /// The file cannot be read, or its content cannot be loaded without losing accounts: it is
+    /// not UTF-8, a line is not an account record, a nick appears twice, or the file holds more
+    /// accounts than `capacity`. The next write replaces the file, so a store that dropped
+    /// records on load would destroy them; fix the file (or raise the capacity) instead.
     pub fn open(path: impl Into<PathBuf>, capacity: usize) -> io::Result<Self> {
         let path = path.into();
+        let invalid = |line: usize, what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: line {line}: {what}", path.display()),
+            )
+        };
         let mut inner = MemoryStore::new(capacity);
         match std::fs::read(&path) {
             Ok(data) => {
-                for line in String::from_utf8_lossy(&data).lines() {
-                    if let Some(a) = parse_line(line) {
-                        let _ = inner.insert(a);
+                let text = std::str::from_utf8(&data).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: not valid UTF-8", path.display()),
+                    )
+                })?;
+                for (i, line) in text.lines().enumerate() {
+                    if line.is_empty() {
+                        continue;
                     }
+                    let n = i + 1;
+                    let a = parse_line(line).ok_or_else(|| invalid(n, "not an account record"))?;
+                    inner.insert(a).map_err(|e| match e {
+                        StoreError::Exists => invalid(n, "nick listed twice"),
+                        _ => invalid(n, "more accounts than the configured capacity"),
+                    })?;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -260,26 +290,63 @@ impl FileStore {
             dirty: false,
         })
     }
+}
 
-    fn serialize(&self) -> String {
-        let mut accounts: Vec<&NapAccount> = self.inner.accounts.values().collect();
-        accounts.sort_by(|a, b| a.nick.cmp(&b.nick));
-        let mut s = String::new();
-        for a in accounts {
-            let _ = writeln!(
-                s,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                a.nick,
-                a.level.as_u8(),
-                a.created,
-                a.last_seen,
-                a.flags,
-                a.pass_hash,
-                a.email
-            );
-        }
-        s
+fn serialize(mut accounts: Vec<NapAccount>) -> String {
+    accounts.sort_by(|a, b| a.nick.cmp(&b.nick));
+    let mut s = String::new();
+    for a in accounts {
+        let _ = writeln!(
+            s,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            a.nick,
+            a.level.as_u8(),
+            a.created,
+            a.last_seen,
+            a.flags,
+            a.pass_hash,
+            a.email
+        );
     }
+    s
+}
+
+/// Write `data` to `path` through a temporary file in the same directory: private to the
+/// owner for a new file, the permissions of the old one otherwise (an operator's `chmod`
+/// survives), flushed to disk before the rename and the directory flushed after it.
+fn write_atomic(path: &std::path::Path, data: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = path.to_path_buf().into_os_string();
+    tmp.push(format!(".{:016x}.tmp", rand::rng().random::<u64>()));
+    let tmp = PathBuf::from(tmp);
+    let written = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        if let Ok(old) = std::fs::metadata(path) {
+            f.set_permissions(old.permissions())?;
+        }
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The file holds one record per line with tab-separated fields: a control character in any
@@ -367,24 +434,14 @@ impl UserStore for FileStore {
             return None;
         }
         self.dirty = false;
-        let data = self.serialize();
+        // only the copy happens under the server's lock; sorting and formatting run in the action
+        let snapshot = self.inner.accounts();
         let path = self.path.clone();
-        Some(Box::new(move || {
-            use std::io::Write as _;
-            let mut tmp = path.clone().into_os_string();
-            tmp.push(format!(".{:016x}.tmp", rand::rng().random::<u64>()));
-            let tmp = PathBuf::from(tmp);
-            let written = (|| {
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(data.as_bytes())?;
-                f.sync_all()?;
-                std::fs::rename(&tmp, &path)
-            })();
-            if written.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            written
-        }))
+        Some(Box::new(move || write_atomic(&path, &serialize(snapshot))))
+    }
+
+    fn persist_failed(&mut self) {
+        self.dirty = true;
     }
 }
 
@@ -442,8 +499,11 @@ pub(super) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Is `stored` a hash [`verify_password`] can check (the format of [`hash_password`], with
-/// cost parameters it accepts)?
+/// Is `stored` a hash this server could have issued: the format of [`hash_password`] with cost
+/// parameters no higher than the ones it uses? A hash that arrives from a peer is checked with
+/// this before it is adopted, so a peer cannot plant one that makes every login of the nick
+/// expensive. ([`verify_password`] still accepts the wider range, for files written with other
+/// parameters.)
 pub(super) fn is_native_hash(stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
     let ["argon2id", m, t, p, salt, want] = parts.as_slice() else {
@@ -452,7 +512,10 @@ pub(super) fn is_native_hash(stored: &str) -> bool {
     matches!(
         (m.parse::<u32>(), t.parse::<u32>(), p.parse::<u32>(), from_hex(salt), from_hex(want)),
         (Ok(m), Ok(t), Ok(p), Some(_), Some(w))
-            if (1..=256 * 1024).contains(&m) && (1..=16).contains(&t) && (1..=8).contains(&p) && w.len() == 32
+            if (1..=ARGON_P).contains(&p)
+                && (8 * p..=ARGON_M).contains(&m)
+                && (1..=ARGON_T).contains(&t)
+                && w.len() == 32
     )
 }
 
@@ -593,5 +656,94 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("\tpw"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opennap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("users.db")
+    }
+
+    fn line(nick: &str) -> String {
+        format!("{nick}\t1\t1\t1\t0\t{}\ta@b.c\n", hash_password(b"pw"))
+    }
+
+    #[test]
+    fn opening_a_file_that_would_lose_accounts_is_refused() {
+        let path = scratch("lossy");
+        let dir = path.parent().unwrap().to_owned();
+        let kind = |r: io::Result<FileStore>| r.expect_err("refused").kind();
+
+        std::fs::write(&path, format!("{}garbage line\n", line("ann"))).unwrap();
+        assert_eq!(kind(FileStore::open(&path, 0)), io::ErrorKind::InvalidData);
+
+        std::fs::write(&path, format!("{}{}", line("ann"), line("bob"))).unwrap();
+        assert_eq!(kind(FileStore::open(&path, 1)), io::ErrorKind::InvalidData);
+        assert_eq!(FileStore::open(&path, 2).unwrap().len(), 2);
+
+        std::fs::write(&path, format!("{}{}", line("ann"), line("ANN"))).unwrap();
+        assert_eq!(kind(FileStore::open(&path, 0)), io::ErrorKind::InvalidData);
+
+        std::fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+        assert_eq!(kind(FileStore::open(&path, 0)), io::ErrorKind::InvalidData);
+        // the refused file is left as it was
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, b'\n']);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_and_keeps_the_operators_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = scratch("perm");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mut s = FileStore::open(&path, 0).unwrap();
+        s.insert(acct("ann", Level::User, 1)).unwrap();
+        s.take_dirty().unwrap()().unwrap();
+        assert_eq!(
+            mode(&path),
+            0o600,
+            "hashes and addresses are not world-readable"
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        s.insert(acct("bob", Level::User, 1)).unwrap();
+        s.take_dirty().unwrap()().unwrap();
+        assert_eq!(mode(&path), 0o640, "a chmod survives the next write");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_is_retried_and_loses_nothing() {
+        let path = scratch("retry");
+        let dir = path.parent().unwrap().to_owned();
+        let mut s = FileStore::open(&path, 0).unwrap();
+        s.insert(acct("ann", Level::User, 1)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let write = s.take_dirty().expect("dirty");
+        assert!(write().is_err(), "the directory is gone");
+        assert!(s.take_dirty().is_none(), "nothing changed since");
+        s.persist_failed();
+        std::fs::create_dir_all(&dir).unwrap();
+        s.take_dirty().expect("dirty again after the failure")().unwrap();
+        assert_eq!(FileStore::open(&path, 0).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_hashes_with_our_own_cost_parameters_are_native() {
+        let salt = "00".repeat(16);
+        let digest = "00".repeat(32);
+        let hash = |m: u32, t: u32, p: u32| format!("argon2id${m}${t}${p}${salt}${digest}");
+        assert!(is_native_hash(&hash(ARGON_M, ARGON_T, ARGON_P)));
+        assert!(is_native_hash(&hash(8, 1, 1)));
+        assert!(is_native_hash(&hash_password(b"x")));
+        assert!(!is_native_hash(&hash(ARGON_M + 1, ARGON_T, ARGON_P)));
+        assert!(!is_native_hash(&hash(ARGON_M, ARGON_T + 1, ARGON_P)));
+        assert!(!is_native_hash(&hash(ARGON_M, ARGON_T, ARGON_P + 1)));
+        assert!(!is_native_hash(&hash(256 * 1024, 16, 8)));
+        assert!(!is_native_hash(&hash(4, 2, 1)), "below the argon2 minimum");
+        assert!(!is_native_hash(&hash(ARGON_M, 0, ARGON_P)));
     }
 }

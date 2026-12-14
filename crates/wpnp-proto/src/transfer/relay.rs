@@ -23,6 +23,7 @@ use super::signal::{
 use crate::Payload;
 use crate::error::{Error, Result};
 use crate::types::{LineType, PeerId, RawString, UserName};
+use crate::udp::expect_exact;
 use crate::wire::{Reader, check_len, put_cstr, put_ipv4};
 
 /// First byte of every `M` payload (`'M'`).
@@ -104,18 +105,6 @@ impl Packet {
     }
 }
 
-fn exact(len: usize, expected: usize, msg: &'static str) -> Result<()> {
-    if len == expected {
-        Ok(())
-    } else {
-        Err(Error::BadLength {
-            msg,
-            expected,
-            got: len,
-        })
-    }
-}
-
 impl Payload for Packet {
     /// Parse a datagram payload. Packets whose length does not match the table of §3.1 are
     /// errors; receivers ignore them.
@@ -131,13 +120,13 @@ impl Payload for Packet {
         let letter = r.u8("letter")?;
         match letter {
             b'A' => {
-                exact(payload.len(), 8, "MPacket A")?;
+                expect_exact("MPacket A", payload, 8)?;
                 Ok(Self::Offer {
                     tok_a: r.array("tokA")?,
                 })
             }
             b'B' | b'D' => {
-                exact(payload.len(), 14, "MPacket B/D")?;
+                expect_exact("MPacket B/D", payload, 14)?;
                 let tok_a = r.array("tokA")?;
                 let tok_b = r.array("tokB")?;
                 Ok(if letter == b'B' {
@@ -319,6 +308,7 @@ impl FileRequestBody {
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
         let path = r.cstr("path")?;
+        check_names("MFileRequest", &src, &dst, &path)?;
         Ok(Self {
             queue,
             line_type,
@@ -387,6 +377,7 @@ impl PushRequestBody {
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
         let path = r.cstr("path")?;
+        check_names("MPushRequest", &src, &dst, &path)?;
         Ok(Self {
             ip,
             port,
@@ -449,7 +440,9 @@ impl FailureBody {
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
         let path = r.cstr("path")?;
+        check_names("MFailure", &src, &dst, &path)?;
         let status = r.cstr("status")?;
+        check_len("MFailure", "status", status.len(), limits::STATUS)?;
         Ok(Self {
             src,
             dst,
@@ -519,6 +512,7 @@ impl ReadyBody {
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
         let path = r.cstr("path")?;
+        check_names("MReady", &src, &dst, &path)?;
         Ok(Self {
             ip,
             port,
@@ -581,6 +575,7 @@ impl QueuePositionBody {
         let src = UserName(r.cstr("src")?);
         let dst = UserName(r.cstr("dst")?);
         let path = r.cstr("path")?;
+        check_names("MQueuePosition", &src, &dst, &path)?;
         let position = r.u32("position")?;
         Ok(Self {
             src,

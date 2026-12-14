@@ -91,6 +91,7 @@ fn announce_all(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<NapFrame> {
         ShareStyle::Legacy100 => files
             .iter()
             .map(|f| ClientMsg::ShareAdd(proto_file(f)).encode())
+            .filter(fits_frame)
             .collect(),
         ShareStyle::Typed10300 => files
             .iter()
@@ -107,9 +108,16 @@ fn announce_all(files: &[Arc<LocalFile>], style: ShareStyle) -> Vec<NapFrame> {
                 }
                 .encode()
             })
+            .filter(fits_frame)
             .collect(),
         ShareStyle::Batched870 => batched(files),
     }
+}
+
+/// Whether a frame is within what servers accept; longer ones are dropped (or the connection
+/// closed), so a file whose announcement cannot fit is skipped.
+fn fits_frame(f: &NapFrame) -> bool {
+    f.payload.len() <= MAX_SEND_PAYLOAD
 }
 
 /// `870` frames: consecutive files of one directory share a frame while it fits 2044 bytes.
@@ -128,6 +136,13 @@ fn batched(files: &[Arc<LocalFile>]) -> Vec<NapFrame> {
             size: p.size,
             audio: p.audio,
         };
+        let alone = ShareDir {
+            dir: dir.clone(),
+            files: vec![entry.clone()],
+        };
+        if !fits_frame(&ClientMsg::ShareAddDir(alone).encode()) {
+            continue;
+        }
         let fits = match &mut cur {
             Some(c) if c.dir == dir => {
                 c.files.push(entry.clone());

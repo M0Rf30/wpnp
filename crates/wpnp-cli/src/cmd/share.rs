@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use indicatif::ProgressBar;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 use wpnp_net::listener::{ClassifyOptions, classify};
 use wpnp_net::secondary::{Secondary, SecondaryDisconnect as Disconnect, SecondaryEvent as Event};
@@ -30,6 +30,9 @@ struct Session {
     sec: Secondary,
     events: mpsc::Receiver<Event>,
 }
+
+/// Connections the listener serves at once (handshakes and transfers); more are closed.
+const MAX_INCOMING: usize = 256;
 
 type Current = Arc<Mutex<Option<TransferManager>>>;
 
@@ -89,20 +92,35 @@ async fn login(
 /// Serve `GET` and `SEND` connections with whichever manager belongs to the live session, so the
 /// listener outlives reconnects.
 fn spawn_accept(listener: TcpListener, current: Current) {
+    let slots = Arc::new(Semaphore::new(MAX_INCOMING));
     tokio::spawn(async move {
+        let mut failures = 0u32;
         loop {
             let (sock, peer) = match listener.accept().await {
-                Ok(v) => v,
+                Ok(v) => {
+                    failures = 0;
+                    v
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "accept failed");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    // Descriptors exhausted and the like: back off instead of spinning.
+                    failures = failures.saturating_add(1);
+                    if failures == 1 {
+                        tracing::warn!(error = %e, "accept failed");
+                    }
+                    let pause = Duration::from_millis(100) * 2u32.pow(failures.min(6) - 1);
+                    tokio::time::sleep(pause).await;
                     continue;
                 }
             };
+            let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                tracing::debug!(%peer, "too many open connections; refused");
+                continue;
+            };
             let current = Arc::clone(&current);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = sock.set_nodelay(true);
-                match classify(sock, &ClassifyOptions::default()).await {
+                match classify(sock, ClassifyOptions::default()).await {
                     Ok(incoming) => {
                         if let Some(mgr) = current_manager(&current) {
                             // Anything that is not a transfer is closed.
@@ -225,7 +243,9 @@ pub async fn run(s: &Settings, a: ShareArgs) -> Result<()> {
                     }
                     match (session.as_ref(), current_manager(&current)) {
                         (Some(up), Some(manager)) => {
-                            command(&line, &up.sec, &manager, &download_dir).await;
+                            // A browse can take long; Ctrl-C and the session stay served.
+                            let (sec, dir) = (up.sec.clone(), download_dir.clone());
+                            tokio::spawn(async move { command(&line, &sec, &manager, &dir).await });
                         }
                         _ => eprintln!("not connected to a primary; try again after the reconnect"),
                     }

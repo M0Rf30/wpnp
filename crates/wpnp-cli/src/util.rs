@@ -110,8 +110,15 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     if !secs.is_finite() || secs < 0.0 {
         return Err(format!("`{s}` is not a valid duration"));
     }
-    Ok(Duration::from_secs_f64(secs))
+    if secs > MAX_DURATION_SECS {
+        return Err(format!("`{s}` is too long (at most 100 years)"));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| format!("`{s}` is not a valid duration"))
 }
+
+/// The longest duration accepted: far beyond any useful timeout, yet small enough that adding
+/// it to the clock cannot overflow.
+const MAX_DURATION_SECS: f64 = 100.0 * 365.0 * 86_400.0;
 
 /// A 32-digit hex digest.
 pub fn parse_digest(s: &str) -> std::result::Result<[u8; 16], String> {
@@ -121,20 +128,31 @@ pub fn parse_digest(s: &str) -> std::result::Result<[u8; 16], String> {
         .map_err(|_| format!("a digest is 16 bytes (32 hex digits), got {}", bytes.len()))
 }
 
-/// A secret kept in a file: its first line. A file that other users can read is reported.
-pub fn read_secret_file(path: &std::path::Path) -> anyhow::Result<String> {
-    use anyhow::Context;
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+/// Say on stderr (whatever the log level) that a file holding secrets can be read by other
+/// users. Unix only: elsewhere the file modes say nothing useful.
+pub fn warn_if_readable_by_others(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(path)
             && meta.permissions().mode() & 0o077 != 0
         {
-            tracing::warn!(file = %path.display(), "the file is readable by other users");
+            eprintln!(
+                "warning: {} holds secrets and is readable by other users (chmod 600)",
+                path.display()
+            );
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// A secret kept in a file: its first line. A file that other users can read is reported.
+pub fn read_secret_file(path: &std::path::Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    warn_if_readable_by_others(path);
     let secret = text
         .lines()
         .next()
@@ -211,6 +229,10 @@ mod tests {
         assert_eq!(parse_duration("7").unwrap(), Duration::from_secs(7));
         assert!(parse_duration("soon").is_err());
         assert!(parse_duration("5x").is_err());
+        // Out-of-range values are errors, not panics.
+        assert!(parse_duration("99999999999999999999h").is_err());
+        assert!(parse_duration("1e400").is_err());
+        assert!(parse_duration("1000000h").is_err());
     }
 
     #[test]

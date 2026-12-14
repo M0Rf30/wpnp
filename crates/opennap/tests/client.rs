@@ -30,17 +30,17 @@ use wpnp_proto::types::{FileHash, MediaInfo, RawString};
 use wpnp_share::share::{ShareFile as Local, ShareIndex, Snapshot};
 
 fn local(path: &str, size: u64, digest: [u8; 16], media: MediaInfo) -> Local {
-    Local {
-        path: RawString::new(path).expect("path"),
-        real: PathBuf::from("/nonexistent/file"),
-        root: PathBuf::from("/nonexistent"),
+    Local::new(
+        RawString::new(path).expect("path"),
+        PathBuf::from("/nonexistent/file"),
+        PathBuf::from("/nonexistent"),
         size,
-        hash: FileHash {
+        FileHash {
             digest,
             size: size as u32,
         },
         media,
-    }
+    )
 }
 
 fn snapshot(files: Vec<Local>) -> Arc<Snapshot> {

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use wpnp_proto::types::LineType;
 
 use crate::cli::{Global, parse_line_type};
+use crate::util::warn_if_readable_by_others;
 
 /// The keys of the TOML config file.
 #[derive(Debug, Default, Deserialize)]
@@ -144,7 +145,25 @@ impl Settings {
 fn read_file(path: &Path) -> Result<FileConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read config file {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("bad config file {}", path.display()))
+    let mut file: FileConfig =
+        toml::from_str(&text).with_context(|| format!("bad config file {}", path.display()))?;
+    // As `ServerFile::load` does: relative paths of the server table are the file's, not the
+    // current directory's. Otherwise `users = "users.db"` names another database per directory.
+    if let Some(dir) = path.parent() {
+        for p in [&mut file.nap_server.motd, &mut file.nap_server.users]
+            .into_iter()
+            .flatten()
+        {
+            if p.is_relative() {
+                *p = dir.join(&*p);
+            }
+        }
+    }
+    let server = &file.nap_server;
+    if file.nap.password.is_some() || server.link_password.is_some() || !server.admin.is_empty() {
+        warn_if_readable_by_others(path);
+    }
+    Ok(file)
 }
 
 /// Name of the directories used before the command was called `wpnp`; read when the new ones
@@ -161,17 +180,40 @@ fn app_file(base: &Path, file: &str) -> PathBuf {
     if legacy.exists() { legacy } else { current }
 }
 
-/// `$<var>` when it is an absolute path, else `$HOME/<fallback>`.
-fn xdg_base(var: &str, fallback: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))
+/// `$<var>` when it is an absolute path; else, on Windows, `%<windows_var>%`; else
+/// `<home>/<fallback>` with `$HOME` (`%USERPROFILE%` on Windows, where `HOME` is rarely set).
+fn xdg_base(var: &str, windows_var: &str, fallback: &str) -> Option<PathBuf> {
+    base_dir(
+        &|name| std::env::var_os(name),
+        cfg!(windows),
+        var,
+        windows_var,
+        fallback,
+    )
+}
+
+fn base_dir(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    windows: bool,
+    var: &str,
+    windows_var: &str,
+    fallback: &str,
+) -> Option<PathBuf> {
+    let absolute = |name: &str| env(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = |name: &str| {
+        env(name)
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(fallback))
+    };
+    absolute(var)
+        .or_else(|| windows.then(|| absolute(windows_var)).flatten())
+        .or_else(|| home("HOME"))
+        .or_else(|| windows.then(|| home("USERPROFILE")).flatten())
 }
 
 fn default_config_path() -> Option<PathBuf> {
     Some(app_file(
-        &xdg_base("XDG_CONFIG_HOME", ".config")?,
+        &xdg_base("XDG_CONFIG_HOME", "APPDATA", ".config")?,
         "config.toml",
     ))
 }
@@ -179,7 +221,7 @@ fn default_config_path() -> Option<PathBuf> {
 /// Default location of the share hash cache.
 pub fn default_hash_cache() -> Option<PathBuf> {
     Some(app_file(
-        &xdg_base("XDG_CACHE_HOME", ".cache")?,
+        &xdg_base("XDG_CACHE_HOME", "LOCALAPPDATA", ".cache")?,
         "share-hashes",
     ))
 }
@@ -244,6 +286,76 @@ mod tests {
             app_file(base.path(), "share-hashes"),
             current.join("share-hashes")
         );
+    }
+
+    #[test]
+    fn base_directories_fall_back_per_platform() {
+        // Absolute on every platform.
+        let root = std::env::temp_dir();
+        let (xdg, roaming, profile) =
+            (root.join("xdg"), root.join("roaming"), root.join("profile"));
+        let env = |vars: &[(&str, &Path)]| {
+            let vars: Vec<(String, std::ffi::OsString)> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.as_os_str().to_owned()))
+                .collect();
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        let cfg = |e: &dyn Fn(&str) -> Option<std::ffi::OsString>, windows| {
+            base_dir(e, windows, "XDG_CONFIG_HOME", "APPDATA", ".config")
+        };
+        assert_eq!(
+            cfg(&env(&[("HOME", &profile)]), false),
+            Some(profile.join(".config"))
+        );
+        assert_eq!(
+            cfg(
+                &env(&[("XDG_CONFIG_HOME", &xdg), ("HOME", &profile)]),
+                false
+            ),
+            Some(xdg)
+        );
+        // A relative XDG value is ignored.
+        assert_eq!(
+            cfg(
+                &env(&[("XDG_CONFIG_HOME", Path::new("rel")), ("HOME", &profile)]),
+                false
+            ),
+            Some(profile.join(".config"))
+        );
+        // Windows has no HOME: the roaming profile, else the user profile.
+        assert_eq!(
+            cfg(
+                &env(&[("APPDATA", &roaming), ("USERPROFILE", &profile)]),
+                true
+            ),
+            Some(roaming)
+        );
+        assert_eq!(
+            cfg(&env(&[("USERPROFILE", &profile)]), true),
+            Some(profile.join(".config"))
+        );
+        assert_eq!(cfg(&env(&[]), true), None);
+        // `USERPROFILE` is a Windows thing only.
+        assert_eq!(cfg(&env(&[("USERPROFILE", &profile)]), false), None);
+    }
+
+    #[test]
+    fn server_paths_are_relative_to_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wpnp.toml");
+        let absolute = std::env::temp_dir().join("motd.txt");
+        std::fs::write(
+            &path,
+            format!(
+                "[nap_server]\nusers = \"users.db\"\nmotd = {:?}\n",
+                absolute.display().to_string()
+            ),
+        )
+        .unwrap();
+        let file = read_file(&path).unwrap();
+        assert_eq!(file.nap_server.users, Some(dir.path().join("users.db")));
+        assert_eq!(file.nap_server.motd, Some(absolute));
     }
 
     #[test]

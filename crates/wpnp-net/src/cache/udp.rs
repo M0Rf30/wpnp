@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngExt;
-use rand::seq::IndexedRandom;
 use tokio::time::Instant;
 use wpnp_cipher::{udp_decode_in_place, udp_encode, udp_token_generate, udp_token_valid};
 use wpnp_proto::Payload;
@@ -45,7 +44,7 @@ pub struct SeedLimits {
     pub per_source: u32,
     /// Length of the rate-limit window.
     pub window: Duration,
-    /// Source addresses tracked at once; the table is reset beyond this.
+    /// Source addresses tracked at once; further new sources are rate-limited until a window expires.
     pub max_sources: usize,
 }
 
@@ -186,7 +185,9 @@ impl SeedResponder {
             self.sources
                 .retain(|_, w| now.duration_since(w.start) < window);
             if self.sources.len() >= self.limits.max_sources {
-                self.sources.clear();
+                // Table full of live windows: refuse the newcomer rather than reset every
+                // source's budget, which spoofed sources could use to lift the limit.
+                return false;
             }
         }
         let w = self.sources.entry(ip).or_insert(Window {
@@ -258,15 +259,7 @@ impl SeedResponder {
             return None;
         }
         self.pending.remove(&from);
-        let nodes: Vec<NodeRecord> = self
-            .source
-            .nodes()
-            .into_iter()
-            .filter(|n| n.ip != *from.ip())
-            .collect::<Vec<_>>()
-            .sample(&mut rand::rng(), self.records)
-            .copied()
-            .collect();
+        let nodes: Vec<NodeRecord> = self.source.pick(self.records, Some(*from.ip()));
         let records = nodes.len();
         UdpMessage::LegacyNodes(LinkNoSlot {
             echo: *echo,

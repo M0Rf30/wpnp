@@ -21,7 +21,9 @@ use crate::cli::{ChatHostArgs, ChatJoinArgs, ChatListArgs};
 use crate::net;
 use crate::retry::{Retry, reconnect};
 use crate::settings::Settings;
-use crate::util::{clean, local_ipv4, raw, shutdown_signal, spawn_stdin, ts, wire_text};
+use crate::util::{
+    clean, local_ipv4, raw, read_secret_file, shutdown_signal, spawn_stdin, ts, wire_text,
+};
 
 // -- chat list -------------------------------------------------------------------------------
 
@@ -372,7 +374,15 @@ pub async fn host(s: &Settings, a: ChatHostArgs) -> Result<()> {
         .map(|l| raw(l))
         .collect::<Result<Vec<RawString>>>()?;
     cfg.max_users = a.limit;
-    if let Some(password) = &a.op_password {
+    let op_password = match &a.op_password_file {
+        Some(path) => Some(read_secret_file(path)?),
+        None => a.op_password.clone().or_else(|| {
+            std::env::var("WPNP_CHAT_OP_PASSWORD")
+                .ok()
+                .filter(|p| !p.is_empty())
+        }),
+    };
+    if let Some(password) = &op_password {
         cfg.accounts.push(ChatAccount::new(
             raw("op")?,
             raw(password)?,

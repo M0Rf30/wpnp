@@ -82,8 +82,11 @@ pub mod id {
     pub const KEEPALIVE: u16 = 0xFDE8;
 }
 
-/// Sender-side length limits of the original primary (03-secondary §7, §8, §12). Messages a
-/// primary receives are rejected on decode when they exceed these, and encoding them is refused.
+/// Sender-side length limits of the original primary (03-secondary §7–§12). Messages a
+/// primary receives (S→P) are rejected on decode when they exceed these, and encoding them is
+/// refused. The violation is [`Error::TooLong`](crate::Error::TooLong); whether the primary then
+/// drops the message or the connection is the receiver's decision, see
+/// [`Error::is_limit_violation`](crate::Error::is_limit_violation).
 pub mod limits {
     /// Base name in `0x03E9` / new name in `0x038E`.
     pub const LOGIN_NAME: usize = 61;
@@ -97,4 +100,19 @@ pub mod limits {
     pub const INDEX_PATH: usize = 1024;
     /// Folder and file names in `0x0FA3`.
     pub const INDEX_FOLDER_NAME: usize = 500;
+    /// Peer ID string in `0x1389`, `0x13EC`, `0x144F`, `0x1B59` and `0x1B5A` (the spec's close
+    /// threshold; the strings a primary writes itself are at most 63 bytes).
+    pub const PEER_ID: usize = 64;
+    /// Full user name in `0x1389`, `0x13EC`, `0x144F`, `0x1B59` and `0x1B5A`.
+    pub const USER_NAME: usize = 61;
+}
+
+/// Check the peer ID and user name strings of a message a primary receives.
+fn check_peer_user(
+    msg: &'static str,
+    peer: &crate::types::PeerId,
+    user: &crate::types::UserName,
+) -> crate::error::Result<()> {
+    crate::wire::check_len(msg, "peer ID", peer.len(), limits::PEER_ID)?;
+    crate::wire::check_len(msg, "user name", user.len(), limits::USER_NAME)
 }

@@ -21,7 +21,7 @@ Global options go before the subcommand:
 | `--primary HOST:PORT` | Log in to this primary instead of asking the caches |
 | `--primary-udp PORT` | UDP port of that primary, used to address users on it (default 6257) |
 | `--cache HOST[:PORT]` | Ask this peer cache instead of the community ones (repeatable) |
-| `--config FILE` | TOML file with the same keys (`name`, `line_type`, `port`, `udp_port`, `primary`, `primary_udp`, `cache`, `share`, `download_dir`) and the tables `[nap]` (`user`, `password`, `email`, `data_port`) and `[nap_server]` (`bind`, `name`, `motd`, `users`, `admin`, `link`, `link_password`, `link_compression`, `max_users`, `channel`); `~/.config/wpnp/config.toml` is read when it exists (a `~/.config/mx/config.toml` of the former name is read when the new file is absent) |
+| `--config FILE` | TOML file with the same keys (`name`, `line_type`, `port`, `udp_port`, `primary`, `primary_udp`, `cache`, `share`, `download_dir`) and the tables `[nap]` (`user`, `password`, `email`, `data_port`) and `[nap_server]` (`bind`, `name`, `motd`, `users`, `admin`, `link`, `link_password`, `link_compression`, `max_users`, `channel`, `variables`; relative `motd` and `users` paths are taken from the config file's folder); `~/.config/wpnp/config.toml` (`%APPDATA%\wpnp\config.toml` on Windows) is read when it exists (a `~/.config/mx/config.toml` of the former name is read when the new file is absent) |
 | `-v` / `-q` | More / less logging on stderr (`RUST_LOG` overrides) |
 
 Results go to stdout, logs and status to stderr. Users are written `NAME[@IP[:UDP]]`: the
@@ -54,7 +54,7 @@ Search output columns are `USER  SIZE  KBPS  TIME  HASH  FILE`; the USER column 
 
 ```sh
 wpnp get 'someone_12345@203.0.113.9:6257' 'Music\song.mp3' -o ~/Downloads
-wpnp get USER PATH --size 4096000 --hash HEX      # skip the browse that looks up size and digest
+wpnp get USER PATH --size 4096000 --hash HEX      # skip the browse that looks up size and digest (give both: --size alone is not verified)
 wpnp get --from-search 'artist title' --pick 2    # second hit, in arrival order
 ```
 
@@ -75,8 +75,10 @@ uploads and prints transfer events. Type `get USER PATH` to download while shari
 ```sh
 wpnp chat list                                   # channels announced by the network
 wpnp chat join 'Some Room_46A2C86B07D0'          # lines on stdin are said; /me /nick /users /quit
-wpnp chat host myroom --topic 'Welcome' --motd 'Be nice' --limit 100 --op-password secret
+wpnp chat host myroom --topic 'Welcome' --motd 'Be nice' --limit 100 --op-password-file op.txt
 ```
+
+`--op-password` is visible in `ps`; `--op-password-file FILE` or `WPNP_CHAT_OP_PASSWORD` keep it out of the process list.
 
 `chat host` prints `channel: <full name>` first; that name (base, `_`, 12 hex digits holding
 the advertised address and port) is what others pass to `chat join`. Use `--advertise IP` for

@@ -208,6 +208,31 @@ impl Out {
         if t.is_empty() { self } else { self.raw(t) }
     }
 
+    /// A field read back by [`Args::field`]: a bare word, quoted when it is empty or holds a
+    /// space or a quote so that it keeps its value.
+    #[must_use]
+    pub fn field(self, t: &[u8]) -> Self {
+        if !t.is_empty() && t.iter().copied().all(is_word_byte) {
+            self.word(t)
+        } else {
+            self.quoted(t)
+        }
+    }
+
+    /// The last field read back by [`Args::field_or_rest`]: quoted, as the protocol sends it,
+    /// unless the text holds a quote followed by a space (which would close the field early); then
+    /// it is appended as it is when the reader will take it whole (it does not start with a
+    /// quote or a space).
+    #[must_use]
+    pub fn text(self, t: &[u8]) -> Self {
+        let closes_early = t.windows(2).any(|w| w == b"\" ");
+        match t.first() {
+            Some(b'"' | b' ') | None => self.quoted(t),
+            Some(_) if closes_early => self.raw(t),
+            Some(_) => self.quoted(t),
+        }
+    }
+
     /// Like [`Out::quoted`] when `t` is present.
     #[must_use]
     pub fn opt_quoted(self, t: Option<&[u8]>) -> Self {

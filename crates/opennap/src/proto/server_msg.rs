@@ -575,14 +575,10 @@ fn whois_out(w: &NapWhois) -> Bytes {
         out = out
             .num(m.total_down)
             .num(m.total_up)
-            .word(&m.ip)
+            .field(&m.ip)
             .num(m.conn_port)
             .num(m.data_port)
-            .word(if m.email.is_empty() {
-                b"unknown"
-            } else {
-                &m.email
-            })
+            .field(&m.email)
             .opt_word(m.server.as_deref());
     }
     out.finish()
@@ -931,7 +927,7 @@ impl ServerMsg {
                 text,
             } => f(
                 ty::CHANNEL_EMOTE,
-                o().word(channel).word(nick).quoted(text).finish(),
+                o().word(channel).word(nick).text(text).finish(),
             ),
             Self::ChannelListEntry(c) => f(
                 ty::CHANNEL_LIST_ENTRY,
@@ -987,10 +983,9 @@ impl ServerMsg {
                 ty::DIRECT_BROWSE_ACCEPT,
                 o().word(nick).num(ip_to_u32(*ip)).num(port).finish(),
             ),
-            Self::DirectBrowseError { nick, text } => f(
-                ty::DIRECT_BROWSE_ERROR,
-                o().word(nick).quoted(text).finish(),
-            ),
+            Self::DirectBrowseError { nick, text } => {
+                f(ty::DIRECT_BROWSE_ERROR, o().word(nick).text(text).finish())
+            }
             Self::PingServer(t) => f(ty::PING_SERVER, o().rest(t).finish()),
             Self::PingUser(p) => f(ty::PING_USER, o().word(&p.nick).rest(&p.text).finish()),
             Self::Pong(p) => f(ty::PONG_USER, o().word(&p.nick).rest(&p.text).finish()),

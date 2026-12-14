@@ -23,9 +23,12 @@ again to the same message, and the cipher targets check that encryption and decr
 | `udp_message` | `udp::UdpMessage` payloads and the `M` relay bodies |
 | `plink` | primary-link `PFrame`s and their typed bodies (search frames included) |
 | `direct_transfer` | the plain-text direct transfer lines, push reply, range records, size text |
-| `cache_data` | node lists, cache session prefix, blocklist |
+| `cache_data` | node lists, cache session prefix, blocklist (merged and first-match lookups agree) |
 | `search_text` | keyword parsing and matching, hash queries, media codes |
 | `wpnp_cipher` | UDP cipher on arbitrary datagrams, stream cipher and chain cipher round trips |
+| `cipher_keys` | key blocks (generate/id/mangle), handshake pairs, mirrored session keys, token generate/validate |
+| `udp_tx_data` | the `J`/`L` data bodies: PM, browse open/opened/chunk request/chunk, chunk packing |
+| `types_misc` | channel names, peer IDs, queue status, user-name assignment, file hashes, failure classification |
 | `nap_client_msg`, `nap_server_msg`, `nap_link_msg` | `opennap::proto` message decoders |
 | `nap_framing` | `opennap::proto` framing codec, size reply and argument reader |
 

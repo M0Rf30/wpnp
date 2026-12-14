@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use super::actor::Actor;
 use super::config::PeerConfig;
-use super::core::{Core, frame, lossy, mode, notice, unix_now};
+use super::core::{Core, after, frame, lossy, mode, notice, unix_now};
 use super::files::md5_or_zeros;
 use super::{LinkId, NapAccount, ServerEvent, UserId};
 use crate::proto::{
@@ -23,6 +23,9 @@ use crate::proto::{
 
 mod incoming;
 mod relay;
+
+/// Servers a network may have as far as this one knows; peers announcing more are cut off.
+const MAX_SERVERS: usize = 4096;
 
 /// A connected, authenticated peer server.
 pub(crate) struct Link {
@@ -246,7 +249,7 @@ impl Core {
                     port: self.listen_port,
                     peer: NapText::from(s.name.as_str()),
                     peer_port: s.port,
-                    hops: s.hops + 1,
+                    hops: s.hops.saturating_add(1),
                 }
                 .encode(),
             );
@@ -465,7 +468,7 @@ impl Core {
             let due = self.dial_state.get(&p.name).is_none_or(|t| *t <= now);
             if due {
                 self.dial_state
-                    .insert(p.name.clone(), now + self.cfg.link_retry);
+                    .insert(p.name.clone(), after(now, self.cfg.link_retry));
                 let _ = self.dial.try_send(super::core::DialRequest { peer: p });
             }
         }

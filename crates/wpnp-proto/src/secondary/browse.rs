@@ -2,6 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 
+use super::check_peer_user;
 use crate::Payload;
 use crate::error::Result;
 use crate::types::{PeerId, SharedFile, UserName};
@@ -23,10 +24,12 @@ macro_rules! peer_user_message {
                 let mut r = Reader::new(stringify!($name), payload);
                 let peer = PeerId(r.cstr("peer ID")?);
                 let user = UserName(r.cstr("user name")?);
+                check_peer_user(stringify!($name), &peer, &user)?;
                 Ok(Self { peer, user })
             }
 
             fn encode(&self, dst: &mut BytesMut) -> Result<()> {
+                check_peer_user(stringify!($name), &self.peer, &self.user)?;
                 put_cstr(dst, &self.peer.0);
                 put_cstr(dst, &self.user.0);
                 Ok(())

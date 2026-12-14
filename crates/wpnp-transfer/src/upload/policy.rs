@@ -17,7 +17,9 @@ pub enum Admission {
     Allow,
     /// Do not start it now even if a slot is free: queue it (when the downloader asked to be
     /// queued and the queue has room; otherwise answer busy). Once queued it is promoted by the
-    /// normal rules, in queue order.
+    /// normal rules, in queue order: when a slot is free, at the next housekeeping tick
+    /// ([`TransferConfig::tick_interval`](crate::TransferConfig::tick_interval)); the policy is
+    /// not asked again.
     Queue,
     /// Answer busy, with the current queue length.
     Busy,

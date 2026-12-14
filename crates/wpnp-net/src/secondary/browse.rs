@@ -38,6 +38,8 @@ pub struct SecondaryBrowseStream {
     end: Frame,
     count: usize,
     max: usize,
+    bytes: usize,
+    max_bytes: usize,
     /// The actor no longer routes entries to this stream.
     finished: bool,
 }
@@ -47,7 +49,7 @@ impl SecondaryBrowseStream {
         rx: Receiver<BrowseMsg>,
         overflow: Arc<AtomicBool>,
         timeout: Duration,
-        max: usize,
+        (max, max_bytes): (usize, usize),
         key: Vec<u8>,
         end: Frame,
         shared: Arc<Shared>,
@@ -61,6 +63,8 @@ impl SecondaryBrowseStream {
             end,
             count: 0,
             max,
+            bytes: 0,
+            max_bytes,
             finished: false,
         }
     }
@@ -75,7 +79,8 @@ impl SecondaryBrowseStream {
     fn abort(&mut self) {
         if !self.finished {
             self.finished = true;
-            self.shared.abort_browse(&self.key, self.end.clone());
+            self.shared
+                .abort_browse(&self.key, &self.overflow, self.end.clone());
         }
     }
 
@@ -117,6 +122,15 @@ impl Stream for SecondaryBrowseStream {
                     let len = this.count + 1;
                     this.abort();
                     return Poll::Ready(Some(Err(Error::TooLarge { len, max: this.max })));
+                }
+                this.bytes = this.bytes.saturating_add(f.path.as_bytes().len());
+                if this.bytes > this.max_bytes {
+                    let len = this.bytes;
+                    this.abort();
+                    return Poll::Ready(Some(Err(Error::TooLarge {
+                        len,
+                        max: this.max_bytes,
+                    })));
                 }
                 this.count += 1;
                 return Poll::Ready(Some(Ok(*f)));

@@ -315,6 +315,12 @@ pub struct ServerConfig {
     pub link_retry: Duration,
     /// Links allowed at once.
     pub max_links: usize,
+    /// Adopt account records of peers (`10014`) that create or raise a `Moderator`/`Admin`/
+    /// `Elite` account, or change the password or level of one (07 §12.8 has the older record
+    /// win, whatever its level, so the default follows it). Switch it off when a peer's
+    /// operators are not trusted with your staff accounts: such records are then ignored, and
+    /// staff accounts only change on the server they are administered on.
+    pub link_adopt_staff: bool,
     /// A peer whose clock (`10023`) differs by more than this is reported to moderators
     /// (07 §12.4; 0: no report). Default 30 s.
     pub warn_time_delta: Duration,
@@ -392,11 +398,15 @@ impl Default for ServerConfig {
             link_ping_interval: Duration::from_secs(60),
             link_retry: Duration::from_secs(30),
             max_links: 16,
+            link_adopt_staff: true,
             warn_time_delta: Duration::from_secs(30),
             max_time_delta: Duration::from_secs(90),
         }
     }
 }
+
+/// The longest timer `810` and `[variables]` accept: ten years, in seconds.
+const MAX_SECS: u64 = 10 * 365 * 86400;
 
 type Setter = fn(&mut ServerConfig, &str) -> bool;
 type Getter = fn(&ServerConfig) -> String;
@@ -458,11 +468,12 @@ macro_rules! var_set {
     };
     (secs, $e:expr, $v:expr) => {
         match $v.parse::<u64>() {
-            Ok(n) => {
+            // a timer longer than this is a typo, and would overflow the clock sums
+            Ok(n) if n <= MAX_SECS => {
                 $e = Duration::from_secs(n);
                 true
             }
-            Err(_) => false,
+            _ => false,
         }
     };
     (level, $e:expr, $v:expr) => {
@@ -513,6 +524,7 @@ vars! {
     "nick_expire_days" => nick_expire_days: num,
     "break_mx_queue" => break_mx_queue: bool,
     "block_winmx" => block_winmx: bool,
+    "link_adopt_staff" => link_adopt_staff: bool,
     "default_level" => default_level: level,
     "level_to_set_flags" => level_to_set_flags: level,
     "warn_time_delta" => warn_time_delta: secs,
@@ -567,6 +579,9 @@ mod tests {
         c.set_var("login_timeout", "5").unwrap();
         assert_eq!(c.login_timeout, Duration::from_secs(5));
         assert!(c.set_var("max_shared", "x").is_err());
+        // a timer that would overflow the clock is refused and leaves the value alone
+        assert!(c.set_var("login_timeout", &u64::MAX.to_string()).is_err());
+        assert_eq!(c.login_timeout, Duration::from_secs(5));
         assert!(c.set_var("nope", "1").is_err());
         c.set_var("default_level", "leech").unwrap();
         assert_eq!(c.default_level, Level::Leech);

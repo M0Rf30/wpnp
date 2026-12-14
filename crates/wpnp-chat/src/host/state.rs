@@ -70,6 +70,9 @@ pub(super) struct State {
     pub(super) bans: Vec<Ban>,
     pub(super) next_id: u64,
     pub(super) overflow: Vec<u64>,
+    /// Connections still logging in, in total and per peer address.
+    pub(super) pending: usize,
+    pub(super) pending_by_ip: HashMap<IpAddr, usize>,
     /// Failed `/login` attempts per peer address: count and start of the counting window.
     pub(super) login_fails: HashMap<IpAddr, (u32, Instant)>,
     pub(super) events: mpsc::Sender<HostEvent>,
@@ -132,6 +135,8 @@ impl State {
             bans: Vec::new(),
             next_id: 1,
             overflow: Vec::new(),
+            pending: 0,
+            pending_by_ip: HashMap::new(),
             login_fails: HashMap::new(),
             events,
             dropped,
@@ -468,6 +473,7 @@ impl State {
             flood: VecDeque::new(),
         });
         self.announce_join(&entry, ip);
+        self.emit(HostEvent::Accepted { peer });
         self.emit(HostEvent::Joined {
             name: entry.name.clone(),
             peer: ip,
@@ -513,11 +519,17 @@ impl State {
         self.emit(HostEvent::UserChanged { name });
     }
 
-    /// `0x65`: returns false when the new name is rejected and the connection must close.
+    /// `0x65`: returns false when the new name is rejected or the user floods and the
+    /// connection must close. Counts towards flood control like a chat line: every change goes
+    /// to every user. An update that changes nothing is not announced.
     pub(super) fn info_update(&mut self, id: u64, upd: &InfoUpdate) -> bool {
         let Some(idx) = self.pos(id) else {
             return false;
         };
+        if self.flooding(idx) {
+            self.flood_kick(id);
+            return false;
+        }
         let name = upd.name.as_bytes();
         let peer = self.users[idx].peer;
         if !self.cfg.names.valid_shape(name) || self.name_taken(name, peer, Some(idx)) {
@@ -532,6 +544,9 @@ impl State {
             upd.files,
         );
         entry.flags = flags;
+        if self.users[idx].entry == entry {
+            return true;
+        }
         self.users[idx].entry = entry;
         self.announce_update(idx, old);
         true

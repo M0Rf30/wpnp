@@ -43,6 +43,7 @@ const SAMPLE_RATES: [u32; 8] = [
 
 /// Result of [`analyze`]. Fields may be zero (see [`Analysis::media`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Analysis {
     /// kbit/s.
     pub bitrate: u32,
@@ -53,6 +54,16 @@ pub struct Analysis {
 }
 
 impl Analysis {
+    /// An analysis result from its parts.
+    #[must_use]
+    pub fn new(bitrate: u32, sample_rate: u32, duration: u32) -> Self {
+        Self {
+            bitrate,
+            sample_rate,
+            duration,
+        }
+    }
+
     /// The values written to the file index: the defaults of 05-transfer §7.2 when the bitrate is
     /// 0, otherwise the analysed ones.
     #[must_use]

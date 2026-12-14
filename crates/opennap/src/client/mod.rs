@@ -271,7 +271,7 @@ impl NapClient {
         for attempt in 0..policy.max_attempts.max(1) {
             if attempt > 0 {
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(policy.max_delay);
+                delay = delay.saturating_mul(2).min(policy.max_delay);
             }
             for &addr in addrs {
                 match connect(addr).await {
@@ -384,7 +384,7 @@ impl NapClient {
 
     /// Browse a user through the server (`211` → `212` … `213`).
     pub async fn browse(&self, nick: impl Into<NapText>) -> Result<Browse> {
-        let nick = nick.into();
+        let nick = name(nick, "nick is empty or contains a space or quote")?;
         self.request(
             |reply| Cmd::Browse {
                 nick,
@@ -403,7 +403,7 @@ impl NapClient {
         let (tx, rx) = mpsc::unbounded_channel();
         let (end, end_rx) = oneshot::channel();
         self.cmd(Cmd::BrowseStream {
-            nick: nick.into(),
+            nick: name(nick, "nick is empty or contains a space or quote")?,
             max: None,
             tx,
             end,
@@ -413,12 +413,18 @@ impl NapClient {
 
     /// Browse a user directly (`640`/`641`, then `GETLIST` or the target's `SENDLIST`).
     pub async fn browse_direct(&self, nick: impl Into<NapText>) -> Result<Browse> {
-        let nick = nick.into();
+        let nick = name(nick, "nick is empty or contains a space or quote")?;
         let cfg = &self.h.sh.cfg;
         let conn = self.open_direct(&nick).await?;
         tokio::time::timeout(
             cfg.browse_timeout,
-            read_list(conn, nick, cfg.max_browse_entries, cfg.data_idle_timeout),
+            read_list(
+                conn,
+                nick,
+                cfg.max_browse_entries,
+                cfg.max_browse_bytes,
+                cfg.data_idle_timeout,
+            ),
         )
         .await
         .map_err(|_| Error::Timeout("browse"))?
@@ -428,7 +434,7 @@ impl NapClient {
     /// first (an error here is returned); read errors and the browse timeout end the stream
     /// without a [`summary`](NapBrowseStream::summary). See [`NapBrowseStream`].
     pub async fn browse_direct_stream(&self, nick: impl Into<NapText>) -> Result<NapBrowseStream> {
-        let nick = nick.into();
+        let nick = name(nick, "nick is empty or contains a space or quote")?;
         let conn = self.open_direct(&nick).await?;
         let sh = Arc::clone(&self.h.sh);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -442,6 +448,7 @@ impl NapClient {
                     conn,
                     nick,
                     cfg.max_browse_entries,
+                    cfg.max_browse_bytes,
                     cfg.data_idle_timeout,
                     |f| {
                         files += 1;
@@ -501,7 +508,7 @@ impl NapClient {
 
     /// Who is `nick` (`603` → `604`/`605`).
     pub async fn whois(&self, nick: impl Into<NapText>) -> Result<NapWhoisReply> {
-        let nick = nick.into();
+        let nick = name(nick, "nick is empty or contains a space or quote")?;
         self.request(|reply| Cmd::Whois { nick, reply }, self.limit(), "whois")
             .await
     }
@@ -509,14 +516,14 @@ impl NapClient {
     /// Send a private message (`205`). Refusals arrive as [`NapEvent::Notice`].
     pub fn send_pm(&self, nick: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::PrivateMsg {
-            nick: nick.into(),
+            nick: name(nick, "nick is empty or contains a space or quote")?,
             text: text.into(),
         })
     }
 
     /// Ping a user (`751` → `752`) and measure the round trip.
     pub async fn ping(&self, nick: impl Into<NapText>) -> Result<Duration> {
-        let nick = nick.into();
+        let nick = name(nick, "nick is empty or contains a space or quote")?;
         self.request(|reply| Cmd::Ping { nick, reply }, self.limit(), "ping")
             .await
     }
@@ -528,22 +535,34 @@ impl NapClient {
 
     /// Add a user to the hotlist (`207`); `209`/`210` events follow.
     pub fn hotlist_add(&self, nick: impl Into<NapText>) -> Result<()> {
-        self.send(ClientMsg::HotlistAdd(nick.into()))
+        self.send(ClientMsg::HotlistAdd(name(
+            nick,
+            "nick is empty or contains a space or quote",
+        )?))
     }
 
     /// Remove a user from the hotlist (`303`).
     pub fn hotlist_remove(&self, nick: impl Into<NapText>) -> Result<()> {
-        self.send(ClientMsg::HotlistRemove(nick.into()))
+        self.send(ClientMsg::HotlistRemove(name(
+            nick,
+            "nick is empty or contains a space or quote",
+        )?))
     }
 
     /// Ignore a user (`322`).
     pub fn ignore(&self, nick: impl Into<NapText>) -> Result<()> {
-        self.send(ClientMsg::IgnoreAdd(nick.into()))
+        self.send(ClientMsg::IgnoreAdd(name(
+            nick,
+            "nick is empty or contains a space or quote",
+        )?))
     }
 
     /// Stop ignoring a user (`323`).
     pub fn unignore(&self, nick: impl Into<NapText>) -> Result<()> {
-        self.send(ClientMsg::IgnoreRemove(nick.into()))
+        self.send(ClientMsg::IgnoreRemove(name(
+            nick,
+            "nick is empty or contains a space or quote",
+        )?))
     }
 
     /// Clear the ignore list (`326`).
@@ -581,20 +600,23 @@ impl NapClient {
     /// Join a channel (`400`); returns the member list when `409` arrives. A refusal
     /// (`404 "channel join failed: …"`) is an [`Error::Refused`].
     pub async fn join(&self, channel: impl Into<NapText>) -> Result<ChannelJoin> {
-        let channel = channel.into();
+        let channel = name(channel, "channel is empty or contains a space or quote")?;
         self.request(|reply| Cmd::Join { channel, reply }, self.limit(), "join")
             .await
     }
 
     /// Leave a channel (`401`); [`ChannelEvent::Parted`] follows.
     pub fn part(&self, channel: impl Into<NapText>) -> Result<()> {
-        self.send(ClientMsg::Part(channel.into()))
+        self.send(ClientMsg::Part(name(
+            channel,
+            "channel is empty or contains a space or quote",
+        )?))
     }
 
     /// Say something in a channel (`402`).
     pub fn say(&self, channel: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::Public {
-            channel: channel.into(),
+            channel: name(channel, "channel is empty or contains a space or quote")?,
             text: text.into(),
         })
     }
@@ -602,7 +624,7 @@ impl NapClient {
     /// Emote in a channel (`824`).
     pub fn emote(&self, channel: impl Into<NapText>, text: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::Emote {
-            channel: channel.into(),
+            channel: name(channel, "channel is empty or contains a space or quote")?,
             text: text.into(),
         })
     }
@@ -610,7 +632,7 @@ impl NapClient {
     /// Set a channel's topic (`410`).
     pub fn set_topic(&self, channel: impl Into<NapText>, topic: impl Into<NapText>) -> Result<()> {
         self.send(ClientMsg::SetTopic {
-            channel: channel.into(),
+            channel: name(channel, "channel is empty or contains a space or quote")?,
             topic: topic.into(),
         })
     }
@@ -637,7 +659,7 @@ impl NapClient {
 
     /// The members of a channel (`830` → `825` … `830`).
     pub async fn channel_users(&self, channel: impl Into<NapText>) -> Result<Vec<ChannelMember>> {
-        let channel = channel.into();
+        let channel = name(channel, "channel is empty or contains a space or quote")?;
         self.request(
             |reply| Cmd::ChannelUsers { channel, reply },
             self.limit(),
@@ -720,6 +742,16 @@ async fn tcp(addr: SocketAddrV4, cfg: &NapClientConfig) -> Result<TcpStream> {
         .map_err(|_| Error::Timeout("connect"))??;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+/// A nick or channel sent as a bare word must survive the encoding: [`Out::word`] would turn a
+/// space into `_` and the request would name another user or channel.
+fn name(v: impl Into<NapText>, what: &'static str) -> Result<NapText> {
+    let v = v.into();
+    if v.is_empty() || !v.iter().copied().all(crate::proto::is_word_byte) {
+        return Err(Error::Invalid(what));
+    }
+    Ok(v)
 }
 
 fn is_busy(t: &NapText) -> bool {

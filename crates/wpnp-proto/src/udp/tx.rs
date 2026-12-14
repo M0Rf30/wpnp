@@ -319,10 +319,16 @@ pub struct BrowseChunkRequest {
 }
 
 impl Payload for BrowseChunkRequest {
-    /// The count is bounded by the data length.
+    /// Fails when the count announces more indices than the data holds.
     fn decode_bytes(p: &Bytes) -> Result<Self> {
         let mut r = Reader::new("BrowseChunkRequest", p);
-        let n = usize::from(r.u8("count")?).min(r.remaining() / 2);
+        let n = usize::from(r.u8("count")?);
+        if n * 2 > r.remaining() {
+            return Err(Error::Truncated {
+                msg: "BrowseChunkRequest",
+                field: "indices",
+            });
+        }
         let mut indices = Vec::with_capacity(n);
         for _ in 0..n {
             indices.push(r.u16("index")?);

@@ -15,7 +15,7 @@ async fn classify_bytes(
     let mut digit = [0u8; 1];
     let bytes = bytes.to_vec();
     let task = tokio::spawn(async move {
-        classify(a, &ClassifyOptions::default())
+        classify(a, ClassifyOptions::default())
             .await
             .expect("classify")
     });
@@ -68,7 +68,7 @@ async fn key_block_carries_its_id_and_continues_into_the_handshake() {
         };
         assert_eq!((got, got_id), (block, id));
         assert_eq!(&consumed[..], &block.0[..]);
-        let conn = accept_block(stream, got, &[pair], &HandshakeOptions::default())
+        let conn = accept_block(stream, got, &[pair], HandshakeOptions::default())
             .await
             .expect("accept");
         assert_eq!(conn.info().pair, pair);
@@ -122,7 +122,7 @@ async fn prefixed_replays_the_consumed_bytes() {
 #[tokio::test]
 async fn early_close_and_silence_are_errors() {
     let (a, mut wire) = duplex(4096);
-    let task = tokio::spawn(async move { classify(a, &ClassifyOptions::default()).await.err() });
+    let task = tokio::spawn(async move { classify(a, ClassifyOptions::default()).await.err() });
     let mut digit = [0u8; 1];
     wire.read_exact(&mut digit).await.expect("digit");
     wire.write_all(b"GE").await.expect("partial");
@@ -134,6 +134,6 @@ async fn early_close_and_silence_are_errors() {
 async fn silent_connector_times_out() {
     let (a, _wire) = duplex(4096);
     let opts = ClassifyOptions::default().with_timeout(Duration::from_secs(8));
-    let err = classify(a, &opts).await.expect_err("timeout");
+    let err = classify(a, opts).await.expect_err("timeout");
     assert!(matches!(err, Error::Timeout(_)));
 }

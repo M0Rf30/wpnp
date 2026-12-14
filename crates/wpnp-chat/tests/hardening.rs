@@ -351,3 +351,132 @@ async fn watchcmds_echoes_the_commands_of_others_without_login_secrets() {
     .await;
     assert!(seen.iter().all(|l| !l.contains("marker1")), "{seen:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn info_updates_count_as_flooding_and_unchanged_ones_are_not_announced() {
+    let mut cfg = HostConfig::local(raw("Lobby"), 6699);
+    cfg.loopback_owner = false;
+    cfg.flood_max = 5;
+    let (host, _hev) = Host::new(cfg).unwrap();
+    let (alice, mut aev) = duplex_client(&host, ChatClientConfig::new(user(ALICE))).await;
+
+    // Same values as at login: nothing changed, nothing is broadcast.
+    let (line_type, files) = (host.users()[0].entry.line_type, host.users()[0].entry.files);
+    alice.update_files(line_type, files).unwrap();
+    alice.send_chat("marker").unwrap();
+    loop {
+        match aev.recv().await.expect("event stream ended") {
+            ChatEvent::UserUpdated { .. } => panic!("an unchanged update was announced"),
+            ChatEvent::Chat { .. } => break,
+            _ => {}
+        }
+    }
+
+    // A tight loop of real changes is flood and ends the connection.
+    for files in 1..=10 {
+        if alice.update_files(line_type, files).is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let why = loop {
+        if let ChatEvent::Disconnected(why) = aev.recv().await.expect("event stream ended") {
+            break why;
+        }
+    };
+    assert!(
+        matches!(why, wpnp_chat::ChatDisconnect::PeerClosed),
+        "{why:?}"
+    );
+    assert_eq!(host.user_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connections_that_never_log_in_cannot_exhaust_the_host() {
+    let mut cfg = HostConfig::local(raw("Lobby"), 6699);
+    cfg.loopback_owner = false;
+    cfg.max_pending_per_ip = 2;
+    let (host, mut hev) = Host::new(cfg).unwrap();
+
+    // Two silent connections from one address use up its allowance.
+    let mut silent = Vec::new();
+    for _ in 0..2 {
+        let (ours, theirs) = duplex(1024);
+        let h = host.clone();
+        tokio::spawn(async move { h.serve(theirs, remote(7)).await });
+        silent.push(ours);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The third is closed at once instead of waiting for a handshake.
+    let (_ours, theirs) = duplex(1024);
+    let third = tokio::time::timeout(Duration::from_secs(1), host.serve(theirs, remote(7))).await;
+    assert!(matches!(third, Ok(Ok(()))), "{third:?}");
+    let mut refused = false;
+    while let Some(ev) = hev.try_recv() {
+        refused |= matches!(
+            ev,
+            HostEvent::Rejected {
+                reason: RejectReason::TooManyPending,
+                ..
+            }
+        );
+    }
+    assert!(refused, "the refusal is reported");
+
+    // Other addresses are not affected, and the allowance returns when the silent ones go.
+    drop(silent);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (a, b) = duplex(16 * 1024);
+    let h = host.clone();
+    tokio::spawn(async move { h.serve(b, remote(7)).await });
+    ChatClient::connect_stream(
+        a,
+        &host.channel_name(),
+        None,
+        ChatClientConfig::new(user(ALICE)),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_last_handle_ends_the_session() {
+    let host = quiet_host();
+    let (alice, mut aev) = duplex_client(&host, ChatClientConfig::new(user(ALICE))).await;
+    let other = alice.clone();
+    drop(alice);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.user_count(), 1, "a clone keeps the session");
+    assert!(!other.is_closed());
+
+    drop(other);
+    let why = loop {
+        if let ChatEvent::Disconnected(why) = aev.recv().await.expect("event stream ended") {
+            break why;
+        }
+    };
+    assert!(
+        matches!(why, wpnp_chat::ChatDisconnect::Shutdown),
+        "{why:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(host.user_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_host_reports_accepted_before_joined() {
+    let mut cfg = HostConfig::local(raw("Lobby"), 6699);
+    cfg.loopback_owner = false;
+    let (host, mut hev) = Host::new(cfg).unwrap();
+    let _alice = duplex_client(&host, ChatClientConfig::new(user(ALICE))).await;
+    let mut kinds = Vec::new();
+    while let Some(ev) = hev.try_recv() {
+        kinds.push(match ev {
+            HostEvent::Accepted { .. } => "accepted",
+            HostEvent::Joined { .. } => "joined",
+            _ => "other",
+        });
+    }
+    assert_eq!(kinds, ["accepted", "joined"]);
+}

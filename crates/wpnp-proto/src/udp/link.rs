@@ -7,7 +7,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use super::{Token, expect_exact, expect_letter, expect_min};
 use crate::Payload;
 use crate::cache::NodeRecord;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::wire::{Reader, put_ipv4};
 
 /// The two constants of `D` and `E` (§7.1): `0x1940` and `0x0001`, meaning **UNVERIFIED**;
@@ -242,7 +242,13 @@ impl Payload for LinkConnect {
         let tcp_port = r.u16("tcp port")?;
         let your_ip = r.ipv4("your ip")?;
         let _constants = r.bytes(4, "constants")?;
-        let m = usize::from(r.u8("peer count")?).min(r.remaining() / 4);
+        let m = usize::from(r.u8("peer count")?);
+        if m * 4 > r.remaining() {
+            return Err(Error::Truncated {
+                msg: "LinkConnect",
+                field: "peers",
+            });
+        }
         let mut peers = Vec::with_capacity(m);
         for _ in 0..m {
             peers.push(r.ipv4("peer")?);

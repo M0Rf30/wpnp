@@ -15,7 +15,7 @@ pub enum Error {
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
     /// A frame announced or carried more payload than the transport allows.
-    #[error("payload of {0} bytes does not fit a frame")]
+    #[error("payload of {0} bytes exceeds the frame size limit")]
     FrameTooLong(usize),
     /// A payload does not follow the message's syntax (07 §1.1).
     #[error("malformed message {ty}: {reason}")]

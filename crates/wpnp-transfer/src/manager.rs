@@ -30,7 +30,7 @@ use wpnp_proto::session::FromPrimary;
 use wpnp_proto::transfer;
 use wpnp_proto::transfer::direct::SendRequest;
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
-use wpnp_share::share::{ScanDiff, ShareIndex};
+use wpnp_share::share::{ScanDiff, ShareFile, ShareIndex};
 use wpnp_share::stream::{Duplex, LineError, read_line};
 
 use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadRequest};
@@ -151,6 +151,35 @@ struct Inner {
     event_capacity: usize,
     limits: Arc<ConnLimits>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Index changes of rescans that the primary has not been told yet (a send failed).
+    pending_index: Mutex<HashMap<RawString, IndexOp>>,
+}
+
+/// What the primary's index still needs for one path.
+enum IndexOp {
+    /// The file is gone.
+    Remove,
+    /// The file is new to the primary.
+    Add(Arc<ShareFile>),
+    /// The primary has an older entry: remove it, then add this one.
+    Replace(Arc<ShareFile>),
+}
+
+impl IndexOp {
+    /// Send this change. A `Replace` whose removal went through becomes an `Add`, so a retry does
+    /// not repeat what the primary already has.
+    fn send(&mut self, sig: &dyn Signal, path: &RawString) -> Result<()> {
+        match self {
+            Self::Remove => sig.index_remove(path.clone()),
+            Self::Add(f) => sig.index_add(&f.index_entry()),
+            Self::Replace(f) => {
+                let f = Arc::clone(f);
+                sig.index_remove(path.clone())?;
+                *self = Self::Add(Arc::clone(&f));
+                sig.index_add(&f.index_entry())
+            }
+        }
+    }
 }
 
 /// The cap on connections [`TransferManager::serve`] handles at once, in total and per address.
@@ -314,6 +343,7 @@ impl TransferManager {
             event_capacity,
             limits: ConnLimits::new(max_connections, max_connections_per_ip),
             tasks: Mutex::new(Vec::new()),
+            pending_index: Mutex::new(HashMap::new()),
         });
         let mgr = Self { inner };
         mgr.inner.uploads.publish_current();
@@ -379,6 +409,8 @@ impl TransferManager {
     /// here; a login carries it ([`Snapshot::index_entries`](wpnp_share::share::Snapshot::index_entries)).
     pub fn reattach(&self, signal: Arc<dyn Signal>, local_name: UserName) {
         self.inner.signal.set(Some(signal));
+        // The login of the new session carries the whole index.
+        self.clear_pending_index();
         self.inner.uploads.set_local(local_name);
         self.inner.uploads.reset_session();
         self.inner.uploads.publish_current();
@@ -394,6 +426,7 @@ impl TransferManager {
     /// [`reattach`](Self::reattach); new downloads are refused until the next one.
     pub fn detach(&self) {
         self.inner.signal.set(None);
+        self.clear_pending_index();
         self.inner.downloads.on_disconnect();
         self.inner.uploads.reset_session();
     }
@@ -502,37 +535,26 @@ impl TransferManager {
     /// limit. `false` when there is no such upload. The limit ends with the upload.
     #[allow(clippy::must_use_candidate)]
     pub fn set_upload_rate(&self, id: u64, rate: Option<u64>) -> bool {
-        if !self.inner.uploads.knows(id) {
-            return false;
-        }
-        self.inner.uploads.flows().set_rate(id, rate);
-        true
+        self.inner.uploads.set_rate(id, rate)
     }
 
     /// Limit the speed of download `id` (running or paused), on top of the total limit. `false`
     /// when there is no such download. A paused download keeps its limit for the resume.
     #[allow(clippy::must_use_candidate)]
     pub fn set_download_rate(&self, id: u64, rate: Option<u64>) -> bool {
-        if !self.inner.downloads.knows(id) {
-            return false;
-        }
-        self.inner.downloads.flows().set_rate(id, rate);
-        true
+        self.inner.downloads.set_rate(id, rate)
     }
 
     /// Rescan the shared folders and send the changes to the primary (`0x0FA1`/`0x0FA2`).
+    ///
+    /// The local index is updated first. When a change cannot be sent (the send queue is full, the
+    /// session is gone) the call fails, the [`TransferEvent::Scan`] event is still emitted, and
+    /// the unsent changes are kept and sent by the next rescan, even one that finds nothing new.
+    /// They are dropped by [`detach`](Self::detach) and [`reattach`](Self::reattach): a new
+    /// login carries the whole index.
     pub async fn rescan(&self) -> Result<ScanDiff> {
         let diff = self.inner.share.rescan().await?;
-        let sig = &*self.inner.signal;
-        for path in &diff.removed {
-            sig.index_remove(path.clone())?;
-        }
-        for f in &diff.changed {
-            sig.index_remove(f.path.clone())?;
-        }
-        for f in diff.added.iter().chain(&diff.changed) {
-            sig.index_add(&f.index_entry())?;
-        }
+        let pushed = self.push_index(&diff);
         self.inner.events.emit(TransferEvent::Scan(ScanSummary {
             added: diff.added.len(),
             changed: diff.changed.len(),
@@ -542,7 +564,56 @@ impl TransferManager {
             cache_hits: diff.cache_hits,
             total: self.inner.share.snapshot().len(),
         }));
+        pushed?;
         Ok(diff)
+    }
+
+    fn clear_pending_index(&self) {
+        self.inner
+            .pending_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Add `diff` to the changes the primary has not got yet and send them all. What fails to go
+    /// stays for the next call.
+    fn push_index(&self, diff: &ScanDiff) -> Result<()> {
+        // Held to the end (nothing here waits): two rescans cannot interleave their sends.
+        let mut pending = self
+            .inner
+            .pending_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for path in &diff.removed {
+            pending.insert(path.clone(), IndexOp::Remove);
+        }
+        for f in &diff.added {
+            // A path whose removal was not sent yet is still in the primary's index.
+            let op = match pending.get(&f.path) {
+                Some(_) => IndexOp::Replace(Arc::clone(f)),
+                None => IndexOp::Add(Arc::clone(f)),
+            };
+            pending.insert(f.path.clone(), op);
+        }
+        for f in &diff.changed {
+            // An unsent addition means the primary has no older entry to remove.
+            let op = match pending.get(&f.path) {
+                Some(IndexOp::Add(_)) => IndexOp::Add(Arc::clone(f)),
+                _ => IndexOp::Replace(Arc::clone(f)),
+            };
+            pending.insert(f.path.clone(), op);
+        }
+        let sig = &*self.inner.signal;
+        let mut todo = pending.drain().collect::<Vec<_>>().into_iter();
+        while let Some((path, mut op)) = todo.next() {
+            if let Err(e) = op.send(sig, &path) {
+                pending.insert(path, op);
+                pending.extend(todo);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Handle a transfer frame of the primary. `Ok(false)` when the frame is not a transfer
@@ -632,6 +703,7 @@ impl TransferManager {
                     Ok(req) => self.inner.downloads.on_send(stream, &req),
                     Err(LineError::Invalid) => tracing::debug!("malformed SEND line"),
                     Err(LineError::Io(e)) => tracing::debug!(error = %e, "SEND: no request line"),
+                    Err(_) => tracing::debug!("SEND: request line refused"),
                 }
                 None
             }
@@ -669,7 +741,7 @@ impl TransferManager {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let _ = sock.set_nodelay(true);
-                    match classify(sock, &opts).await {
+                    match classify(sock, opts).await {
                         Ok(incoming) => {
                             if let Some(rest) = mgr.handle_incoming(incoming).await
                                 && other.try_send(rest).is_err()

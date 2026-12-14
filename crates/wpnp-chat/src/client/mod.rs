@@ -22,7 +22,8 @@ use tokio::time::{Instant, sleep_until, timeout};
 use wpnp_cipher::HandshakePair;
 use wpnp_net::conn::{self, FrameReader, FrameWriter};
 use wpnp_proto::chat::{
-    ChannelName, ClientMessage, HostMessage, InfoUpdate, Login, Outgoing, UserEntry,
+    ChannelName, ClientMessage, HostMessage, InfoUpdate, Login, MAX_USERS, Outgoing, UserEntry,
+    UserKey,
 };
 use wpnp_proto::frame::Frame;
 use wpnp_proto::types::{LineType, RawString, UserName};
@@ -47,9 +48,50 @@ struct State {
     users: Vec<UserEntry>,
 }
 
+impl State {
+    /// Record `entry`: replaces the entry with the same key in place, else appends it while the
+    /// channel's user limit allows ([`MAX_USERS`]); a host cannot grow the list beyond it.
+    fn upsert_user(&mut self, entry: UserEntry) {
+        if let Some(slot) = self.users.iter_mut().find(|u| same_user(u, &entry.key())) {
+            *slot = entry;
+        } else if self.users.len() < MAX_USERS as usize {
+            self.users.push(entry);
+        }
+    }
+
+    /// `old` became `new` (`0x74`): in place, so the list keeps its order of arrival.
+    fn update_user(&mut self, old: &UserKey, new: UserEntry) {
+        let Some(i) = self.users.iter().position(|u| same_user(u, old)) else {
+            self.upsert_user(new);
+            return;
+        };
+        let key = new.key();
+        self.users[i] = new;
+        if *old != key {
+            // The new identity may already be listed: keep one entry.
+            let mut seen = false;
+            self.users
+                .retain(|u| !same_user(u, &key) || !std::mem::replace(&mut seen, true));
+        }
+    }
+
+    fn push_motd(&mut self, line: RawString, max: usize) {
+        self.motd.push(line);
+        if self.motd.len() > max {
+            let excess = self.motd.len() - max;
+            self.motd.drain(..excess);
+        }
+    }
+}
+
+fn same_user(u: &UserEntry, key: &UserKey) -> bool {
+    u.name == key.name && u.ip == key.ip && u.port == key.port
+}
+
+/// What a session shares with its handles: the state and the user's own name. Not the command
+/// sender: the session ends when the last handle (the last sender) is dropped.
 #[derive(Debug)]
 struct Shared {
-    cmd: mpsc::Sender<Command>,
     state: Mutex<State>,
     me: UserName,
 }
@@ -58,6 +100,7 @@ struct Shared {
 /// dropped or [`shutdown`](Self::shutdown) is called.
 #[derive(Clone, Debug)]
 pub struct ChatClient {
+    cmd: mpsc::Sender<Command>,
     shared: Arc<Shared>,
 }
 
@@ -74,6 +117,7 @@ struct Core {
     shared: Arc<Shared>,
     peer: SocketAddrV4,
     joined: bool,
+    max_motd: usize,
 }
 
 impl Core {
@@ -101,11 +145,7 @@ impl Core {
 
     fn user_joined(&mut self, entry: UserEntry, real_ip: Option<std::net::Ipv4Addr>) {
         let own = entry.name == self.shared.me;
-        {
-            let mut st = self.state();
-            st.users.retain(|u| u.key() != entry.key());
-            st.users.push(entry.clone());
-        }
+        self.state().upsert_user(entry.clone());
         self.emit(ChatEvent::UserJoined { entry, real_ip });
         if own && !self.joined {
             self.joined = true;
@@ -114,11 +154,7 @@ impl Core {
     }
 
     fn user_listed(&mut self, entry: UserEntry) {
-        {
-            let mut st = self.state();
-            st.users.retain(|u| u.key() != entry.key());
-            st.users.push(entry.clone());
-        }
+        self.state().upsert_user(entry.clone());
         self.emit(ChatEvent::UserListed(entry));
     }
 
@@ -138,7 +174,8 @@ impl Core {
                 self.emit(ChatEvent::Topic(t));
             }
             HostMessage::Motd(t) => {
-                self.state().motd.push(t.clone());
+                let max = self.max_motd;
+                self.state().push_motd(t.clone(), max);
                 self.emit(ChatEvent::Motd(t));
             }
             HostMessage::Renamed(base) => {
@@ -150,15 +187,11 @@ impl Core {
             HostMessage::UserJoinedReal(r) => self.user_joined(r.entry, Some(r.real_ip)),
             HostMessage::UserListed(e) | HostMessage::LegacyListed(e) => self.user_listed(e),
             HostMessage::UserLeft(k) => {
-                self.state().users.retain(|u| u.key() != k);
+                self.state().users.retain(|u| !same_user(u, &k));
                 self.emit(ChatEvent::UserLeft(k));
             }
             HostMessage::UserUpdated(u) | HostMessage::LegacyUpdated(u) => {
-                {
-                    let mut st = self.state();
-                    st.users.retain(|e| e.key() != u.old);
-                    st.users.push(u.new.clone());
-                }
+                self.state().update_user(&u.old, u.new.clone());
                 self.emit(ChatEvent::UserUpdated {
                     old: u.old,
                     new: u.new,
@@ -230,7 +263,7 @@ impl ChatClient {
         redirected_from: Option<&RawString>,
         cfg: &ChatClientConfig,
     ) -> Result<(Self, ChatEvents)> {
-        let c = conn::connect_tcp(channel.addr, HandshakePair::Chat, &cfg.handshake)
+        let c = conn::connect_tcp(channel.addr, HandshakePair::Chat, cfg.handshake.clone())
             .await?
             .into_session()?;
         let (_, reader, writer) = c.into_split();
@@ -248,7 +281,7 @@ impl ChatClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let c = conn::connect(stream, HandshakePair::Chat, &cfg.handshake)
+        let c = conn::connect(stream, HandshakePair::Chat, cfg.handshake.clone())
             .await?
             .into_session()?;
         let (_, reader, writer) = c.into_split();
@@ -288,7 +321,6 @@ impl ChatClient {
         let (ev_tx, ev_rx) = mpsc::channel(cfg.event_capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
-            cmd: cmd_tx,
             state: Mutex::new(State {
                 channel: channel.clone(),
                 topic: None,
@@ -303,6 +335,7 @@ impl ChatClient {
             shared: Arc::clone(&shared),
             peer: channel.addr,
             joined: false,
+            max_motd: cfg.max_motd_lines,
         };
 
         let join = async {
@@ -330,7 +363,13 @@ impl ChatClient {
             write_timeout: cfg.write_timeout,
         };
         tokio::spawn(actor.run());
-        Ok((Self { shared }, ChatEvents::new(ev_rx, dropped)))
+        Ok((
+            Self {
+                cmd: cmd_tx,
+                shared,
+            },
+            ChatEvents::new(ev_rx, dropped),
+        ))
     }
 
     /// The channel as the client knows it (updated by renames).
@@ -357,7 +396,8 @@ impl ChatClient {
         self.state().topic.clone()
     }
 
-    /// The MOTD lines received so far.
+    /// The most recent MOTD lines received, at most
+    /// [`max_motd_lines`](ChatClientConfig::max_motd_lines).
     #[must_use]
     pub fn motd(&self) -> Vec<RawString> {
         self.state().motd.clone()
@@ -366,7 +406,7 @@ impl ChatClient {
     /// True once the session task has ended.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.shared.cmd.is_closed()
+        self.cmd.is_closed()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -377,8 +417,7 @@ impl ChatClient {
     }
 
     fn send_msg(&self, msg: &ClientMessage) -> Result<()> {
-        self.shared
-            .cmd
+        self.cmd
             .try_send(Command::Send(msg.to_frame()?))
             .map_err(|e| match e {
                 TrySendError::Full(_) => Error::QueueFull,
@@ -433,7 +472,7 @@ impl ChatClient {
     /// Flush what is queued, close the connection and wait until the session task has ended.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.shared.cmd.send(Command::Shutdown(tx)).await.is_ok() {
+        if self.cmd.send(Command::Shutdown(tx)).await.is_ok() {
             let _ = rx.await;
         }
     }
@@ -513,5 +552,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Actor<S> {
                 () = sleep_until(last_recv + self.idle) => return ChatDisconnect::Timeout,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use super::*;
+
+    fn entry(n: u32) -> UserEntry {
+        UserEntry::new(
+            UserName(crate::raw(format!("user{n}").as_bytes())),
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 6699),
+            LineType::Dsl,
+            n,
+        )
+    }
+
+    fn state() -> State {
+        State {
+            channel: ChannelName::new(
+                crate::raw(b"Lobby"),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+            ),
+            topic: None,
+            motd: Vec::new(),
+            users: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_host_cannot_grow_the_user_list_beyond_the_channel_limit() {
+        let mut st = state();
+        for n in 0..MAX_USERS + 50 {
+            st.upsert_user(entry(n));
+        }
+        assert_eq!(st.users.len(), MAX_USERS as usize);
+        // Known users still update in place.
+        let mut changed = entry(3);
+        changed.files = 999;
+        st.upsert_user(changed);
+        assert_eq!(
+            (st.users.len(), st.users[3].files),
+            (MAX_USERS as usize, 999)
+        );
+    }
+
+    #[test]
+    fn updates_keep_the_order_of_arrival() {
+        let mut st = state();
+        for n in 0..3 {
+            st.upsert_user(entry(n));
+        }
+        // 0x74: user1 becomes user9; it keeps its place.
+        st.update_user(&entry(1).key(), entry(9));
+        let names: Vec<_> = st.users.iter().map(|u| u.name.to_string()).collect();
+        assert_eq!(names, ["user0", "user9", "user2"]);
+        // An update to an identity that is listed already leaves one entry.
+        st.update_user(&entry(0).key(), entry(2));
+        assert_eq!(st.users.len(), 2);
+    }
+
+    #[test]
+    fn the_motd_keeps_only_the_latest_lines() {
+        let mut st = state();
+        for n in 0..10 {
+            st.push_motd(crate::raw(format!("line {n}").as_bytes()), 4);
+        }
+        let lines: Vec<_> = st.motd.iter().map(ToString::to_string).collect();
+        assert_eq!(lines, ["line 6", "line 7", "line 8", "line 9"]);
     }
 }

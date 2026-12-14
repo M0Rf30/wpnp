@@ -10,7 +10,7 @@ use wpnp_net::conn::{Connection, FrameReader};
 use wpnp_proto::chat::{ClientMessage, HostMessage, Login};
 
 use super::state::{Registered, Rejection};
-use super::{Host, HostEvent, RejectReason};
+use super::{Host, PendingGuard, RejectReason};
 use crate::error::{Error, Result};
 
 /// Time one frame may take to be written before the peer counts as stalled.
@@ -49,7 +49,13 @@ async fn read_hello<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-pub(super) async fn run<S>(host: Host, conn: Connection<S>, peer: SocketAddr) -> Result<()>
+/// Run the session of an admitted connection. `pending` is released once the login is settled.
+pub(super) async fn run<S>(
+    host: Host,
+    conn: Connection<S>,
+    peer: SocketAddr,
+    pending: PendingGuard,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -93,7 +99,7 @@ where
             return Ok(());
         }
     };
-    host.with(|s| s.emit(HostEvent::Accepted { peer }));
+    drop(pending);
 
     for f in initial {
         if !matches!(timeout(WRITE_TIMEOUT, writer.send(f)).await, Ok(Ok(()))) {

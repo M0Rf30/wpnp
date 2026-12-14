@@ -17,7 +17,7 @@ use super::txn::Pending;
 use super::{Admission, Core, SessionId};
 use crate::events::{NodeEvent, NodeMetrics, SecondaryInfo};
 use crate::index::FileIndex;
-use crate::session::{FloodGuard, RecentSearches, SearchLimiter};
+use crate::session::{FloodGuard, IndexBucket, RecentSearches, SearchLimiter};
 use crate::table::Filter;
 
 /// What a secondary announced at login.
@@ -40,6 +40,10 @@ pub(crate) struct Session {
     pub(crate) next_alt: Instant,
     pub(crate) login: Option<LoggedIn>,
     pub(crate) index: FileIndex,
+    /// Bumped by every index message; a cached browse listing is valid for one version.
+    pub(crate) index_version: u64,
+    /// Budget of index messages.
+    pub(crate) index_ops: IndexBucket,
     pub(crate) recent: RecentSearches,
     pub(crate) limiter: SearchLimiter,
     pub(crate) flood: FloodGuard,
@@ -84,7 +88,15 @@ impl Core {
             debug!(%peer, total, pending, "too many sessions from this address");
             return Admission::Refuse;
         }
-        if self.sessions.len() >= usize::from(self.env.limits.sec_max) {
+        // Sessions that never log in must not take every slot: a quarter of them is kept for
+        // users who do.
+        let sec_max = usize::from(self.env.limits.sec_max);
+        let pending_all = self.sessions.values().filter(|s| s.login.is_none()).count();
+        if pending_all >= (sec_max - sec_max / 4).max(1) {
+            debug!(%peer, pending_all, "too many sessions waiting for their login");
+            return Admission::Refuse;
+        }
+        if self.sessions.len() >= sec_max {
             NodeMetrics::inc(&self.metrics().refused_full);
             // Full: answer like a cache (§8.4).
             return Admission::Cache(self.node_records(Filter::SpareSecondary, 20, &[], now));
@@ -109,6 +121,30 @@ impl Core {
         Admission::Accept(id)
     }
 
+    /// Index messages a session may send in a burst: a whole share, then a rescan.
+    fn index_burst(&self) -> u64 {
+        (self.env.cfg.max_files_per_secondary as u64)
+            .saturating_mul(2)
+            .max(1)
+    }
+
+    /// Charge `n` index messages to the session; one over its budget is disconnected.
+    fn index_ops_ok(&mut self, id: SessionId, n: usize, now: Instant) -> bool {
+        let (per_second, burst) = (
+            u64::from(self.env.cfg.index_ops_per_second),
+            self.index_burst(),
+        );
+        let ok = self
+            .sessions
+            .get_mut(&id)
+            .is_some_and(|s| s.index_ops.take(n as u64, now, per_second, burst));
+        if !ok {
+            debug!(id, "index messages over the session's budget; closing");
+            self.drop_session(id);
+        }
+        ok
+    }
+
     fn insert_session(
         &mut self,
         id: SessionId,
@@ -129,6 +165,8 @@ impl Core {
                 next_alt: now + self.env.cfg.timers.alt_nodes,
                 login: None,
                 index: FileIndex::default(),
+                index_version: 0,
+                index_ops: IndexBucket::new(self.index_burst(), now),
                 recent: RecentSearches::default(),
                 limiter: SearchLimiter::default(),
                 flood: FloodGuard::default(),
@@ -231,6 +269,7 @@ impl Core {
         let s = self.sessions.get_mut(&id)?;
         let before = s.index.bytes();
         let r = f(&mut s.index, room);
+        s.index_version += 1;
         let after = s.index.bytes();
         if after >= before {
             let grown = after - before;
@@ -311,7 +350,10 @@ impl Core {
             Ok(m) => m,
             Err(e) => {
                 debug!(id, frame = frame.id, error = %e, "malformed secondary frame");
-                if !logged_in {
+                // Before login anything malformed ends the session. After it, a length rule of
+                // 03-secondary (search strings, index paths, whois, login) is a protocol
+                // violation that closes the connection; other malformed payloads are ignored.
+                if !logged_in || e.is_limit_violation() {
                     self.drop_session(id);
                 }
                 return;
@@ -330,7 +372,11 @@ impl Core {
     }
 
     fn on_login(&mut self, id: SessionId, login: &Login, now: Instant) {
-        let client_id = self.pick_client_id();
+        let Some(client_id) = self.pick_client_id() else {
+            debug!(id, "no client ID left; closing");
+            self.drop_session(id);
+            return;
+        };
         let name = UserName::assign(&login.name, client_id, |lo, hi| {
             rand::rng().random_range(lo..=hi)
         });
@@ -355,19 +401,28 @@ impl Core {
         self.publish_status(now);
     }
 
-    /// A client ID unique among this node's users (03-secondary §4).
-    fn pick_client_id(&self) -> u16 {
-        let mut rng = rand::rng();
-        loop {
-            let c: u16 = rng.random_range(10_000..65_000);
-            let used = self
-                .sessions
-                .values()
-                .any(|s| s.login.as_ref().is_some_and(|l| l.client_id == c));
-            if !used {
-                return c;
-            }
+    /// A client ID unique among this node's users (03-secondary §4); `None` when all 55,000 IDs
+    /// of the range are taken.
+    fn pick_client_id(&self) -> Option<u16> {
+        const IDS: std::ops::Range<u16> = 10_000..65_000;
+        const COUNT: usize = 55_000;
+        let used: std::collections::HashSet<u16> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.login.as_ref().map(|l| l.client_id))
+            .collect();
+        if used.len() >= COUNT {
+            return None;
         }
+        // A random draw finds a free ID at once unless the range is nearly full; then count
+        // through the free IDs to the chosen one.
+        let mut rng = rand::rng();
+        let c: u16 = rng.random_range(IDS);
+        if !used.contains(&c) {
+            return Some(c);
+        }
+        let nth = rng.random_range(0..COUNT - used.len());
+        IDS.filter(|c| !used.contains(c)).nth(nth)
     }
 
     fn on_secondary_message(&mut self, id: SessionId, msg: ToPrimary, now: Instant) {
@@ -385,6 +440,9 @@ impl Core {
             }
             ToPrimary::RenameQueued(r) => self.on_rename_queued(id, &r),
             ToPrimary::IndexAddFile(f) => {
+                if !self.index_ops_ok(id, 1, now) {
+                    return;
+                }
                 self.with_index(id, |ix, room| {
                     ix.add(
                         Bytes::copy_from_slice(f.path.as_bytes()),
@@ -395,24 +453,21 @@ impl Core {
                 });
             }
             ToPrimary::IndexRemoveFile(f) => {
+                if !self.index_ops_ok(id, 1, now) {
+                    return;
+                }
                 self.with_index(id, |ix, _| ix.remove(f.path.as_bytes()));
             }
             ToPrimary::IndexAddFolder(f) => {
-                let mut base = f.folder.as_bytes().to_vec();
-                if base.last() != Some(&b'\\') {
-                    base.push(b'\\');
+                if !self.index_ops_ok(id, f.files.len().max(1), now) {
+                    return;
                 }
-                self.with_index(id, |ix, room| {
-                    let start = ix.bytes();
-                    for file in f.files {
-                        let mut path = base.clone();
-                        path.extend_from_slice(file.name.as_bytes());
-                        let left = room.saturating_sub(ix.bytes().saturating_sub(start));
-                        ix.add(Bytes::from(path), file.info, max_files, left);
-                    }
-                });
+                self.add_folder(id, &f);
             }
             ToPrimary::IndexRemoveFolder(f) => {
+                if !self.index_ops_ok(id, 1, now) {
+                    return;
+                }
                 self.with_index(id, |ix, _| ix.remove_folder(f.path.as_bytes()));
             }
             ToPrimary::Whois(w) => {
@@ -460,6 +515,26 @@ impl Core {
             // IDs the primary does not serve, and ones added later, are ignored (03-secondary §3).
             _ => debug!(id, "unhandled secondary message"),
         }
+    }
+
+    /// Add the files of a `0x0390` folder to the index of `id`.
+    fn add_folder(&mut self, id: SessionId, f: &wpnp_proto::secondary::IndexAddFolder) {
+        let max_files = self.env.cfg.max_files_per_secondary;
+        let mut base = f.folder.as_bytes().to_vec();
+        if base.last() != Some(&b'\\') {
+            base.push(b'\\');
+        }
+        self.with_index(id, |ix, room| {
+            let start = ix.bytes();
+            for file in &f.files {
+                // Exact capacity: `Bytes::from(Vec)` keeps all of it.
+                let mut path = Vec::with_capacity(base.len() + file.name.as_bytes().len());
+                path.extend_from_slice(&base);
+                path.extend_from_slice(file.name.as_bytes());
+                let left = room.saturating_sub(ix.bytes().saturating_sub(start));
+                ix.add(Bytes::from(path), file.info, max_files, left);
+            }
+        });
     }
 
     fn flood_ok(&mut self, id: SessionId, now: Instant) -> bool {

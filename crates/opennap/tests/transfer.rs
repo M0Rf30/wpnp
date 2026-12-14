@@ -278,6 +278,12 @@ async fn a_partial_file_that_does_not_match_the_uploaders_data_is_removed() {
         .expect_err("the data does not continue the part file");
     assert!(err.to_string().contains("differs"), "{err}");
     assert!(!part_path(&dest).exists(), "the part file was kept");
+    let mut bad = part_path(&dest).into_os_string();
+    bad.push(".bad");
+    assert!(
+        std::path::Path::new(&bad).exists(),
+        "the part file was lost"
+    );
     assert!(!dest.exists());
 }
 

@@ -39,7 +39,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FakePrimary<S> {
         let conn = conn::accept(
             stream,
             &[HandshakePair::Secondary],
-            &HandshakeOptions::default(),
+            HandshakeOptions::default(),
         )
         .await
         .expect("accept");

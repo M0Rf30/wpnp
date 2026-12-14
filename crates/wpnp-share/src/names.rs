@@ -101,7 +101,13 @@ pub fn safe_file_name(remote: &[u8]) -> String {
             c => c,
         })
         .collect();
-    let trimmed = name.trim_matches(['.', ' ']);
+    // Cut first, then trim: a cut can land after a dot or a space. Two bytes stay free for the
+    // `_` of a reserved name and the `_` after a part suffix.
+    let mut cut = name.len().min(MAX_NAME - 2);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed = name[..cut].trim_matches(['.', ' ']);
     let mut name = if trimmed.is_empty() {
         "download".to_owned()
     } else {
@@ -121,9 +127,6 @@ pub fn safe_file_name(remote: &[u8]) -> String {
     }
     if name.ends_with(crate::share::PART_SUFFIX) {
         name.push('_');
-    }
-    while name.len() > MAX_NAME {
-        name.pop();
     }
     name
 }

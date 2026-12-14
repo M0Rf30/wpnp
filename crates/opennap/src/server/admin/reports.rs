@@ -4,6 +4,7 @@ use super::{
     Actor, Args, BTreeMap, Core, Level, LinkId, NapAccount, NapFrame, Out, UserId, clip, frame,
     ip_match, is_ip_pattern, lossy, mode, reason_of, ty, unix_now,
 };
+use crate::server::StoreError;
 
 impl Core {
     // ---- statistics ----
@@ -62,7 +63,8 @@ impl Core {
             ty::REHASH => {
                 let days = self.cfg.nick_expire_days;
                 let n = if days > 0 {
-                    self.store.expire(unix_now().saturating_sub(days * 86400))
+                    self.store
+                        .expire(unix_now().saturating_sub(days.saturating_mul(86400)))
                 } else {
                     0
                 };
@@ -270,7 +272,11 @@ impl Core {
         let acct = NapAccount {
             nick: nick.clone(),
             pass_hash,
-            email: clip(&email, 64).to_owned(),
+            email: email
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .take(64)
+                .collect(),
             level,
             created: now,
             last_seen: now,
@@ -281,7 +287,14 @@ impl Core {
                 self.nuked.remove(&nick.to_ascii_lowercase());
                 self.send_notice(id, format!("{nick} registered as {level}"));
             }
-            Err(_) => self.send_notice(id, format!("{nick} is already registered")),
+            Err(StoreError::Exists) => {
+                self.send_notice(id, format!("{nick} is already registered"));
+            }
+            Err(StoreError::Full) => self.send_notice(id, "too many registered users"),
+            Err(StoreError::Invalid(what)) => {
+                self.send_notice(id, format!("invalid {what}"));
+            }
+            Err(_) => self.send_notice(id, "the account could not be stored"),
         }
     }
 

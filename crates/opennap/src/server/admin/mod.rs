@@ -531,7 +531,11 @@ impl Core {
             self.reply_notice(a, &format!("{} is not online", lossy(&nick)));
             return;
         };
-        if a.local && a.id != Some(t) && !Self::outranks(a, self.level_of(t)) {
+        // Nobody outranks themselves: on their own record a user may only toggle the cloak,
+        // never lift a muzzle or hand themselves `friend` (which bypasses limits).
+        let outranked = a.local && !Self::outranks(a, self.level_of(t));
+        let own = a.id == Some(t);
+        if outranked && !own {
             self.reply_notice(a, "permission denied");
             return;
         }
@@ -544,10 +548,11 @@ impl Core {
                 None => (true, tok.strip_prefix('+').unwrap_or(tok)),
             };
             match name.to_ascii_lowercase().as_str() {
+                "cloaked" => u.cloaked = on && u.level >= Level::Moderator,
+                _ if outranked => {}
                 "friend" => u.friend = on,
                 "muzzled" => u.muzzled = on,
                 "criminal" => u.criminal = on,
-                "cloaked" => u.cloaked = on && u.level >= Level::Moderator,
                 _ => {}
             }
         }
@@ -661,6 +666,10 @@ impl Core {
             self.reply_notice(a, &format!("{} is not online", lossy(&nick)));
             return;
         };
+        if a.local && !Self::outranks(a, self.level_of(t)) {
+            self.reply_notice(a, "permission denied");
+            return;
+        }
         if self.users[&t].is_local() {
             let mut out = Out::new().word(&host);
             if ty == ty::REDIRECT {

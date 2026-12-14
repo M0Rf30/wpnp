@@ -175,7 +175,7 @@ async fn serve(stream: TcpStream, peer: SocketAddr, ctx: Arc<AcceptCtx>) {
     };
     let _ = stream.set_nodelay(true);
     let _ = enable_keepalive(&stream);
-    let incoming = match classify(stream, &ctx.classify).await {
+    let incoming = match classify(stream, ctx.classify).await {
         Ok(i) => i,
         Err(e) => {
             debug!(%peer, error = %e, "classify failed");
@@ -233,7 +233,12 @@ async fn serve_link(
     let Ok(Admission::Accept(id)) = answer.await else {
         return;
     };
-    let accepted = conn::accept_block(stream, block, &[HandshakePair::Primary], &ctx.handshake);
+    let accepted = conn::accept_block(
+        stream,
+        block,
+        &[HandshakePair::Primary],
+        ctx.handshake.clone(),
+    );
     match accepted.await {
         Ok(c) => {
             drop(guard);
@@ -286,8 +291,13 @@ async fn serve_session(
         }
         _ => return,
     };
-    let conn = match conn::accept_block(stream, block, &[HandshakePair::Secondary], &ctx.handshake)
-        .await
+    let conn = match conn::accept_block(
+        stream,
+        block,
+        &[HandshakePair::Secondary],
+        ctx.handshake.clone(),
+    )
+    .await
     {
         Ok(c) => c,
         Err(e) => {
@@ -312,7 +322,7 @@ pub(crate) async fn serve_local<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match conn::accept(stream, &[HandshakePair::Secondary], &handshake).await {
+    match conn::accept(stream, &[HandshakePair::Secondary], handshake).await {
         Ok(c) => run_session(id, c, out_rx, tx).await,
         Err(e) => {
             debug!(error = %e, "local session handshake failed");
@@ -451,9 +461,9 @@ async fn connect_flow(
     stream.set_nodelay(true)?;
     enable_keepalive(&stream)?;
     let opts = HandshakeOptions::default().with_timeout(limit);
-    match conn::connect(stream, HandshakePair::Primary, &opts).await? {
+    match conn::connect(stream, HandshakePair::Primary, opts).await? {
         ConnectOutcome::Session(c) => Ok(c),
-        ConnectOutcome::Cache(_) => Err(wpnp_net::Error::MalformedBlock),
+        _ => Err(wpnp_net::Error::MalformedBlock),
     }
 }
 

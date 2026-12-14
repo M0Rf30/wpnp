@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use opennap::server::{
-    ChannelDef, FileStore, MemoryStore, PeerConfig, Server, ServerEvent, UserStore, ensure_admin,
-    read_motd,
+    ChannelDef, FileStore, MemoryStore, PeerConfig, Server, ServerConfig, ServerEvent, UserStore,
+    ensure_admin, read_motd,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::cli::NapServerArgs;
 use crate::settings::Settings;
-use crate::util::{read_secret_file, shutdown_signal, ts};
+use crate::util::{read_secret_file, shutdown_signal, ts, warn_if_readable_by_others};
 
 const DEFAULT_BIND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8888);
 const DEFAULT_NAME: &str = "opennap.local";
@@ -46,6 +46,7 @@ fn admin_accounts(specs: &[&str], file: Option<&Path>) -> Result<Vec<(String, St
     if let Some(path) = file {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
+        warn_if_readable_by_others(path);
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -60,6 +61,28 @@ fn admin_accounts(specs: &[&str], file: Option<&Path>) -> Result<Vec<(String, St
         }
     }
     Ok(out)
+}
+
+/// The access and abuse options of the command line over the config file's: only what was
+/// given changes anything, so `[variables]` entries survive flags that were left out.
+fn overlay_limits(cfg: &mut ServerConfig, a: &NapServerArgs) {
+    if a.registered_only {
+        cfg.registered_only = true;
+    }
+    if a.no_auto_register {
+        cfg.auto_register = false;
+    }
+    if let Some(every) = a.login_interval {
+        cfg.login_interval = every;
+    }
+    // Not one of the file's `[variables]`: the flag's default (30s) applies.
+    cfg.register_interval = a.register_interval;
+    if let Some(n) = a.max_accounts_per_ip {
+        cfg.max_accounts_per_ip = n;
+    }
+    if let Some(every) = a.link_retry {
+        cfg.link_retry = every;
+    }
 }
 
 pub async fn run(s: &Settings, a: NapServerArgs) -> Result<()> {
@@ -93,18 +116,13 @@ pub async fn run(s: &Settings, a: NapServerArgs) -> Result<()> {
     if let Some(n) = a.max_clones {
         cfg.max_clones = n;
     }
-    cfg.registered_only = a.registered_only;
-    cfg.auto_register = !a.no_auto_register;
-    cfg.link_retry = a.link_retry;
+    overlay_limits(&mut cfg, &a);
     if let Some(level) = a.link_compression {
         if level > 9 {
             bail!("link_compression must be 0-9");
         }
         cfg.link_compression = level;
     }
-    cfg.login_interval = a.login_interval;
-    cfg.register_interval = a.register_interval;
-    cfg.max_accounts_per_ip = a.max_accounts_per_ip;
     for peer in &mut cfg.peers {
         peer.auto_link = !a.no_auto_link;
     }
@@ -223,6 +241,49 @@ fn print_event(ev: &ServerEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(flags: &[&str]) -> NapServerArgs {
+        use clap::Parser;
+        let mut argv = vec!["wpnp", "nap-server"];
+        argv.extend(flags);
+        match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+            crate::cli::Command::NapServer(a) => a,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn flags_left_out_keep_the_config_files_variables() {
+        let file = opennap::server::ServerFile::from_toml(
+            "[variables]\nregistered_only = true\nauto_register = false\nlogin_interval = 7\n\
+             max_accounts_per_ip = 3\n",
+        )
+        .unwrap();
+        let mut cfg = file.config().unwrap();
+        overlay_limits(&mut cfg, &args(&[]));
+        assert!(cfg.registered_only);
+        assert!(!cfg.auto_register);
+        assert_eq!(cfg.login_interval, Duration::from_secs(7));
+        assert_eq!(cfg.max_accounts_per_ip, 3);
+
+        overlay_limits(
+            &mut cfg,
+            &args(&["--login-interval", "2s", "--max-accounts-per-ip", "0"]),
+        );
+        assert_eq!(cfg.login_interval, Duration::from_secs(2));
+        assert_eq!(cfg.max_accounts_per_ip, 0);
+    }
+
+    #[test]
+    fn flags_given_turn_the_restrictions_on() {
+        let mut cfg = ServerConfig::default();
+        overlay_limits(
+            &mut cfg,
+            &args(&["--registered-only", "--no-auto-register"]),
+        );
+        assert!(cfg.registered_only);
+        assert!(!cfg.auto_register);
+    }
 
     #[test]
     fn errors_do_not_echo_passwords() {

@@ -1,13 +1,18 @@
 //! Per-secondary file index and the keyword matcher (03-secondary §8.3, §8.4, §12).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 use wpnp_proto::search::{Keywords, MediaCode};
 use wpnp_proto::types::{FileInfo, RawString, SharedFile};
 
-/// Bytes counted per indexed file besides its path (the map slot, the hash and the media data).
-const ENTRY_OVERHEAD: usize = 96;
+/// Bytes counted per indexed file besides its path: two `Bytes` handles (the map key and the
+/// entry), the hash and media data, the B-tree node share, the shared-buffer header the two
+/// handles force and the allocator headers of both allocations. Measured on the layout (about
+/// 190 bytes), rounded up.
+const ENTRY_OVERHEAD: usize = 224;
 
 /// Memory counted for one indexed file.
 fn cost(path_len: usize) -> usize {
@@ -17,10 +22,23 @@ fn cost(path_len: usize) -> usize {
 /// Most results one query produces (04-primary §10.2).
 pub(crate) const MAX_RESULTS: usize = 40;
 
-/// Parse a keyword string; `None` when the stop-list gate says the query returns nothing.
-pub(crate) fn parse_keywords(keywords: &[u8]) -> Option<Keywords> {
+/// Parse a keyword string; `None` when the stop-list gate says the query returns nothing, or
+/// when it has more than `max_terms` terms (every term costs a scan of each path, so the term
+/// count bounds the work one query makes).
+pub(crate) fn parse_keywords(keywords: &[u8], max_terms: usize) -> Option<Keywords> {
     let k = Keywords::parse(keywords);
-    k.is_searchable().then_some(k)
+    (k.terms().len() <= max_terms && k.is_searchable()).then_some(k)
+}
+
+impl Target {
+    /// Work units one examined entry costs: one per keyword term (each scans the path), one for a
+    /// digest.
+    pub(crate) fn weight(&self) -> u64 {
+        match self {
+            Self::Keywords(k) => (k.terms().len() as u64).max(1),
+            Self::Digest(_) => 1,
+        }
+    }
 }
 
 /// What a query looks for.
@@ -62,8 +80,12 @@ impl IndexedFile {
 /// The files one secondary shares.
 #[derive(Debug, Default)]
 pub(crate) struct FileIndex {
-    files: HashMap<Bytes, IndexedFile>,
+    /// Ordered by path: a folder is a key range, and a listing is already sorted.
+    files: BTreeMap<Bytes, IndexedFile>,
     bytes: usize,
+    /// Where the next search resumes (the first entry it did not examine), so a search that
+    /// stops at its scan budget does not always leave the same entries unexamined.
+    cursor: Mutex<Option<Bytes>>,
 }
 
 impl FileIndex {
@@ -104,29 +126,42 @@ impl FileIndex {
         }
     }
 
-    /// Remove every entry stored under `folder` (`folder\…`).
+    /// Remove every entry stored under `folder` (`folder\…`). Costs `O(k log n)` for `k` removed
+    /// entries, whatever the size of the index.
     pub(crate) fn remove_folder(&mut self, folder: &[u8]) {
         let mut prefix = folder.to_vec();
         if prefix.last() != Some(&b'\\') {
             prefix.push(b'\\');
         }
-        let mut freed = 0;
-        self.files.retain(|p, _| {
-            let keep = !p.starts_with(&prefix);
-            if !keep {
-                freed += cost(p.len());
+        // Every path under the folder sorts in `[prefix, prefix with its last byte + 1)`; the
+        // last byte is a backslash, so the increment cannot overflow.
+        let mut end = prefix.clone();
+        end.pop();
+        end.push(b'\\' + 1);
+        let range = (
+            Bound::Included(prefix.as_slice()),
+            Bound::Excluded(end.as_slice()),
+        );
+        let doomed: Vec<Bytes> = self
+            .files
+            .range::<[u8], _>(range)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed {
+            if let Some(f) = self.files.remove(&key) {
+                self.bytes -= cost(f.path.len());
             }
-            keep
-        });
-        self.bytes -= freed;
+        }
     }
 
+    /// The entries in path order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &IndexedFile> {
         self.files.values()
     }
 
     /// Append matches of `query` to `out` until it holds `limit` entries or `scan_limit` entries
-    /// were examined; returns the number of entries examined.
+    /// were examined; returns the number of entries examined. The next call resumes where this
+    /// one stopped (wrapping around), so entries past a cut-off are reached by later searches.
     pub(crate) fn search<'a>(
         &'a self,
         query: &Query,
@@ -138,10 +173,27 @@ impl FileIndex {
         if owner_line_type < query.min_line_type {
             return 0;
         }
+        let start = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let (tail, head) = match &start {
+            Some(k) => (
+                self.files
+                    .range::<[u8], _>((Bound::Included(&k[..]), Bound::Unbounded)),
+                Some(
+                    self.files
+                        .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(&k[..]))),
+                ),
+            ),
+            None => (self.files.range::<[u8], _>(..), None),
+        };
         let mut scanned = 0;
-        for f in self.files.values() {
+        for (key, f) in tail.chain(head.into_iter().flatten()) {
             if out.len() >= limit || scanned >= scan_limit {
-                break;
+                *self.cursor.lock().unwrap_or_else(PoisonError::into_inner) = Some(key.clone());
+                return scanned;
             }
             scanned += 1;
             let ok = match &query.target {
@@ -181,7 +233,7 @@ mod tests {
 
     fn kw(s: &str, media: MediaCode) -> Query {
         Query {
-            target: Target::Keywords(parse_keywords(s.as_bytes()).expect("gate")),
+            target: Target::Keywords(parse_keywords(s.as_bytes(), 16).expect("gate")),
             min_line_type: 0,
             media,
         }
@@ -248,10 +300,24 @@ mod tests {
 
     #[test]
     fn stop_list_gates_the_query() {
-        assert!(parse_keywords(b"mp3 the").is_none());
-        assert!(parse_keywords(b"a").is_none());
-        assert!(parse_keywords(b"the linux").is_some());
-        assert!(parse_keywords(b"-linux the").is_none());
+        assert!(parse_keywords(b"mp3 the", 16).is_none());
+        assert!(parse_keywords(b"a", 16).is_none());
+        assert!(parse_keywords(b"the linux", 16).is_some());
+        assert!(parse_keywords(b"-linux the", 16).is_none());
+    }
+
+    #[test]
+    fn term_count_is_bounded() {
+        let many = "-\x01 ".repeat(40) + "linux";
+        assert!(parse_keywords(many.as_bytes(), 16).is_none());
+        assert!(parse_keywords(many.as_bytes(), 64).is_some());
+        let q = Query {
+            target: Target::Keywords(parse_keywords(b"linux -live ~net", 16).unwrap()),
+            min_line_type: 0,
+            media: MediaCode::Any,
+        };
+        assert_eq!(q.target.weight(), 3, "one unit per term");
+        assert_eq!(Target::Digest([0; 16]).weight(), 1);
     }
 
     #[test]
@@ -319,6 +385,47 @@ mod tests {
         assert!(ix.add(Bytes::from_static(b"d\\x"), info(4, 0), 100, usize::MAX));
         ix.remove_folder(b"d");
         assert_eq!(ix.bytes(), cost(4));
+    }
+
+    #[test]
+    fn folder_removal_takes_only_the_folder() {
+        let mut ix = FileIndex::default();
+        for p in ["a\\x", "a\\sub\\y", "a", "a-b\\z", "a]", "b\\w"] {
+            assert!(ix.add(
+                Bytes::copy_from_slice(p.as_bytes()),
+                info(1, 0),
+                100,
+                usize::MAX
+            ));
+        }
+        ix.remove_folder(b"a");
+        let left: Vec<_> = ix.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(left, [&b"a"[..], b"a-b\\z", b"a]", b"b\\w"]);
+        assert_eq!(
+            ix.bytes(),
+            left.iter().map(|p| cost(p.len())).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn a_cut_off_search_resumes_where_it_stopped() {
+        let mut ix = FileIndex::default();
+        for i in 0..30 {
+            ix.add(
+                Bytes::from(format!("song{i:02} linux")),
+                info(1, 0),
+                1000,
+                usize::MAX,
+            );
+        }
+        let q = kw("linux", MediaCode::Any);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            assert_eq!(ix.search(&q, 7, &mut out, MAX_RESULTS, 10), 10);
+            seen.extend(out.iter().map(|f| f.path.clone()));
+        }
+        assert_eq!(seen.len(), 30, "three budgeted scans cover the whole index");
     }
 
     #[test]

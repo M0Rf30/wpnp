@@ -44,14 +44,7 @@ fn xing_header_gives_vbr_values_with_sample_rate_one() {
     buf[48..52].copy_from_slice(&4_000_000u32.to_be_bytes());
     let a = analyze(&buf, 4_000_000).unwrap();
     // 1152 * 10000 / 44100 = 261 s; 4e6 bytes * 8 / 261 s = 122 kbit/s.
-    assert_eq!(
-        a,
-        Analysis {
-            bitrate: 122,
-            sample_rate: 1,
-            duration: 261
-        }
-    );
+    assert_eq!(a, Analysis::new(122, 1, 261));
 }
 
 #[test]
@@ -86,19 +79,11 @@ fn bitrate_is_clamped() {
 fn defaults_apply_without_analysis_or_with_bitrate_zero() {
     assert_eq!(media_or_default(None), MediaInfo::NONE);
     assert_eq!(
-        media_or_default(Some(Analysis {
-            bitrate: 0,
-            sample_rate: 44_100,
-            duration: 0
-        })),
+        media_or_default(Some(Analysis::new(0, 44_100, 0))),
         MediaInfo::NONE
     );
     assert_eq!(
-        media_or_default(Some(Analysis {
-            bitrate: 160,
-            sample_rate: 48_000,
-            duration: 200
-        })),
+        media_or_default(Some(Analysis::new(160, 48_000, 200))),
         MediaInfo {
             bitrate: 160,
             frequency: 48_000,

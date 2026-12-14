@@ -57,13 +57,17 @@ pub enum RejectReason {
     Redirected,
     /// The address already holds [`max_per_ip`](HostConfig::max_per_ip) connections.
     TooManyFromAddress,
+    /// Too many connections were still logging in
+    /// ([`max_pending`](HostConfig::max_pending), [`max_pending_per_ip`](HostConfig::max_pending_per_ip)).
+    TooManyPending,
 }
 
 /// Something that happened in the channel, for logging and supervision.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum HostEvent {
-    /// A login was accepted and the login sequence is being sent.
+    /// A login was accepted and the login sequence is being sent; followed by
+    /// [`Joined`](Self::Joined).
     Accepted {
         /// The connection's address.
         peer: SocketAddr,
@@ -269,6 +273,26 @@ pub struct Host {
     state: Arc<Mutex<State>>,
 }
 
+/// A connection that is logging in, counted against
+/// [`max_pending`](HostConfig::max_pending); released when dropped.
+struct PendingGuard {
+    host: Host,
+    ip: IpAddr,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut g = self.host.lock();
+        g.pending = g.pending.saturating_sub(1);
+        if let Some(n) = g.pending_by_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                g.pending_by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("State")
@@ -308,6 +332,32 @@ impl Host {
         let r = f(&mut g);
         g.reap();
         r
+    }
+
+    /// Count a connection that is about to log in: `None` when the channel is full or too many
+    /// connections are logging in already (the connection is to be closed silently).
+    fn admit(&self, peer: SocketAddr) -> Option<PendingGuard> {
+        let ip = peer.ip();
+        let mut g = self.lock();
+        if !g.has_free_slot() {
+            return None;
+        }
+        let per_ip = g.pending_by_ip.get(&ip).copied().unwrap_or(0);
+        if g.pending >= g.cfg.max_pending
+            || (!ip.is_loopback() && per_ip >= g.cfg.max_pending_per_ip)
+        {
+            g.emit(HostEvent::Rejected {
+                peer,
+                reason: RejectReason::TooManyPending,
+            });
+            return None;
+        }
+        g.pending += 1;
+        *g.pending_by_ip.entry(ip).or_insert(0) += 1;
+        Some(PendingGuard {
+            host: self.clone(),
+            ip,
+        })
     }
 
     fn reject(&self, peer: SocketAddr, reason: RejectReason) {
@@ -361,17 +411,17 @@ impl Host {
     }
 
     /// Serve one connection of a dedicated listener: send the greeting digit, run the `0x57`/
-    /// `0x58` handshake and the session until it ends. A full channel closes silently.
+    /// `0x58` handshake and the session until it ends. A full channel, or too many connections still logging in, closes silently.
     pub async fn serve<S>(&self, stream: S, peer: SocketAddr) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if !self.wants_connection() {
+        let Some(pending) = self.admit(peer) else {
             return Ok(());
-        }
+        };
         let opts = self.lock().cfg.handshake.clone();
-        let c = conn::accept(stream, &[HandshakePair::Chat], &opts).await?;
-        session::run(self.clone(), c, peer).await
+        let c = conn::accept(stream, &[HandshakePair::Chat], opts).await?;
+        session::run(self.clone(), c, peer, pending).await
     }
 
     /// Serve a connection whose greeting digit and key block were already handled by a
@@ -381,12 +431,12 @@ impl Host {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        if !self.wants_connection() {
+        let Some(pending) = self.admit(peer) else {
             return Ok(());
-        }
+        };
         let opts = self.lock().cfg.handshake.clone();
-        let c = conn::accept_block(stream, block, &[HandshakePair::Chat], &opts).await?;
-        session::run(self.clone(), c, peer).await
+        let c = conn::accept_block(stream, block, &[HandshakePair::Chat], opts).await?;
+        session::run(self.clone(), c, peer, pending).await
     }
 
     // -- channel facts -----------------------------------------------------------------------

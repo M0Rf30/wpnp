@@ -131,7 +131,11 @@ where
                     }
                 } else if let Some(i) = position(&self.browses, &nick) {
                     let w = &mut self.browses[i];
-                    if w.acc.files.len() < self.sh.cfg.max_browse_entries {
+                    let cost = super::entry_cost(&file);
+                    if w.acc.files.len() < self.sh.cfg.max_browse_entries
+                        && w.bytes.saturating_add(cost) <= self.sh.cfg.max_browse_bytes
+                    {
+                        w.bytes += cost;
                         w.acc.files.push(file);
                     }
                 } else {

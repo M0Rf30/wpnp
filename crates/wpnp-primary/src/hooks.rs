@@ -14,6 +14,10 @@ use wpnp_net::listener::Incoming;
 /// greeting. The handler is called once the connection has been classified, so a flood of idle
 /// sockets is bounded by [`NodeConfig::max_pending_connections`](crate::NodeConfig) and does not
 /// reach it either.
+///
+/// Once handed over, a connection no longer counts against those limits: the node does not
+/// bound how many it passes on or how long they live. A handler that serves files or chat must
+/// apply its own limits (per address and in total) and time-outs.
 pub trait ConnectionHandler: Send + Sync + 'static {
     /// Take over an accepted connection from `peer`.
     fn handle(&self, incoming: Incoming<TcpStream>, peer: SocketAddrV4);

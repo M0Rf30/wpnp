@@ -9,6 +9,9 @@ use rand::RngExt;
 use crate::settings::Settings;
 use crate::util::ts;
 
+/// The shortest delay between two attempts: `--retry-min 0` must not spin.
+const MIN_DELAY: Duration = Duration::from_millis(250);
+
 /// Delays that double from `min` to `max`, each spread by up to ±20 %.
 #[derive(Debug, Clone)]
 pub struct Backoff {
@@ -23,6 +26,7 @@ impl Backoff {
     }
 
     pub fn with_bounds(min: Duration, max: Duration) -> Self {
+        let min = min.max(MIN_DELAY);
         let max = max.max(min);
         Self {
             min,
@@ -34,8 +38,9 @@ impl Backoff {
     /// The delay before the next attempt; the one after it is twice as long, up to the maximum.
     pub fn next_delay(&mut self) -> Duration {
         let base = self.next;
-        self.next = (base * 2).min(self.max);
-        base.mul_f64(rand::rng().random_range(0.8..1.2))
+        self.next = base.saturating_mul(2).min(self.max);
+        let jitter = rand::rng().random_range(0.8..1.2);
+        Duration::try_from_secs_f64(base.as_secs_f64() * jitter).unwrap_or(base)
     }
 
     /// Start over from the minimum, after a successful login.
@@ -109,6 +114,17 @@ mod tests {
         }
         b.reset();
         assert!(b.next_delay() <= Duration::from_secs(6));
+    }
+
+    #[test]
+    fn a_zero_minimum_still_waits_and_huge_values_do_not_overflow() {
+        let mut b = Backoff::with_bounds(Duration::ZERO, Duration::ZERO);
+        assert!(b.next_delay() >= MIN_DELAY.mul_f64(0.8));
+        let big = Duration::MAX / 2;
+        let mut b = Backoff::with_bounds(big, Duration::MAX);
+        for _ in 0..4 {
+            b.next_delay();
+        }
     }
 
     #[test]

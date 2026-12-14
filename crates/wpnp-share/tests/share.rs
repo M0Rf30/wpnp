@@ -155,21 +155,21 @@ fn eligibility_rules() {
 }
 
 fn file(path: &str, bitrate: u16) -> ShareFile {
-    ShareFile {
-        path: raw(path),
-        real: PathBuf::from("/nonexistent"),
-        root: PathBuf::from("/nonexistent"),
-        size: 1000,
-        hash: FileHash {
+    ShareFile::new(
+        raw(path),
+        PathBuf::from("/nonexistent"),
+        PathBuf::from("/nonexistent"),
+        1000,
+        FileHash {
             digest: [7; 16],
             size: 1000,
         },
-        media: MediaInfo {
+        MediaInfo {
             bitrate,
             frequency: 44_100,
             duration: 200,
         },
-    }
+    )
 }
 
 fn hits(files: &[ShareFile], q: &str, media: MediaCode) -> Vec<String> {

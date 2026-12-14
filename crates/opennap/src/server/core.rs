@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc};
@@ -81,6 +81,7 @@ pub mod mode {
 
 /// Counters readable without the state lock.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct ServerMetrics {
     /// TCP connections accepted.
     pub connections: AtomicU64,
@@ -106,6 +107,7 @@ pub struct ServerMetrics {
 
 /// A point-in-time copy of [`ServerMetrics`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ServerMetricsSnapshot {
     /// See [`ServerMetrics::connections`].
     pub connections: u64,
@@ -277,6 +279,8 @@ pub(crate) struct IpState {
     /// Accounts created from this address.
     pub accounts: usize,
     pub bad_logins: VecDeque<Instant>,
+    /// Logins between their precheck and their end (the slow password check in between).
+    pub hashing: usize,
 }
 
 /// Link requests waiting for the accept loop; one more than this is dropped (the next
@@ -315,6 +319,18 @@ pub(crate) fn notice(text: impl AsRef<[u8]>) -> NapFrame {
     }
 }
 
+/// `from` plus `d`, or a point decades away when that overflows (a duration set to "forever").
+pub(crate) fn after(from: Instant, d: Duration) -> Instant {
+    from.checked_add(d)
+        .or_else(|| from.checked_add(Duration::from_hours(30 * 365 * 24)))
+        .unwrap_or(from)
+}
+
+/// The "both ends are firewalled" refusal for a transfer or browse with `nick`.
+pub(crate) fn both_firewalled(nick: &str) -> String {
+    format!("Both you and {nick} are firewalled; you cannot browse or download from them.")
+}
+
 /// Cut `s` to at most `max` bytes without splitting a UTF-8 character.
 pub(crate) fn clip(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -345,8 +361,9 @@ pub(crate) struct Core {
     pub searches: HashMap<u32, PendingSearch>,
     pub watchers: HashMap<String, HashSet<UserId>>,
     pub whowas: VecDeque<WhoWas>,
-    /// Transfer requests handed to an uploader and not yet answered: (uploader, downloader).
-    pub pending_xfers: HashMap<(UserId, UserId), Instant>,
+    /// Transfer requests handed to an uploader and not yet answered: per downloader, the
+    /// uploaders asked and when, oldest first.
+    pub pending_xfers: HashMap<UserId, VecDeque<(UserId, Instant)>>,
     /// Per command type: how many arrived and how many payload bytes they carried.
     pub cmd_stats: std::collections::BTreeMap<u16, (u64, u64)>,
     pub ips: HashMap<IpAddr, IpState>,
@@ -374,6 +391,8 @@ pub(crate) struct Core {
     /// The result of checking the password of the link login being handled against the
     /// account hash it was checked with, computed before the lock was taken.
     pub link_verdict: Option<(String, bool)>,
+    /// The last write of the account store failed and has not succeeded since.
+    pub persist_failing: bool,
 }
 
 impl Core {
@@ -432,6 +451,7 @@ impl Core {
             last_expire: Instant::now(),
             prehashed: None,
             link_verdict: None,
+            persist_failing: false,
         };
         core.create_predefined_channels();
         core
@@ -571,7 +591,7 @@ impl Core {
     /// Write the account's mutable fields back (level, flags, last seen).
     pub fn save_account(&mut self, id: UserId) {
         let Some(u) = self.users.get(&id) else { return };
-        if !u.registered || !u.is_local() && u.via.is_none() {
+        if !u.registered || !u.is_local() {
             return;
         }
         let Some(mut a) = self.store.get(&u.nick) else {
@@ -613,6 +633,7 @@ impl Core {
         if local {
             self.save_account(id);
         }
+        self.pending_xfers.remove(&id);
         let Some(mut user) = self.users.remove(&id) else {
             return;
         };

@@ -56,12 +56,15 @@ pub(crate) struct EventSink {
 }
 
 impl EventSink {
-    fn emit(&self, event: SecondaryEvent) {
+    /// Queue `event`; `false` when the queue had no room and the event was only counted.
+    fn emit(&self, event: SecondaryEvent) -> bool {
         if self.tx.capacity() > 1 {
             // A dropped receiver is fine: nobody is interested.
             let _ = self.tx.try_send(event);
+            true
         } else {
             self.lagged.fetch_add(1, Ordering::AcqRel);
+            false
         }
     }
 
@@ -122,6 +125,9 @@ pub(crate) enum Command {
     /// A browse gave up waiting: forget it and tell the primary (`0x1B5A`).
     AbortBrowse {
         key: Vec<u8>,
+        /// The `overflow` flag of the aborting stream's sink: the browse is forgotten only if
+        /// it is still that stream's, not a later one under the same key.
+        owner: Arc<AtomicBool>,
         end: Frame,
     },
     Shutdown(oneshot::Sender<()>),
@@ -206,7 +212,7 @@ where
         let mut shutdown_ack: Option<oneshot::Sender<()>> = None;
         let mut last_sent = Instant::now();
         let mut last_recv = last_sent;
-        let mut index_tick = interval(self.timers.index_interval);
+        let mut index_tick = interval(self.timers.index_interval.max(Duration::from_millis(1)));
         index_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         let reason = loop {
@@ -322,8 +328,13 @@ where
                 pending.browses.insert(key, sink);
                 self.write(frame, last_sent).await
             }
-            Command::AbortBrowse { key, end } => {
-                if pending.browses.remove(&key).is_some() {
+            Command::AbortBrowse { key, owner, end } => {
+                if pending
+                    .browses
+                    .get(&key)
+                    .is_some_and(|b| Arc::ptr_eq(&b.overflow, &owner))
+                {
+                    pending.browses.remove(&key);
                     self.write(end, last_sent).await?;
                 }
                 Ok(())
@@ -425,23 +436,32 @@ where
                 }
             }
             FromPrimary::PmDelivery(d) => {
-                if self.auto_ack_pm {
-                    let ack = ToPrimary::PmAck(PmAck {
-                        peer: d.peer.clone(),
-                        user: d.user.clone(),
+                let ack = if self.auto_ack_pm {
+                    Some(
+                        ToPrimary::PmAck(PmAck {
+                            peer: d.peer.clone(),
+                            user: d.user.clone(),
+                            message_id: d.message_id,
+                            status: RawString::try_from("SENT")?,
+                        })
+                        .to_frame()?,
+                    )
+                } else {
+                    None
+                };
+                let queued = self
+                    .events
+                    .emit(SecondaryEvent::PrivateMessage(PrivateMessage {
+                        from: UserRef::new(d.peer, d.user),
+                        text: d.text,
                         message_id: d.message_id,
-                        status: RawString::try_from("SENT")?,
-                    })
-                    .to_frame()?;
+                        auto_acked: self.auto_ack_pm,
+                        received: tokio::time::Instant::now(),
+                    }));
+                // Tell the sender "SENT" only for a message the application can still see.
+                if let (Some(ack), true) = (ack, queued) {
                     self.write(ack, last_sent).await?;
                 }
-                self.emit(SecondaryEvent::PrivateMessage(PrivateMessage {
-                    from: UserRef::new(d.peer, d.user),
-                    text: d.text,
-                    message_id: d.message_id,
-                    auto_acked: self.auto_ack_pm,
-                    received: tokio::time::Instant::now(),
-                }));
             }
             FromPrimary::BrowseEntry(e) => self.browse_entry(e, pending, last_sent).await?,
             FromPrimary::BrowseFinished(d) | FromPrimary::BrowseFinishedAlt(d) => {

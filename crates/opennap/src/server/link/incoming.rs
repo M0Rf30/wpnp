@@ -1,9 +1,22 @@
 //! Messages received from a peer.
 
+use zeroize::Zeroizing;
+
 use super::{
     Args, Bytes, Core, Instant, LinkId, LinkMsg, NapAccount, NapFrame, NapSecret, NapText,
     Ordering, Out, ServerInfo, UserId, frame, lossy, mode, notice, parse_search_id, ty,
 };
+
+/// Would adopting a record with `hash` and `level` over `mine` hand out or change staff
+/// access: a new or raised account at `Moderator` or above, or a new password or level for
+/// one that already has it? See [`ServerConfig::link_adopt_staff`](crate::server::ServerConfig).
+fn staff_changes(mine: Option<&NapAccount>, hash: &str, level: crate::proto::Level) -> bool {
+    use crate::proto::Level;
+    let raised = level >= Level::Moderator && mine.is_none_or(|m| m.level < level);
+    let altered = mine
+        .is_some_and(|m| m.level >= Level::Moderator && (m.level != level || m.pass_hash != hash));
+    raised || altered
+}
 
 impl Core {
     // ---- incoming ----
@@ -127,6 +140,9 @@ impl Core {
         if !crate::server::store::is_native_hash(&hash) {
             return;
         }
+        if !self.cfg.link_adopt_staff && staff_changes(mine.as_ref(), &hash, level) {
+            return;
+        }
         let email = if email == "unknown" {
             None
         } else {
@@ -234,6 +250,10 @@ impl Core {
             }
             None => {}
         }
+        if self.servers.len() >= super::MAX_SERVERS {
+            self.drop_link(l, "too many servers");
+            return;
+        }
         self.servers.insert(
             key,
             ServerInfo {
@@ -249,7 +269,7 @@ impl Core {
             port: self.listen_port,
             peer: NapText::from(name.as_str()),
             peer_port,
-            hops: hops + 1,
+            hops: hops.saturating_add(1),
         }
         .encode();
         self.link_flood(&out, Some(l));
@@ -402,7 +422,7 @@ impl Core {
 
     /// For a link `LOGIN` of a registered nick: the password it carries and the account hash to
     /// check it against, so the (slow) check can run without the state lock.
-    pub fn link_login_check(&self, f: &NapFrame) -> Option<(Vec<u8>, String)> {
+    pub fn link_login_check(&self, f: &NapFrame) -> Option<(Zeroizing<Vec<u8>>, String)> {
         if f.ty != ty::LOGIN {
             return None;
         }
@@ -411,12 +431,12 @@ impl Core {
         };
         let nick = self.valid_nick(&ul.login.nick)?;
         let acct = self.store.get(&nick)?;
-        Some((ul.login.password.to_vec(), acct.pass_hash))
+        Some((Zeroizing::new(ul.login.password.to_vec()), acct.pass_hash))
     }
 
     /// The password of a `701 :<nick> <password>` flooded by a peer, when this server holds an
     /// account for the nick and so has to hash it before the state lock is taken.
-    pub fn link_password_to_hash(&self, f: &NapFrame) -> Option<Vec<u8>> {
+    pub fn link_password_to_hash(&self, f: &NapFrame) -> Option<Zeroizing<Vec<u8>>> {
         if f.ty != ty::CHANGE_PASSWORD {
             return None;
         }
@@ -428,7 +448,7 @@ impl Core {
         if user.is_local() || self.store.get(&user.nick).is_none() {
             return None;
         }
-        Some(body[end + 1..].to_vec())
+        Some(Zeroizing::new(body[end + 1..].to_vec()))
     }
 
     /// An extended login from a peer: a user of another server.
@@ -448,6 +468,10 @@ impl Core {
             Some(s) if s.via == Some(l) => {}
             Some(_) => return,
             None => {
+                if self.servers.len() >= super::MAX_SERVERS {
+                    self.drop_link(l, "too many servers");
+                    return;
+                }
                 self.servers.insert(
                     skey,
                     ServerInfo {
@@ -460,26 +484,42 @@ impl Core {
                 );
             }
         }
-        // the password was checked before the lock was taken (see `link_login_check`); a check
-        // that did not happen counts as a mismatch
+        // The password was checked before the lock was taken (see `link_login_check`). A wrong
+        // one gets the user killed and our record sent back (07 §12.8). A check that did not
+        // happen (it panicked, or the account changed since) says nothing about the password:
+        // the frame is ignored, which neither kills a legitimate user nor reveals the hash.
         let verdict = self.link_verdict.take();
-        if let Some(acct) = self
-            .store
-            .get(&nick)
-            .filter(|a| !matches!(&verdict, Some((hash, true)) if *hash == a.pass_hash))
-        {
-            {
-                // a registered nick here: the password typed over there is wrong
-                let me = self.cfg.name.clone();
-                let kill = Out::new()
-                    .word(format!(":{me}").as_bytes())
-                    .word(nick.as_bytes())
-                    .quoted(b"Invalid Password");
-                self.link_send(l, frame(ty::KILL, kill));
-                let reg = self.registration_frame(&acct);
-                self.link_send(l, reg);
-                return;
+        if let Some(acct) = self.store.get(&nick) {
+            match verdict {
+                Some((hash, true)) if hash == acct.pass_hash => {}
+                Some((hash, false)) if hash == acct.pass_hash => {
+                    let me = self.cfg.name.clone();
+                    let kill = Out::new()
+                        .word(format!(":{me}").as_bytes())
+                        .word(nick.as_bytes())
+                        .quoted(b"Invalid Password");
+                    self.link_send(l, frame(ty::KILL, kill));
+                    let reg = self.registration_frame(&acct);
+                    self.link_send(l, reg);
+                    return;
+                }
+                _ => return,
             }
+        }
+        // remote users count towards `max_users`: a peer must not fill the table and lock our
+        // own users out, so a login past the limit is refused like a collision loser
+        if self.users.len() >= self.cfg.max_users && self.find(nick.as_bytes()).is_none() {
+            self.link_send(
+                l,
+                frame(
+                    ty::KILL,
+                    Out::new()
+                        .word(format!(":{}", self.cfg.name).as_bytes())
+                        .word(nick.as_bytes())
+                        .quoted(b"server is full"),
+                ),
+            );
+            return;
         }
         if let Some(old) = self.find(nick.as_bytes()) {
             let (old_time, old_local, old_via) = {

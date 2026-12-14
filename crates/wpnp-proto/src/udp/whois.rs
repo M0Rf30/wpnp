@@ -87,7 +87,6 @@ impl Payload for UdpWhois {
     }
 
     fn encode(&self, dst: &mut BytesMut) -> Result<()> {
-        dst.put_u8(b'K');
         match self {
             Self::Request { token, user } => {
                 check_len("Whois A", "user", user.len(), MAX_NAME)?;
@@ -99,7 +98,7 @@ impl Payload for UdpWhois {
                         reason: "empty (the request would be under 10 bytes and dropped)",
                     });
                 }
-                dst.put_u8(b'A');
+                dst.put_slice(b"KA");
                 dst.put_slice(token);
                 put_cstr(dst, &user.0);
             }
@@ -118,7 +117,7 @@ impl Payload for UdpWhois {
                         reason: "empty (the reply would be under 17 bytes and dropped)",
                     });
                 }
-                dst.put_u8(b'B');
+                dst.put_slice(b"KB");
                 dst.put_slice(token);
                 dst.put_u8(line_type.to_u8());
                 dst.put_u32_le(*online_secs);
@@ -126,7 +125,7 @@ impl Payload for UdpWhois {
                 put_cstr(dst, &info.0);
             }
             Self::NotFound { token, message } => {
-                dst.put_u8(b'C');
+                dst.put_slice(b"KC");
                 dst.put_slice(token);
                 put_cstr(dst, message);
             }

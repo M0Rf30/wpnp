@@ -36,3 +36,20 @@ fn names_are_decoded_from_cp1252_and_bounded() {
     let long = vec![b'a'; 1000];
     assert!(safe_file_name(&long).len() <= 200);
 }
+
+#[test]
+fn truncation_never_leaves_a_trailing_dot_space_or_part_suffix() {
+    let long = format!("{}. x", "a".repeat(197));
+    for name in [
+        long.clone(),
+        format!("{}.wpnp-part", "b".repeat(189)),
+        format!("{}.wpnp-part", "b".repeat(190)),
+        format!("{}. .wpnp-part", "c".repeat(195)),
+        format!("{}é", "d".repeat(198)),
+    ] {
+        let out = safe_file_name(name.as_bytes());
+        assert!(out.len() <= 200, "{} bytes", out.len());
+        assert!(!out.ends_with(['.', ' ']), "{out:?}");
+        assert!(!out.ends_with(".wpnp-part"), "{out:?}");
+    }
+}

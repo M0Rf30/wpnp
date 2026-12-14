@@ -74,6 +74,8 @@ pub struct FakeSignal {
     pub status: Mutex<Vec<QueueStatus>>,
     pub added: Mutex<Vec<IndexAddFile>>,
     pub removed: Mutex<Vec<RawString>>,
+    /// While set, index changes fail like a full send queue.
+    pub fail_index: std::sync::atomic::AtomicBool,
 }
 
 impl FakeSignal {
@@ -85,6 +87,7 @@ impl FakeSignal {
                 status: Mutex::default(),
                 added: Mutex::default(),
                 removed: Mutex::default(),
+                fail_index: std::sync::atomic::AtomicBool::new(false),
             }),
             rx,
         )
@@ -97,10 +100,16 @@ impl Signal for FakeSignal {
         Ok(())
     }
     fn index_add(&self, entry: &IndexAddFile) -> Result<()> {
+        if self.fail_index.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(wpnp_transfer::Error::SessionClosed);
+        }
         self.added.lock().unwrap().push(entry.clone());
         Ok(())
     }
     fn index_remove(&self, path: RawString) -> Result<()> {
+        if self.fail_index.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(wpnp_transfer::Error::SessionClosed);
+        }
         self.removed.lock().unwrap().push(path);
         Ok(())
     }

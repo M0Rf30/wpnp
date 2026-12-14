@@ -25,11 +25,32 @@ use crate::error::{Error, Result};
 pub trait NodeSource: Send + Sync + 'static {
     /// The current pool of nodes.
     fn nodes(&self) -> Vec<NodeRecord>;
+
+    /// Up to `n` random nodes of the pool, none with the address `exclude`. The default copies
+    /// the pool through [`nodes`](Self::nodes); sources holding a slice override it to avoid
+    /// that per-session copy.
+    fn pick(&self, n: usize, exclude: Option<Ipv4Addr>) -> Vec<NodeRecord> {
+        sample_nodes(&self.nodes(), n, exclude)
+    }
+}
+
+/// `n` random records of `pool` whose address differs from `exclude`.
+fn sample_nodes(pool: &[NodeRecord], n: usize, exclude: Option<Ipv4Addr>) -> Vec<NodeRecord> {
+    let mut rng = rand::rng();
+    if exclude.is_none() {
+        return pool.sample(&mut rng, n).copied().collect();
+    }
+    let eligible: Vec<&NodeRecord> = pool.iter().filter(|r| Some(r.ip) != exclude).collect();
+    eligible.sample(&mut rng, n).map(|r| **r).collect()
 }
 
 impl NodeSource for Vec<NodeRecord> {
     fn nodes(&self) -> Vec<NodeRecord> {
         self.clone()
+    }
+
+    fn pick(&self, n: usize, exclude: Option<Ipv4Addr>) -> Vec<NodeRecord> {
+        sample_nodes(self, n, exclude)
     }
 }
 
@@ -45,6 +66,10 @@ where
 impl<T: NodeSource + ?Sized> NodeSource for Arc<T> {
     fn nodes(&self) -> Vec<NodeRecord> {
         (**self).nodes()
+    }
+
+    fn pick(&self, n: usize, exclude: Option<Ipv4Addr>) -> Vec<NodeRecord> {
+        (**self).pick(n, exclude)
     }
 }
 
@@ -98,6 +123,56 @@ where
 /// Most bytes [`close_gracefully`] discards before it gives up on the peer.
 const MAX_DRAIN_BYTES: usize = 4096;
 
+/// Bytes a [`CacheServer`] session drains: the client's 16-byte `0x52` block. Once it has
+/// arrived the slot is released instead of waiting out the drain timeout.
+const SESSION_DRAIN_BYTES: usize = 16;
+
+/// Default of [`CacheServer::max_per_ip`].
+const DEFAULT_MAX_PER_IP: usize = 16;
+
+/// Concurrent sessions per client IP; a [`SessionGuard`] holds one entry.
+#[derive(Default)]
+struct PerIp(std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>);
+
+struct SessionGuard {
+    table: Arc<PerIp>,
+    ip: std::net::IpAddr,
+}
+
+impl PerIp {
+    fn enter(self: &Arc<Self>, ip: std::net::IpAddr, max: usize) -> Option<SessionGuard> {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = map.entry(ip).or_insert(0);
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        Some(SessionGuard {
+            table: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .table
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// End a connection after the last reply byte without provoking a reset: shut down the write
 /// side (the peer sees the end of the reply), then read and discard whatever the peer still
 /// sends until it closes, `drain_timeout` has passed, or 4096 bytes arrived.
@@ -110,11 +185,19 @@ pub async fn close_gracefully<S>(stream: &mut S, drain_timeout: Duration) -> io:
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    drain(stream, drain_timeout, MAX_DRAIN_BYTES).await
+}
+
+/// [`close_gracefully`] with a byte budget of `max` instead of 4096.
+async fn drain<S>(stream: &mut S, drain_timeout: Duration, max: usize) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     stream.shutdown().await?;
     let deadline = Instant::now() + drain_timeout;
     let mut buf = [0u8; 256];
     let mut seen = 0;
-    while seen < MAX_DRAIN_BYTES {
+    while seen < max {
         match timeout_at(deadline, stream.read(&mut buf)).await {
             Ok(Ok(n)) if n > 0 => seen += n,
             // Closed by the peer, reset, or out of time: nothing more to wait for.
@@ -225,6 +308,8 @@ pub struct CacheServer {
     udp_ports: Vec<u16>,
     udp_limits: SeedLimits,
     max_connections: usize,
+    max_per_ip: usize,
+    per_ip: Arc<PerIp>,
     slots: Arc<Semaphore>,
     stats: Arc<CacheStats>,
     observer: Option<Observer>,
@@ -261,6 +346,8 @@ impl CacheServer {
             udp_ports: SEED_UDP_PORTS.to_vec(),
             udp_limits: SeedLimits::default(),
             max_connections: Self::DEFAULT_MAX_CONNECTIONS,
+            max_per_ip: DEFAULT_MAX_PER_IP,
+            per_ip: Arc::new(PerIp::default()),
             slots: Arc::new(Semaphore::new(Self::DEFAULT_MAX_CONNECTIONS)),
             stats: Arc::new(CacheStats::default()),
             observer: None,
@@ -298,6 +385,14 @@ impl CacheServer {
         let n = n.max(1);
         self.max_connections = n;
         self.slots = Arc::new(Semaphore::new(n));
+        self
+    }
+
+    /// Most TCP sessions served at the same time for one client IP (default 16). A connection
+    /// over the limit is closed without a reply. Clones share the counts.
+    #[must_use]
+    pub fn max_per_ip(mut self, n: usize) -> Self {
+        self.max_per_ip = n.max(1);
         self
     }
 
@@ -445,11 +540,7 @@ impl CacheServer {
     /// The bytes of one session: digit, block, IV, records.
     #[must_use]
     pub fn session_bytes(&self) -> Bytes {
-        let pool = self.source.nodes();
-        let chosen: Vec<NodeRecord> = pool
-            .sample(&mut rand::rng(), self.records)
-            .copied()
-            .collect();
+        let chosen = self.source.pick(self.records, None);
         let list = encode_node_list(random_iv(), &chosen);
         let mut out = BytesMut::with_capacity(1 + 16 + list.len());
         out.put_u8(self.digit);
@@ -485,7 +576,7 @@ impl CacheServer {
             .map_err(|_| Error::Timeout("cache write"))??;
         timeout(
             self.write_timeout + self.drain_timeout,
-            close_gracefully(stream, self.drain_timeout),
+            drain(stream, self.drain_timeout, SESSION_DRAIN_BYTES),
         )
         .await
         .map_err(|_| Error::Timeout("cache close"))??;
@@ -535,10 +626,15 @@ impl CacheServer {
                     continue;
                 }
             };
+            let Some(guard) = this.per_ip.enter(peer.ip(), this.max_per_ip) else {
+                tracing::debug!(%peer, "cache session refused: per-IP limit");
+                continue;
+            };
             let this = Arc::clone(&this);
             sessions.spawn(async move {
                 let result = this.serve_session(&mut stream).await;
                 drop(permit);
+                drop(guard);
                 if let Err(e) = &result {
                     tracing::debug!(%peer, error = %e, "cache session failed");
                 }

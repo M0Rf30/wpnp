@@ -2,14 +2,13 @@
 
 use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
 use tokio::time::Instant;
 
+use super::UserId;
 use super::actor::Actor;
-use super::core::{Core, clip_bytes, frame, lossy, notice};
+use super::core::{Core, both_firewalled, clip_bytes, frame, lossy};
 use super::index::{AddError, AddLimits, FileKey, FileRec, ShareKind, media_matches};
-use super::link::{PendingSearch, SearchOrigin};
-use super::{LinkId, UserId};
+use super::link::SearchOrigin;
 use crate::proto::{
     Args, ClientMsg, Level, MediaType, NapFrame, NapText, Out, SearchRequest, quantize_bitrate,
     quantize_freq, ty,
@@ -324,24 +323,31 @@ impl Core {
             let online = now.duration_since(u.online_since).as_secs();
             if let Some(c) = u.conn.as_mut() {
                 c.search_total += 1;
-                c.searches.push_back(now);
-                while c
-                    .searches
-                    .front()
-                    .is_some_and(|t| now.duration_since(*t).as_secs() >= 60)
-                {
-                    c.searches.pop_front();
-                }
-                if per_min != 0
-                    && (c.search_total > grace_n || online >= grace_s)
-                    && c.searches.len() > per_min
-                {
-                    self.send_notice(
-                        id,
-                        "search failed: Your client is thrashing on the network, slow down",
-                    );
-                    end(self);
-                    return;
+                // Only the newest `per_min` timestamps matter: `per_min` searches within the
+                // last minute trip the limit, so nothing older (and nothing from a refused
+                // search) is kept.
+                if per_min != 0 {
+                    while c
+                        .searches
+                        .front()
+                        .is_some_and(|t| now.duration_since(*t).as_secs() >= 60)
+                    {
+                        c.searches.pop_front();
+                    }
+                    if (c.search_total > grace_n || online >= grace_s)
+                        && c.searches.len() >= per_min
+                    {
+                        self.send_notice(
+                            id,
+                            "search failed: Your client is thrashing on the network, slow down",
+                        );
+                        end(self);
+                        return;
+                    }
+                    c.searches.push_back(now);
+                    while c.searches.len() > per_min {
+                        c.searches.pop_front();
+                    }
                 }
             }
         }
@@ -524,13 +530,7 @@ impl Core {
             return;
         }
         if mport == 0 && tport == 0 {
-            self.browse_error(
-                a,
-                &tnick,
-                &format!(
-                    "Both you and {tnick} are firewalled; you cannot browse or download from them."
-                ),
-            );
+            self.browse_error(a, &tnick, &both_firewalled(&tnick));
             return;
         }
         if tshared == 0 {
@@ -570,9 +570,4 @@ pub(crate) fn md5_or_zeros(m: &[u8]) -> Vec<u8> {
     } else {
         m.to_vec()
     }
-}
-
-#[allow(dead_code)]
-fn _unused(_: Bytes, _: LinkId, _: PendingSearch) {
-    let _ = notice("");
 }

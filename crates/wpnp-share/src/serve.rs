@@ -92,15 +92,14 @@ async fn write_idle<W: AsyncWrite + Unpin>(
 async fn send_span<W: AsyncWrite + Unpin>(
     w: &mut W,
     file: &mut File,
-    from: u64,
-    to: u64,
+    buf: &mut [u8],
+    span: std::ops::Range<u64>,
     idle: Duration,
     flow: &Flow,
     on_bytes: &mut impl FnMut(u64),
 ) -> io::Result<()> {
-    file.seek(SeekFrom::Start(from)).await?;
-    let mut buf = vec![0u8; CHUNK];
-    let mut left = to - from;
+    file.seek(SeekFrom::Start(span.start)).await?;
+    let mut left = span.end.saturating_sub(span.start);
     while left > 0 {
         let want = left.min(flow.chunk(CHUNK) as u64) as usize;
         let n = file.read(&mut buf[..want]).await?;
@@ -125,7 +124,14 @@ pub async fn send_from_offset<W: AsyncWrite + Unpin>(
     flow: &Flow,
     mut on_bytes: impl FnMut(u64),
 ) -> io::Result<u64> {
-    send_span(w, file, offset, len, idle, flow, &mut on_bytes).await?;
+    if offset > len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "offset is past the end of the file",
+        ));
+    }
+    let mut buf = vec![0u8; CHUNK];
+    send_span(w, file, &mut buf, offset..len, idle, flow, &mut on_bytes).await?;
     w.flush().await?;
     Ok(len - offset)
 }
@@ -134,7 +140,8 @@ pub async fn send_from_offset<W: AsyncWrite + Unpin>(
 /// requested, until the downloader closes the connection or goes quiet for `idle`.
 ///
 /// `end` of a request is clamped to the file length; a range that starts at or beyond the end of
-/// the file or is empty after clamping is skipped; a clear record empties the not-yet-started
+/// the file ends the transfer, as the original does (05-transfer §5.3: "if `start` ≥ length U
+/// closes"), and a range that is empty after clamping is skipped; a clear record empties the not-yet-started
 /// requests; the ignore marker is dropped; at most 512 requests wait at a time
 /// (05-transfer §5.3).
 pub async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
@@ -151,6 +158,7 @@ pub async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
     let mut tmp = [0u8; 512];
     let mut sent = 0u64;
     let mut eof = false;
+    let mut buf = vec![0u8; CHUNK];
 
     loop {
         // Everything that has arrived is read before the next range starts, so a clear record
@@ -202,6 +210,10 @@ pub async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let start = u64::from(rec.start);
         let end = u64::from(rec.end).min(len);
+        if start >= len {
+            wr.flush().await?;
+            return Ok(sent);
+        }
         if start >= end {
             continue;
         }
@@ -210,7 +222,7 @@ pub async fn send_ranges<S: AsyncRead + AsyncWrite + Unpin>(
             end: end as u32,
         };
         write_idle(&mut wr, &header.to_bytes(), idle).await?;
-        send_span(&mut wr, file, start, end, idle, flow, &mut |n| {
+        send_span(&mut wr, file, &mut buf, start..end, idle, flow, &mut |n| {
             sent += n;
             on_bytes(n);
         })

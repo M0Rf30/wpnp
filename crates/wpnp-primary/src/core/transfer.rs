@@ -175,7 +175,10 @@ impl Core {
         }
     }
 
-    /// Hand a body to the local user it addresses; `false` when there is no such user.
+    /// Hand a body to the local user it addresses; `false` when there is no such user or the
+    /// message could not be passed on (it does not encode, or the secondary's queue is full or
+    /// gone). Only `true` may be acknowledged with a `D`; otherwise the sender's record stays
+    /// unanswered, as for an unknown target (05-transfer §3.2, §3.7).
     fn deliver_m(&mut self, body: &Body, source: PeerId) -> bool {
         let (dst, msg) = match body {
             Body::FileRequest(b) => (&b.dst, FromPrimary::UploadRequest(b.deliver(source))),
@@ -186,10 +189,7 @@ impl Core {
             _ => return false,
         };
         match self.lookup_user(dst.0.as_bytes()) {
-            Some(sid) => {
-                self.send_to_secondary(sid, &msg);
-                true
-            }
+            Some(sid) => self.send_to_secondary(sid, &msg),
             None => false,
         }
     }

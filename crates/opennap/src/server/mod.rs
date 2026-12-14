@@ -116,6 +116,13 @@ pub enum ServerEvent {
         /// The peer's name.
         name: String,
     },
+    /// Writing the account store failed. The server retries every few seconds and reports
+    /// this once, until a write succeeds again; accounts registered meanwhile exist in memory
+    /// only.
+    StoreFailed {
+        /// What the store reported.
+        error: String,
+    },
 }
 
 struct Shared {

@@ -1,6 +1,7 @@
 //! The accept loop, client connections and link connections (including the `10010`/`10011`
 //! handshake of 07 §12.2).
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,17 +11,18 @@ use rand::RngExt;
 use tokio::io::AsyncWrite;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use tokio_util::codec::{FramedRead, FramedWrite};
+use zeroize::Zeroizing;
 
 use super::config::PeerConfig;
-use super::core::DialRequest;
+use super::core::{DialRequest, after};
 use super::login::{LoginReq, Settled};
 use super::store::{hash_password, verify_password};
 use super::zlib::{ZlibReader, ZlibWriter};
-use super::{Shared, UserId};
+use super::{ServerEvent, Shared, UserId};
 use crate::Error;
 use crate::proto::{ClientMsg, LinkMsg, NapCodec, NapFrame, NapText, link_digest, ty};
 
@@ -60,7 +62,29 @@ async fn write_frame<W: AsyncWrite + Unpin>(
 }
 
 /// Password hashing needs a lot of memory each: only a few run at once, in the whole process.
-static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static HASHING: Semaphore = Semaphore::const_new(4);
+
+/// Of those, the slots a hash for a *new* account may take: the rest stay free for checking
+/// the password of existing accounts (staff included), which unauthenticated clients cannot
+/// crowd out by logging in under fresh nicks.
+static REGISTERING: Semaphore = Semaphore::const_new(2);
+
+/// Checks of the passwords that peers relay: a netsplit burst can carry thousands of users,
+/// and neither starves the clients' logins nor is starved by them.
+static LINK_HASHING: Semaphore = Semaphore::const_new(2);
+
+/// Logins from one address that may be in the middle of their (slow) password check.
+pub(super) const LOGINS_IN_FLIGHT_PER_IP: usize = 2;
+
+async fn acquire(
+    sem: &'static Semaphore,
+    wait: Option<Duration>,
+) -> Option<SemaphorePermit<'static>> {
+    match wait {
+        Some(w) => timeout(w, sem.acquire()).await.ok()?.ok(),
+        None => sem.acquire().await.ok(),
+    }
+}
 
 /// Run a password hash or check on a blocking thread, outside the state lock and under the
 /// process-wide [`HASHING`] limit. `None` when no slot came free within `wait` or the job
@@ -69,8 +93,46 @@ async fn hashed<T: Send + 'static>(
     wait: Duration,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let _slot = timeout(wait, HASHING.acquire()).await.ok()?.ok()?;
+    let _slot = acquire(&HASHING, Some(wait)).await?;
     tokio::task::spawn_blocking(job).await.ok()
+}
+
+/// Like [`hashed`], for the hash of a new account: it also needs one of the few
+/// [`REGISTERING`] slots.
+async fn hashed_new_account<T: Send + 'static>(
+    wait: Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let _slots = timeout(wait, async {
+        let reg = REGISTERING.acquire().await.ok()?;
+        let all = HASHING.acquire().await.ok()?;
+        Some((reg, all))
+    })
+    .await
+    .ok()??;
+    tokio::task::spawn_blocking(job).await.ok()
+}
+
+/// Run the check or hash a peer's frame needs. The link waits for its turn as long as it
+/// takes (a slow check is not a failed one); `None` only when the job panicked.
+async fn hashed_for_link<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let _slot = acquire(&LINK_HASHING, None).await?;
+    tokio::task::spawn_blocking(job).await.ok()
+}
+
+/// A login of `ip` between its precheck and its end; releases the per-address count.
+struct InFlight {
+    shared: Arc<Shared>,
+    ip: IpAddr,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut core = self.shared.lock();
+        if let Some(s) = core.ips.get_mut(&self.ip) {
+            s.hashing = s.hashing.saturating_sub(1);
+        }
+    }
 }
 
 /// The hash a `701`, `753` or `10200` of `id` needs, computed before the state lock is taken.
@@ -83,25 +145,19 @@ async fn prehash(shared: &Arc<Shared>, id: UserId, f: &NapFrame) -> Option<Strin
 }
 
 /// The check a link `LOGIN` needs, computed before the state lock is taken: the account hash
-/// it was checked against and the verdict.
+/// it was checked against and the verdict. `None` when no check is needed, or when it could
+/// not run.
 async fn link_verdict(shared: &Arc<Shared>, f: &NapFrame) -> Option<(String, bool)> {
-    let (password, hash, wait) = {
-        let core = shared.lock();
-        let (password, hash) = core.link_login_check(f)?;
-        (password, hash, core.cfg.login_timeout)
-    };
+    let (password, hash) = shared.lock().link_login_check(f)?;
     let stored = hash.clone();
-    let ok = hashed(wait, move || verify_password(&password, &stored)).await?;
+    let ok = hashed_for_link(move || verify_password(&password, &stored)).await?;
     Some((hash, ok))
 }
 
 /// The hash of a `701` flooded by a peer, computed before the state lock is taken.
 async fn link_prehash(shared: &Arc<Shared>, f: &NapFrame) -> Option<String> {
-    let (password, wait) = {
-        let core = shared.lock();
-        (core.link_password_to_hash(f)?, core.cfg.login_timeout)
-    };
-    hashed(wait, move || hash_password(&password)).await
+    let password = shared.lock().link_password_to_hash(f)?;
+    hashed_for_link(move || hash_password(&password)).await
 }
 
 fn nonce() -> String {
@@ -117,6 +173,7 @@ pub(super) async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut conns: JoinSet<()> = JoinSet::new();
+    let mut persister = Persister::new();
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -130,14 +187,12 @@ pub(super) async fn run(
                 conns.spawn(dial(shared.clone(), req.peer, stop.clone()));
             }
             _ = tick.tick() => {
-                let (persist, stop_now) = {
+                let stop_now = {
                     let mut core = shared.lock();
-                    let p = core.tick();
-                    (p, core.stop_requested)
+                    core.tick();
+                    core.stop_requested
                 };
-                if let Some(p) = persist {
-                    let _ = tokio::task::spawn_blocking(p).await;
-                }
+                persister.step(&shared).await;
                 if stop_now {
                     break;
                 }
@@ -145,21 +200,87 @@ pub(super) async fn run(
             Some(_) = conns.join_next() => {}
         }
     }
-    let (grace, persist) = {
+    let grace = {
         let mut core = shared.lock();
         core.start_shutdown();
-        (core.cfg.write_timeout, core.store.take_dirty())
+        core.cfg.write_timeout
     };
     drop(listener);
-    if let Some(p) = persist {
-        let _ = tokio::task::spawn_blocking(p).await;
-    }
+    persister.flush(&shared).await;
     let drain = async { while conns.join_next().await.is_some() {} };
     if timeout(grace + Duration::from_secs(1), drain)
         .await
         .is_err()
     {
         conns.abort_all();
+    }
+}
+
+/// Writes of the account store: one at a time, a few seconds apart, and never awaited by the
+/// accept loop, so a slow disk delays neither new connections nor the keep-alive.
+struct Persister {
+    running: Option<JoinHandle<io::Result<()>>>,
+    last: Instant,
+}
+
+impl Persister {
+    const EVERY: Duration = Duration::from_secs(2);
+
+    fn new() -> Self {
+        Self {
+            running: None,
+            last: Instant::now()
+                .checked_sub(Self::EVERY)
+                .unwrap_or_else(Instant::now),
+        }
+    }
+
+    /// Settle the write that finished, and start the next one when the store changed.
+    async fn step(&mut self, shared: &Arc<Shared>) {
+        if self.running.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(done) = self.running.take()
+        {
+            Self::settle(shared, done.await);
+        }
+        if self.running.is_some() || self.last.elapsed() < Self::EVERY {
+            return;
+        }
+        let action = shared.lock().store.take_dirty();
+        if let Some(p) = action {
+            self.last = Instant::now();
+            self.running = Some(tokio::task::spawn_blocking(p));
+        }
+    }
+
+    /// Wait for the write in flight and write what is left.
+    async fn flush(&mut self, shared: &Arc<Shared>) {
+        if let Some(h) = self.running.take() {
+            Self::settle(shared, h.await);
+        }
+        let action = shared.lock().store.take_dirty();
+        if let Some(p) = action {
+            Self::settle(shared, tokio::task::spawn_blocking(p).await);
+        }
+    }
+
+    /// A failed write leaves the store dirty (the next [`Persister::step`] retries it) and is
+    /// reported once, until a write succeeds again.
+    fn settle(shared: &Arc<Shared>, done: Result<io::Result<()>, tokio::task::JoinError>) {
+        let error = match done {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(format!("the write panicked: {e}")),
+        };
+        let mut core = shared.lock();
+        match error {
+            None => core.persist_failing = false,
+            Some(error) => {
+                core.store.persist_failed();
+                if !std::mem::replace(&mut core.persist_failing, true) {
+                    core.event(ServerEvent::StoreFailed { error });
+                }
+            }
+        }
     }
 }
 
@@ -246,7 +367,7 @@ async fn connection(
     };
     let mut reader: Reader = FramedRead::new(rd, NapCodec::with_max_payload(max_payload));
     let mut writer: Writer = FramedWrite::new(wr, NapCodec::default());
-    let deadline = Instant::now() + login_timeout;
+    let deadline = after(Instant::now(), login_timeout);
     let mut pre_login_frames = 0u32;
     let session = loop {
         let read = tokio::select! {
@@ -331,7 +452,7 @@ async fn login(
     });
     let req = LoginReq {
         nick: login.nick.to_string_lossy().into_owned(),
-        password: login.password.to_vec(),
+        password: Zeroizing::new(login.password.to_vec()),
         port: login.port,
         client: login.client,
         speed: login.speed.as_u8(),
@@ -342,6 +463,11 @@ async fn login(
     let (account, wait) = {
         let mut core = shared.lock();
         (core.login_precheck(&req)?, core.cfg.login_timeout)
+    };
+    // the precheck counted this login against its address
+    let _in_flight = InFlight {
+        shared: shared.clone(),
+        ip,
     };
     let busy = || vec![error_frame("server busy, try again")];
     let settled = match account {
@@ -358,7 +484,7 @@ async fn login(
         }
         None if shared.lock().may_register(&req) => {
             let pw = req.password.clone();
-            let hash = hashed(wait, move || hash_password(&pw))
+            let hash = hashed_new_account(wait, move || hash_password(&pw))
                 .await
                 .ok_or_else(busy)?;
             Settled::Register(hash)

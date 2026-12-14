@@ -84,3 +84,24 @@ pub enum Error {
     #[error("I/O error")]
     Io(#[from] std::io::Error),
 }
+
+impl Error {
+    /// Whether decoding failed because a length rule of the spec was broken
+    /// ([`FrameTooLong`](Self::FrameTooLong), [`TooLong`](Self::TooLong),
+    /// [`BadLength`](Self::BadLength), [`TrailingBytes`](Self::TrailingBytes)), as opposed to a
+    /// payload that is merely short or malformed.
+    ///
+    /// A primary closes the connection of a secondary for these violations in the S→P messages
+    /// whose spec says so (login, whois, search strings, index paths; 03-secondary §7–§12) and
+    /// only drops the message for the other decode errors.
+    #[must_use]
+    pub fn is_limit_violation(&self) -> bool {
+        matches!(
+            self,
+            Self::FrameTooLong { .. }
+                | Self::TooLong { .. }
+                | Self::BadLength { .. }
+                | Self::TrailingBytes { .. }
+        )
+    }
+}

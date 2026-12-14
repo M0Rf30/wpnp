@@ -82,7 +82,8 @@ pub struct Tuning {
     pub max_index_bytes_per_ip: usize,
     /// Searches of other nodes answered per second.
     pub remote_searches_per_second: u32,
-    /// Index entries examined per second for searches of other nodes.
+    /// Search work per second (entries examined times terms); see
+    /// [`NodeConfig::search_scan_budget_per_second`].
     pub search_scan_budget_per_second: u64,
     /// Previously unknown origins one link may introduce per minute.
     pub new_origins_per_link_minute: u32,
@@ -196,6 +197,9 @@ pub struct Timers {
     pub pm_ack: Duration,
     /// Minimum spacing of channel announcements sent to one origin.
     pub announce_gap: Duration,
+    /// How long an entry of a secondary's recent-search table (04-primary §10.4) accepts
+    /// results; the spec keeps the creation time but names no lifetime.
+    pub search_ttl: Duration,
 }
 
 impl Default for Timers {
@@ -231,6 +235,7 @@ impl Default for Timers {
             cache_refetch: s(60),
             pm_ack: s(60),
             announce_gap: s(10),
+            search_ttl: s(600),
         }
     }
 }
@@ -281,9 +286,32 @@ pub struct NodeConfig {
     pub max_index_bytes_per_ip: usize,
     /// Searches of other nodes answered per second; the rest are dropped.
     pub remote_searches_per_second: u32,
-    /// Index entries examined per second for searches; once used up, searches of other nodes
-    /// are dropped until the next second.
+    /// Search work per second, in index entries examined times keyword terms (a digest search
+    /// costs one unit per entry). Searches of other nodes are dropped once three quarters of it
+    /// are used; the rest is kept for the node's own secondaries, whose searches stop when it is
+    /// gone. One search uses at most a quarter of it and resumes where the previous one stopped.
     pub search_scan_budget_per_second: u64,
+    /// Most terms a keyword query may have; a query with more returns nothing. Every term costs a
+    /// scan of each path. The spec bounds only the 400-byte string, so this is a node limit.
+    pub max_search_terms: usize,
+    /// Most results one search of a secondary takes in from the mesh before further results are
+    /// dropped (the spec keeps only a 40-per-sender cap).
+    pub max_results_per_search: u32,
+    /// Memory for the browse listings this node holds for other nodes' browses (packed chunks,
+    /// shared between browses of one listing). A browse that needs more is not answered.
+    pub max_browse_snapshot_bytes: usize,
+    /// Index messages one secondary may send per second on average. A session may send a burst
+    /// of twice [`max_files_per_secondary`](Self::max_files_per_secondary) messages (a complete
+    /// share, then a rescan) and is disconnected when it exceeds the budget.
+    pub index_ops_per_second: u32,
+    /// Result datagrams the node sends per second to the origin of searches (default 80). The
+    /// origin of a search frame can be forged, so this bounds what a victim can be sent.
+    pub result_datagrams_per_origin_per_second: u32,
+    /// Frames the node accepts per second from one P-link; the excess is dropped (default 1000).
+    pub link_frames_per_second: u32,
+    /// Datagrams the node accepts per second from one IP address; the excess is dropped
+    /// (default 500).
+    pub udp_datagrams_per_ip_per_second: u32,
     /// Connections accepted but not yet classified and admitted, over all addresses (default
     /// 256). A connection beyond it is closed at once, so idle sockets cannot starve logins.
     pub max_pending_connections: usize,
@@ -340,6 +368,13 @@ impl NodeConfig {
             max_index_bytes_per_ip: 64 << 20,
             remote_searches_per_second: 50,
             search_scan_budget_per_second: 2_000_000,
+            max_search_terms: 16,
+            max_results_per_search: 1000,
+            max_browse_snapshot_bytes: 64 << 20,
+            index_ops_per_second: 20_000,
+            result_datagrams_per_origin_per_second: 80,
+            link_frames_per_second: 1000,
+            udp_datagrams_per_ip_per_second: 500,
             max_pending_connections: 256,
             max_pending_connections_per_ip: 8,
             event_capacity: 1024,

@@ -14,7 +14,8 @@ repository = "https://github.com/M0Rf30/wpnp"
 homepage = "https://github.com/M0Rf30/wpnp#readme"
 
 [workspace.dependencies]
-# Crates of this workspace, published in lock step.
+# Crates of this workspace. Each is versioned on its own (see CHANGELOG.md); `wpnp-share`
+# is ahead of the others.
 opennap = { path = "crates/opennap", version = "0.1.0" }
 wpnp-chat = { path = "crates/wpnp-chat", version = "0.1.0" }
 wpnp-cipher = { path = "crates/wpnp-cipher", version = "0.1.0" }

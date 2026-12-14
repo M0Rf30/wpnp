@@ -53,12 +53,15 @@ pub(crate) struct Data {
     /// Cancelled when the data side shuts down: stops the listener and every transfer.
     pub token: CancellationToken,
     pub next_id: AtomicU64,
+    /// Bounds the tasks that push the share list to a back-connect address.
+    pub push_slots: Arc<tokio::sync::Semaphore>,
     uplink: Mutex<Option<Uplink>>,
     generations: AtomicU64,
 }
 
 impl Data {
     pub fn new(cfg: NapClientConfig, port: u16) -> Self {
+        let max_pushes = cfg.max_data_connections.max(1);
         let transfers = Arc::new(Transfers::new(cfg.max_upload_rate, cfg.max_download_rate));
         Self {
             nick: cfg.nick.clone(),
@@ -67,6 +70,7 @@ impl Data {
             transfers,
             token: CancellationToken::new(),
             next_id: AtomicU64::new(1),
+            push_slots: Arc::new(tokio::sync::Semaphore::new(max_pushes)),
             uplink: Mutex::new(None),
             generations: AtomicU64::new(0),
         }

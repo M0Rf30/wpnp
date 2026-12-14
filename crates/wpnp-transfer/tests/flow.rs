@@ -974,3 +974,71 @@ async fn a_contradicting_range_overlap_interrupts_and_keeps_the_part_file() {
     assert!(std::fs::metadata(&partial).unwrap().len() > 0);
     assert!(!out.join("x").exists());
 }
+
+#[tokio::test]
+async fn a_rescan_that_could_not_reach_the_primary_is_sent_by_the_next_one() {
+    let src = TempDir::new("rescan-retry");
+    std::fs::write(src.join("a.bin"), pattern(1000, 1)).unwrap();
+    let share = share_of(src.path(), "Music");
+    let (sig, _rx) = FakeSignal::new();
+    let (mgr, _ev) = wpnp_transfer::TransferManager::new(
+        wpnp_transfer::TransferConfig::default(),
+        sig.clone(),
+        name("bob_2"),
+        share,
+    );
+    sig.fail_index
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    mgr.rescan().await.unwrap_err();
+    assert!(sig.added.lock().unwrap().is_empty());
+    sig.fail_index
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The local index already has the file, so this scan finds nothing new, yet the primary is
+    // told.
+    let diff = mgr.rescan().await.unwrap();
+    assert!(diff.is_empty());
+    let added = sig.added.lock().unwrap();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].path, raw("Music\\a.bin"));
+}
+
+#[tokio::test]
+async fn two_downloads_cannot_write_the_same_part_file() {
+    let (sig, _rx) = FakeSignal::new();
+    let (mgr, _ev) = wpnp_transfer::TransferManager::new(
+        wpnp_transfer::TransferConfig::default(),
+        sig,
+        name("bob_2"),
+        ShareIndex::from_files([]),
+    );
+    let out = TempDir::new("same-dest");
+    let peer = wpnp_proto::types::PeerId::new(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        1,
+    ));
+    let hash = wpnp_proto::types::FileHash {
+        digest: [1; 16],
+        size: 10,
+    };
+    let first = DownloadRequest::new(
+        peer.clone(),
+        name("alice_1"),
+        raw("Music\\x"),
+        hash,
+        out.join("x"),
+    );
+    // The same file from another user, to the same destination.
+    let second = DownloadRequest::new(peer, name("carol_3"), raw("Music\\x"), hash, out.join("x"));
+    let h = mgr.download(first).unwrap();
+    assert!(matches!(
+        mgr.download(second.clone()).unwrap_err(),
+        wpnp_transfer::Error::DestinationInUse
+    ));
+    // A parked paused download keeps its destination too.
+    h.pause();
+    let _ = h.wait().await;
+    assert!(matches!(
+        mgr.download(second).unwrap_err(),
+        wpnp_transfer::Error::DestinationInUse
+    ));
+}

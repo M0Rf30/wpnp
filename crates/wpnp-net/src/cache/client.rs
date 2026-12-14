@@ -23,7 +23,8 @@ const MAX_LIST_BYTES: usize = 12 * 1024;
 /// Decode the node list that follows the `0x54` block: a 12-byte IV, then encoded 12-byte
 /// records until the peer closes the connection or `budget` has passed since the call. The
 /// budget is one overall deadline, not a per-read timer, so a peer that trickles bytes cannot
-/// hold the caller. Records that arrived by then are the list; without any, the call fails with
+/// hold the caller. Records that arrived by then are the list; when the budget passes without a
+/// whole record, the call fails with
 /// [`Error::Timeout`]. A trailing partial record is ignored. The result is not filtered; see
 /// [`rank_nodes`](super::rank_nodes).
 pub async fn read_node_list<R>(stream: &mut R, budget: Duration) -> Result<Vec<NodeRecord>>
@@ -44,16 +45,24 @@ where
 
     let mut raw: Vec<u8> = Vec::with_capacity(132);
     let mut chunk = [0u8; 256];
+    let mut expired = false;
     while raw.len() < MAX_LIST_BYTES {
         match timeout_at(deadline, stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => raw.extend_from_slice(&chunk[..n]),
             // Closed, out of time, or reset after some records: the list is what has arrived.
-            Ok(Ok(_)) | Err(_) => break,
+            Ok(Ok(_)) => break,
+            Err(_) => {
+                expired = true;
+                break;
+            }
             Ok(Err(_)) if !raw.is_empty() => break,
             Ok(Err(e)) => return Err(e.into()),
         }
     }
 
+    if expired && raw.len() < NodeRecord::LEN {
+        return Err(Error::Timeout("cache nodes"));
+    }
     let mut decoder = ChainDecoder::new(iv);
     Ok(raw
         .as_chunks::<{ NodeRecord::LEN }>()

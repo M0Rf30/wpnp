@@ -70,6 +70,7 @@ pub(crate) struct Shared {
     request_timeout: std::time::Duration,
     browse_timeout: std::time::Duration,
     max_browse_entries: usize,
+    max_browse_bytes: usize,
 }
 
 impl Shared {
@@ -113,9 +114,10 @@ impl Shared {
     }
 
     /// Forget a browse that gave up and tell the primary to stop sending (`0x1B5A`).
-    pub(crate) fn abort_browse(&self, key: &[u8], end: Frame) {
+    pub(crate) fn abort_browse(&self, key: &[u8], overflow: &Arc<AtomicBool>, end: Frame) {
         let _ = self.send(Command::AbortBrowse {
             key: key.to_vec(),
+            owner: Arc::clone(overflow),
             end,
         });
     }
@@ -544,7 +546,7 @@ impl Secondary {
             rx,
             overflow,
             self.shared.browse_timeout,
-            self.shared.max_browse_entries,
+            (self.shared.max_browse_entries, self.shared.max_browse_bytes),
             key,
             end,
             Arc::clone(&self.shared),
@@ -685,7 +687,7 @@ async fn establish<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut conn = match connect(stream, HandshakePair::Secondary, &cfg.handshake).await? {
+    let mut conn = match connect(stream, HandshakePair::Secondary, cfg.handshake.clone()).await? {
         ConnectOutcome::Session(c) => c,
         ConnectOutcome::Cache(mut s) => {
             let list = read_node_list(&mut s, CACHE_TIMEOUT).await?;
@@ -728,6 +730,7 @@ where
         request_timeout: cfg.request_timeout,
         browse_timeout: cfg.browse_timeout,
         max_browse_entries: cfg.max_browse_entries,
+        max_browse_bytes: cfg.max_browse_bytes,
     });
     let actor = Actor {
         reader,

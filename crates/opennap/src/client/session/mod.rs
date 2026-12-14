@@ -116,6 +116,8 @@ struct Wait<A, R> {
     acc: A,
     reply: oneshot::Sender<Result<R>>,
     since: Instant,
+    /// Bytes of entries collected so far (browses).
+    bytes: usize,
 }
 
 impl<A, R> Wait<A, R> {
@@ -125,8 +127,14 @@ impl<A, R> Wait<A, R> {
             acc,
             reply,
             since: Instant::now(),
+            bytes: 0,
         }
     }
+}
+
+/// Rough memory an entry of a browse holds.
+pub(super) fn entry_cost(f: &NapShareFile) -> usize {
+    f.path.len() + 64
 }
 
 /// The oldest wait whose key matches (ASCII case-insensitive); an empty `key` matches anything.

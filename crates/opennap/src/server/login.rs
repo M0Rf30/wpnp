@@ -17,7 +17,7 @@ const RESERVED: [&str; 4] = ["operserv", "chanserv", "operator", "nickserv"];
 /// What a login command carries.
 pub(crate) struct LoginReq {
     pub nick: String,
-    pub password: Vec<u8>,
+    pub password: zeroize::Zeroizing<Vec<u8>>,
     pub port: u16,
     pub client: NapText,
     pub speed: u8,
@@ -145,7 +145,8 @@ impl Core {
             && ip_state
                 .last_login
                 .is_some_and(|l| t.duration_since(l) < self.cfg.login_interval);
-        if too_many_bad || too_fast {
+        let too_many_in_flight = ip_state.hashing >= super::conn::LOGINS_IN_FLIGHT_PER_IP;
+        if too_many_bad || too_fast || too_many_in_flight {
             return Err(fail(self, vec![error("reconnecting too fast")]));
         }
         let account = self.store.get(&nick);
@@ -179,6 +180,8 @@ impl Core {
                     {
                         return Err(fail(self, vec![error("reregistering too fast")]));
                     }
+                    // counted when attempted: a failed attempt costs a password hash too
+                    ip_state.last_register = Some(t);
                 }
             }
             (None, false) if self.cfg.registered_only => {
@@ -186,6 +189,12 @@ impl Core {
             }
             _ => {}
         }
+        // Every attempt counts against the address, successful or not: the password check
+        // that follows is expensive, so `login_interval` and the in-flight limit have to hold
+        // before it starts, not after it succeeded.
+        let ip_state = self.ips.entry(req.peer).or_default();
+        ip_state.last_login = Some(t);
+        ip_state.hashing += 1;
         Ok(account)
     }
 

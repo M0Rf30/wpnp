@@ -51,6 +51,10 @@ pub struct SecondaryConfig {
     pub browse_timeout: Duration,
     /// Most entries one browse collects; more fails it with [`Error::TooLarge`](crate::Error::TooLarge).
     pub max_browse_entries: usize,
+    /// Most bytes of file paths one browse collects (default 64 MiB); more fails it with
+    /// [`Error::TooLarge`](crate::Error::TooLarge). Real paths are at most 900 bytes, so the
+    /// entry cap alone would let a hostile peer fill memory with long paths.
+    pub max_browse_bytes: usize,
     /// Searches allowed per 60 s window (default 10). A primary keeps 10 search slots per
     /// connection (04-primary §10.2); 03-secondary §8.1 says 50, see `docs/spec/QUESTIONS.md`,
     /// so the lower figure is used and a client never gets searches dropped.
@@ -107,6 +111,7 @@ impl SecondaryConfig {
             request_timeout: Duration::from_secs(15),
             browse_timeout: Duration::from_secs(120),
             max_browse_entries: 100_000,
+            max_browse_bytes: 64 << 20,
             max_searches_per_minute: 10,
             max_identical_searches_per_minute: 4,
             max_active_searches: 8,

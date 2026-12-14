@@ -188,6 +188,8 @@ pub enum PBody {
     HashSearch(HashSearchFrame),
     /// Any other letter, or a known letter with an unexpected length: relayed unchanged, no local
     /// action. The letter is the first byte of the payload ([`PBody::letter`]).
+    /// [`encode`](Payload::encode) refuses an empty payload and one that would decode to a typed
+    /// body, as neither would round-trip.
     Other {
         /// The whole payload including the letter; must not be empty.
         payload: Bytes,
@@ -261,12 +263,29 @@ impl Payload for PBody {
             Self::KeywordSearch(k) => k.encode(dst)?,
             Self::HashSearch(h) => h.encode(dst)?,
             Self::Other { payload } => {
-                if payload.is_empty() {
-                    return Err(Error::Invalid {
-                        msg: "PBody",
-                        field: "payload",
-                        reason: "an opaque body needs at least its letter",
-                    });
+                match payload.first() {
+                    None => {
+                        return Err(Error::Invalid {
+                            msg: "PBody",
+                            field: "payload",
+                            reason: "an opaque body needs at least its letter",
+                        });
+                    }
+                    Some(b'B' | b'S' | b'T' | b'U' | b'V') => {
+                        return Err(Error::Invalid {
+                            msg: "PBody",
+                            field: "payload",
+                            reason: "the letter belongs to a typed body",
+                        });
+                    }
+                    Some(b'N' | b'Z') if payload.len() == 1 => {
+                        return Err(Error::Invalid {
+                            msg: "PBody",
+                            field: "payload",
+                            reason: "the letter belongs to a typed body",
+                        });
+                    }
+                    Some(_) => {}
                 }
                 dst.put_slice(payload);
             }

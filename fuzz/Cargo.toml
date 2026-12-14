@@ -90,6 +90,27 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cipher_keys"
+path = "fuzz_targets/cipher_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_tx_data"
+path = "fuzz_targets/udp_tx_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "types_misc"
+path = "fuzz_targets/types_misc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "nap_client_msg"
 path = "fuzz_targets/nap_client_msg.rs"
 test = false

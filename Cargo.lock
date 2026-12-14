@@ -1425,6 +1425,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wpnp-cipher",
+ "wpnp-net",
  "wpnp-proto",
 ]
 

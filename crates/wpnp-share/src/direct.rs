@@ -3,7 +3,7 @@
 //! them for its GET and SEND transfers).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use tokio::fs::File;
@@ -17,7 +17,7 @@ pub use crate::stream::{BoxedStream, Duplex};
 /// Open TCP to `addr` and wait for the acceptor's greeting digit (05-transfer §4.1); the stream
 /// is then ready for the keyword and request line.
 pub async fn connect_greeted(
-    addr: SocketAddr,
+    addr: SocketAddrV4,
     connect_timeout: Duration,
     greeting_timeout: Duration,
 ) -> io::Result<TcpStream> {

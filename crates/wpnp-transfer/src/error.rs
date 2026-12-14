@@ -29,6 +29,10 @@ pub enum Error {
     /// A download of the same file from the same user is already running.
     #[error("a download of this file from this user is already in progress")]
     AlreadyDownloading,
+    /// Another running or paused download already writes to the same destination (its part file
+    /// would be shared).
+    #[error("another download already uses this destination")]
+    DestinationInUse,
     /// A download request cannot be served (empty file, size beyond the protocol's limit,
     /// destination without a file name), or a by-id call names a download that is in the wrong
     /// state.

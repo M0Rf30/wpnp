@@ -113,6 +113,9 @@ pub struct NapClientConfig {
     pub max_uploads_per_user: u32,
     /// Most entries one browse collects.
     pub max_browse_entries: usize,
+    /// Most bytes of file names one browse collects (about; the entries are counted by their
+    /// path length plus a fixed overhead).
+    pub max_browse_bytes: usize,
     /// Most entries one channel list, channel member list or ignore list request collects.
     pub max_list_entries: usize,
     /// Events queued for the consumer of [`NapEvents`](super::NapEvents); further events are dropped
@@ -163,6 +166,7 @@ impl std::fmt::Debug for NapClientConfig {
             .field("max_uploads", &self.max_uploads)
             .field("max_uploads_per_user", &self.max_uploads_per_user)
             .field("max_browse_entries", &self.max_browse_entries)
+            .field("max_browse_bytes", &self.max_browse_bytes)
             .field("max_list_entries", &self.max_list_entries)
             .field("event_buffer", &self.event_buffer)
             .field("search_buffer", &self.search_buffer)
@@ -205,6 +209,7 @@ impl NapClientConfig {
             max_uploads: 4,
             max_uploads_per_user: 2,
             max_browse_entries: 100_000,
+            max_browse_bytes: 64 << 20,
             max_list_entries: 10_000,
             event_buffer: 8192,
             search_buffer: 8192,

@@ -97,8 +97,9 @@ impl ShareConfig {
     }
 }
 
-/// A shared file.
+/// A shared file. Build one with [`ShareFile::new`]; fields may be added.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ShareFile {
     /// Virtual path, the string used in `0x0FA1`, search results and transfer requests.
     pub path: RawString,
@@ -115,6 +116,26 @@ pub struct ShareFile {
 }
 
 impl ShareFile {
+    /// A shared file from its parts.
+    #[must_use]
+    pub fn new(
+        path: RawString,
+        real: PathBuf,
+        root: PathBuf,
+        size: u64,
+        hash: FileHash,
+        media: MediaInfo,
+    ) -> Self {
+        Self {
+            path,
+            real,
+            root,
+            size,
+            hash,
+            media,
+        }
+    }
+
     /// The `0x0FA1` entry for this file.
     #[must_use]
     pub fn index_entry(&self) -> IndexAddFile {

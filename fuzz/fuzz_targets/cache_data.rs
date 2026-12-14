@@ -14,7 +14,10 @@ fuzz_target!(|data: &[u8]| {
         let _ = s.record_count();
         let rebuilt = CacheSession::build(s.greeting, s.block, s.iv, s.encoded_records);
         if let Ok(rebuilt) = rebuilt {
-            assert_eq!(CacheSession::parse(&rebuilt).unwrap().encoded_records, s.encoded_records);
+            assert_eq!(
+                CacheSession::parse(&rebuilt).unwrap().encoded_records,
+                s.encoded_records
+            );
         }
     }
     let list = Blocklist::parse(data);
@@ -23,5 +26,10 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(list) = Blocklist::parse_stream(data) {
         let _ = list.is_blocked(std::net::Ipv4Addr::new(1, 2, 3, 4));
+    }
+    // The merged lookup and the first-match lookup agree on every probe address.
+    for probe in data.chunks_exact(4).take(16) {
+        let ip = std::net::Ipv4Addr::new(probe[0], probe[1], probe[2], probe[3]);
+        assert_eq!(list.is_blocked(ip), list.find(ip).is_some());
     }
 });

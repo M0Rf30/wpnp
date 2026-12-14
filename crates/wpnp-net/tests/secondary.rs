@@ -1341,3 +1341,55 @@ fn client_search_limits_match_the_primary() {
     assert_eq!(cfg.max_searches_per_minute, 10);
     assert_eq!(cfg.max_identical_searches_per_minute, 4);
 }
+
+#[tokio::test(start_paused = true)]
+async fn dropping_a_busy_browse_stream_leaves_the_running_browse_alone() {
+    let (sec, _e, mut p) = session().await;
+    let user = target("bob_1");
+    let mut a = sec.browse_stream(&user).expect("a");
+    assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
+    // A second browse of the same user is refused; dropping it must not cancel the first.
+    let mut b = sec.browse_stream(&user).expect("b");
+    assert!(matches!(b.recv().await, Some(Err(Error::AlreadyBrowsing))));
+    drop(b);
+    p.send(browse_entry(&user, "a.mp3")).await;
+    let first = a.recv().await.expect("entry").expect("ok");
+    assert_eq!(first.path.to_string(), "a.mp3");
+    p.send(FromPrimary::BrowseFinishedAlt(BrowseDone {
+        peer: user.peer.clone(),
+        user: user.user.clone(),
+        trailer: Bytes::new(),
+    }))
+    .await;
+    assert!(
+        a.recv().await.is_none(),
+        "the first browse finished normally"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn browse_caps_the_bytes_of_paths() {
+    let mut c = cfg("Prober");
+    c.max_browse_bytes = 10;
+    let (sec, _e, mut p) = session_with(c).await;
+    let user = target("bob_1");
+    let (res, ()) = tokio::join!(sec.browse(&user), async {
+        assert!(matches!(p.recv().await, ToPrimary::BrowseRequest(_)));
+        for name in ["aaaaaa.mp3", "bbbbbb.mp3"] {
+            p.send(browse_entry(&user, name)).await;
+        }
+    });
+    assert!(
+        matches!(res, Err(Error::TooLarge { max: 10, .. })),
+        "{res:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_zero_index_interval_does_not_kill_the_session() {
+    let mut c = cfg("Prober");
+    c.index_interval = Duration::ZERO;
+    let (sec, _e, _p) = session_with(c).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(sec.send_frame(Frame::new(0x1FA5, vec![1])).is_ok());
+}

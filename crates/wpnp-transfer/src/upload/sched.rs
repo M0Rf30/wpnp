@@ -20,6 +20,11 @@ use wpnp_share::share::ShareFile;
 use super::{UploadConfig, UploadInfo, UploadState};
 use crate::event::UploadEvent;
 
+/// A request for a file that is already sending replaces the sending record only when that one
+/// started at least this long ago: a datagram the downloader's primary sent twice, arriving just
+/// after the connection was claimed, must not end a healthy transfer.
+const RESTART_GRACE: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Queued,
@@ -64,6 +69,8 @@ pub(crate) enum Out {
         path: RawString,
         event: UploadEvent,
     },
+    /// Stop the data connection of upload `id` (a newer request for the same file replaced it).
+    Stop(u64),
 }
 
 /// A claimed slot.
@@ -311,7 +318,12 @@ impl Scheduler {
             Self::refuse(req, RefusalStatus::NOT_SHARED, out);
             return;
         };
-        if let Some(rec) = self.records.iter().find(|r| r.same(&req.user, &req.path)) {
+        if let Some(i) = self
+            .records
+            .iter()
+            .position(|r| r.same(&req.user, &req.path))
+        {
+            let rec = &self.records[i];
             match rec.state {
                 State::Ready => out.push(Out::Msg(Self::ready_msg(rec))),
                 State::Queued if req.queue => {
@@ -321,17 +333,44 @@ impl Scheduler {
                     let n = self.queue_len().min(usize::from(u16::MAX)) as u16;
                     Self::refuse(req, RefusalStatus::busy(n), out);
                 }
+                // The downloader asks again for what it is receiving: its earlier connection is
+                // dead on its side (it fetches one file once at a time), but the connection may
+                // linger until the idle timeout. Stop it and serve the new request, so the
+                // downloader is not left waiting for an answer. A request from another node, or
+                // one right after the claim, is a stray and is ignored.
+                State::Active
+                    if now.duration_since(rec.since) >= RESTART_GRACE
+                        && node_ip(&req.node) == rec.ip() =>
+                {
+                    let old = self.records.remove(i);
+                    out.push(Out::Stop(old.id));
+                    // The freed slot goes to whoever waited longest, not to this request.
+                    self.promote(now, out);
+                    self.admit(now, req, &file, defer, out);
+                }
                 State::Active => {}
             }
             return;
         }
+        self.admit(now, req, &file, defer, out);
+    }
+
+    /// Start, queue or refuse a request that matches no record.
+    fn admit(
+        &mut self,
+        now: Instant,
+        req: &UploadRequest,
+        file: &Arc<ShareFile>,
+        defer: bool,
+        out: &mut Vec<Out>,
+    ) {
         let id = self.next_id;
         let rec = Record {
             id,
             user: req.user.clone(),
             node: req.node.clone(),
             path: req.path.clone(),
-            file: Arc::clone(&file),
+            file: Arc::clone(file),
             state: State::Queued,
             since: now,
             pos_sent: 0,
@@ -405,12 +444,18 @@ impl Scheduler {
 
     /// A downloader connected (or its primary sent `0x1FD6`): turn the matching `Ready` record
     /// into `Active`. The path and name must match byte for byte.
-    pub(crate) fn claim(&mut self, user: &UserName, path: &RawString) -> Option<Claim> {
+    pub(crate) fn claim(
+        &mut self,
+        user: &UserName,
+        path: &RawString,
+        now: Instant,
+    ) -> Option<Claim> {
         let rec = self
             .records
             .iter_mut()
             .find(|r| r.state == State::Ready && r.same(user, path))?;
         rec.state = State::Active;
+        rec.since = now;
         Some(Claim {
             id: rec.id,
             file: Arc::clone(&rec.file),
@@ -445,7 +490,8 @@ impl Scheduler {
         true
     }
 
-    /// Expire `Ready` records nobody claimed in time.
+    /// Expire `Ready` records nobody claimed in time, and start queued records that can: a request
+    /// the policy asked to queue (`Admission::Queue`) waits here although a slot was free.
     pub(crate) fn tick(&mut self, now: Instant, out: &mut Vec<Out>) {
         let ttl: Duration = self.cfg.ready_timeout;
         let mut expired = false;
@@ -460,8 +506,138 @@ impl Scheduler {
                 i += 1;
             }
         }
-        if expired {
+        if expired || self.queue_len() > 0 {
             self.promote(now, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddrV4;
+
+    use wpnp_proto::types::{FileHash, LineType, MediaInfo};
+
+    use super::*;
+
+    fn raw(s: &str) -> RawString {
+        RawString::try_from(s).unwrap()
+    }
+
+    fn user() -> UserName {
+        UserName(raw("bob_2"))
+    }
+
+    fn request(ip: Ipv4Addr) -> UploadRequest {
+        UploadRequest {
+            node: PeerId::new(SocketAddrV4::new(ip, 7777)),
+            user: user(),
+            path: raw("S\\a.bin"),
+            line_type: LineType::Dsl,
+            queue: true,
+        }
+    }
+
+    fn file() -> Arc<ShareFile> {
+        Arc::new(ShareFile::new(
+            raw("S\\a.bin"),
+            "/nonexistent".into(),
+            "/nonexistent".into(),
+            1000,
+            FileHash {
+                digest: [3; 16],
+                size: 1000,
+            },
+            MediaInfo::NONE,
+        ))
+    }
+
+    fn has_stop(out: &[Out]) -> bool {
+        out.iter().any(|o| matches!(o, Out::Stop(_)))
+    }
+
+    fn has_ready(out: &[Out]) -> bool {
+        out.iter()
+            .any(|o| matches!(o, Out::Msg(ToPrimary::UploadReady(_))))
+    }
+
+    /// An upload of `request(LOCALHOST)` that is sending since `t0`.
+    fn sending(t0: Instant) -> Scheduler {
+        let mut s = Scheduler::new(UploadConfig::default());
+        let mut out = Vec::new();
+        s.request(
+            t0,
+            &request(Ipv4Addr::LOCALHOST),
+            Some(file()),
+            false,
+            &mut out,
+        );
+        assert!(has_ready(&out));
+        assert!(s.claim(&user(), &raw("S\\a.bin"), t0).is_some());
+        s
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_request_for_a_file_that_is_sending_replaces_the_old_connection() {
+        let t0 = Instant::now();
+        let mut s = sending(t0);
+        let mut out = Vec::new();
+        s.request(
+            t0 + RESTART_GRACE,
+            &request(Ipv4Addr::LOCALHOST),
+            Some(file()),
+            false,
+            &mut out,
+        );
+        assert!(has_stop(&out), "the old connection is stopped");
+        assert!(has_ready(&out), "the downloader gets its answer");
+        assert_eq!(s.infos().len(), 1);
+        assert_eq!(s.infos()[0].state, UploadState::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stray_request_for_a_file_that_is_sending_is_ignored() {
+        let t0 = Instant::now();
+        let mut s = sending(t0);
+        // Right after the claim: a datagram sent twice.
+        let mut out = Vec::new();
+        s.request(
+            t0 + Duration::from_secs(1),
+            &request(Ipv4Addr::LOCALHOST),
+            Some(file()),
+            false,
+            &mut out,
+        );
+        // Another node using the same name.
+        s.request(
+            t0 + RESTART_GRACE,
+            &request(Ipv4Addr::new(192, 0, 2, 9)),
+            Some(file()),
+            false,
+            &mut out,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(s.infos()[0].state, UploadState::Active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_request_starts_at_the_tick_when_a_slot_is_free() {
+        let t0 = Instant::now();
+        let mut s = Scheduler::new(UploadConfig::default());
+        let mut out = Vec::new();
+        // What `Admission::Queue` does on an idle server.
+        s.request(
+            t0,
+            &request(Ipv4Addr::LOCALHOST),
+            Some(file()),
+            true,
+            &mut out,
+        );
+        assert!(!has_ready(&out));
+        assert_eq!(s.infos()[0].state, UploadState::Queued { position: 1 });
+        out.clear();
+        s.tick(t0 + Duration::from_secs(1), &mut out);
+        assert!(has_ready(&out));
+        assert_eq!(s.infos()[0].state, UploadState::Ready);
     }
 }

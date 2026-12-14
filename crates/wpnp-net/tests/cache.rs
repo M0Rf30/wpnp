@@ -349,10 +349,6 @@ async fn a_late_client_block_does_not_reset_the_reply() {
     let mut all = Vec::new();
     c.read_to_end(&mut all).await.expect("no reset");
     assert_eq!(all.len(), 1 + 16 + 12 + 10 * 12);
-    // The server is still draining, not gone: further writes are not refused.
-    c.write_all(&[0; 16]).await.expect("late write");
-    sleep(Duration::from_millis(100)).await;
-    c.write_all(&[0; 16]).await.expect("second late write");
 }
 
 /// Write `head`, then one byte every 100 ms for as long as the reader keeps the pipe open.
@@ -411,4 +407,72 @@ async fn blocklist_read_has_one_overall_deadline() {
         .expect_err("timeout");
     assert!(matches!(err, Error::Timeout(_)), "{err:?}");
     assert_eq!(start.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_list_that_stalls_after_the_iv_times_out() {
+    // The IV arrives, then nothing: no records is a timeout, not an empty list.
+    let (mut a, mut b) = duplex(64);
+    b.write_all(&[7; 12]).await.expect("iv");
+    let err = read_node_list(&mut a, Duration::from_secs(1))
+        .await
+        .expect_err("timeout");
+    assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+    drop(b);
+}
+
+#[tokio::test]
+async fn one_ip_cannot_hold_more_than_its_share_of_slots() {
+    let (l, port) = bind().await;
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    // A long drain: silent clients keep their slot, unless they are over the per-IP limit.
+    let server = CacheServer::new(vec![node(1, 1, 1, 1)])
+        .max_per_ip(2)
+        .drain_timeout(Duration::from_secs(30));
+    tokio::spawn(server.serve(l));
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut digit = [0u8; 1];
+        s.read_exact(&mut digit).await.expect("served");
+        held.push(s);
+    }
+    // The third connection from the same IP is closed without a reply.
+    let mut third = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), third.read(&mut buf))
+        .await
+        .expect("refused promptly")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "no reply for the third connection");
+    // Once a held session ends, a new one is served again.
+    held.pop();
+    let mut again = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut digit = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(5), again.read_exact(&mut digit))
+        .await
+        .expect("served after a slot freed")
+        .expect("digit");
+}
+
+#[tokio::test]
+async fn a_client_that_sent_its_block_frees_the_slot_at_once() {
+    let (l, port) = bind().await;
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let server = CacheServer::new(vec![node(1, 1, 1, 1)])
+        .max_connections(1)
+        .drain_timeout(Duration::from_secs(60));
+    let stats = server.stats();
+    tokio::spawn(server.serve(l));
+    let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut digit = [0u8; 1];
+    s.read_exact(&mut digit).await.expect("served");
+    s.write_all(&[0x52; 16]).await.expect("block");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stats.snapshot().sessions == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ended after the 16-byte block, not the drain timeout");
 }

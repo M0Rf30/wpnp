@@ -2,7 +2,7 @@
 
 use super::{
     Actor, Args, Bytes, Core, HashSet, Instant, LinkId, LinkMsg, NapFrame, NapText, Out,
-    PASS_THROUGH, PendingSearch, SearchOrigin, SearchRequest, frame, lossy, md5_or_zeros,
+    PASS_THROUGH, PendingSearch, SearchOrigin, SearchRequest, after, frame, lossy, md5_or_zeros,
     parse_search_id, search_id, ty,
 };
 
@@ -158,7 +158,7 @@ impl Core {
                 origin,
                 remaining,
                 waiting: targets,
-                deadline: Instant::now() + self.cfg.search_timeout,
+                deadline: after(Instant::now(), self.cfg.search_timeout),
             },
         );
         Some(id)

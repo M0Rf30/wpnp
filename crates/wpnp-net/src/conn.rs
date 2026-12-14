@@ -22,7 +22,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_util::codec::{Decoder, Encoder, FramedRead, FramedWrite};
 use wpnp_cipher::{CACHE_ANSWER_ID, HandshakePair, KeyBlock, SessionKeys, StreamCipher};
-use wpnp_proto::frame::Frame;
+use wpnp_proto::frame::{Frame, FrameCodec};
 
 use crate::error::{Error, Result};
 
@@ -81,13 +81,22 @@ pub struct HandshakeOptions {
     pub connect_timeout: Duration,
     /// Greeting digit an acceptor sends (default [`GREETING_DIGIT`]).
     pub digit: u8,
-    /// Use this block instead of a random one for this side's block (test vectors only: a fixed
-    /// block makes the session keys predictable).
-    #[doc(hidden)]
+    /// Use this block instead of a random one for this side's block. A fixed block makes the
+    /// session keys predictable: only for test vectors, hence the `test-vectors` feature.
+    #[cfg(feature = "test-vectors")]
     pub local_block: Option<KeyBlock>,
 }
 
 impl HandshakeOptions {
+    /// The fixed local block when one is set, else a fresh one from `random`.
+    fn block_or(&self, random: impl FnOnce() -> KeyBlock) -> KeyBlock {
+        #[cfg(feature = "test-vectors")]
+        if let Some(b) = self.local_block {
+            return b;
+        }
+        random()
+    }
+
     /// These options with another limit for the handshake bytes exchange.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -102,6 +111,7 @@ impl Default for HandshakeOptions {
             timeout: HANDSHAKE_TIMEOUT,
             connect_timeout: CONNECT_TIMEOUT,
             digit: GREETING_DIGIT,
+            #[cfg(feature = "test-vectors")]
             local_block: None,
         }
     }
@@ -233,7 +243,7 @@ impl Decoder for Codec {
     type Error = Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Frame>> {
-        Ok(Frame::decode(src)?)
+        Ok(FrameCodec.decode(src)?)
     }
 }
 
@@ -241,7 +251,7 @@ impl Encoder<Frame> for Codec {
     type Error = Error;
 
     fn encode(&mut self, item: Frame, dst: &mut BytesMut) -> Result<()> {
-        Ok(item.encode(dst)?)
+        Ok(FrameCodec.encode(item, dst)?)
     }
 }
 
@@ -360,6 +370,7 @@ async fn read_block<R: AsyncRead + Unpin>(r: &mut R) -> Result<KeyBlock> {
 
 /// Result of a connector handshake.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ConnectOutcome<S> {
     /// The acceptor answered with its pair's block: an encrypted session follows.
     Session(Connection<S>),
@@ -384,14 +395,12 @@ impl<S> ConnectOutcome<S> {
 pub async fn connect<S>(
     mut stream: S,
     pair: HandshakePair,
-    opts: &HandshakeOptions,
+    opts: HandshakeOptions,
 ) -> Result<ConnectOutcome<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let local = opts
-        .local_block
-        .unwrap_or_else(|| random_block(pair.connector_id()));
+    let local = opts.block_or(|| random_block(pair.connector_id()));
     let remote = timeout(opts.timeout, async {
         let mut digit = [0u8; 1];
         read_exact(&mut stream, &mut digit).await?;
@@ -435,7 +444,7 @@ pub fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
 pub async fn connect_tcp(
     addr: SocketAddrV4,
     pair: HandshakePair,
-    opts: &HandshakeOptions,
+    opts: HandshakeOptions,
 ) -> Result<ConnectOutcome<TcpStream>> {
     let stream = timeout(opts.connect_timeout, TcpStream::connect(addr))
         .await
@@ -450,7 +459,7 @@ pub async fn connect_tcp(
 pub async fn accept<S>(
     mut stream: S,
     allowed: &[HandshakePair],
-    opts: &HandshakeOptions,
+    opts: HandshakeOptions,
 ) -> Result<Connection<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -472,7 +481,7 @@ pub async fn accept_block<S>(
     mut stream: S,
     connector_block: KeyBlock,
     allowed: &[HandshakePair],
-    opts: &HandshakeOptions,
+    opts: HandshakeOptions,
 ) -> Result<Connection<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -481,9 +490,7 @@ where
     let pair = HandshakePair::from_connector_id(id)
         .filter(|p| allowed.contains(p))
         .ok_or(Error::UnexpectedBlockId(id))?;
-    let local = opts
-        .local_block
-        .unwrap_or_else(|| random_block(pair.acceptor_id()));
+    let local = opts.block_or(|| random_block(pair.acceptor_id()));
     timeout(opts.timeout, async {
         stream.write_all(&local.0).await?;
         stream.flush().await

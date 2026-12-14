@@ -388,17 +388,17 @@ async fn unknown_and_unshareable_files_are_refused_as_not_shared() {
 }
 
 fn synthetic(path: &str, size: u64) -> ShareFile {
-    ShareFile {
-        path: raw(path),
-        real: "/nonexistent".into(),
-        root: "/nonexistent".into(),
+    ShareFile::new(
+        raw(path),
+        "/nonexistent".into(),
+        "/nonexistent".into(),
         size,
-        hash: FileHash {
+        FileHash {
             digest: [3; 16],
             size: size as u32,
         },
-        media: MediaInfo::NONE,
-    }
+        MediaInfo::NONE,
+    )
 }
 
 fn cfg(slots: usize, per_user: usize, queue: usize) -> UploadConfig {

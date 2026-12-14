@@ -201,6 +201,11 @@ pub struct HostConfig {
     /// a further one is closed with [`RejectReason::TooManyFromAddress`](super::RejectReason).
     /// Loopback addresses are exempt.
     pub max_per_ip: usize,
+    /// Connections that have not finished logging in (handshake and login frames) at the same
+    /// time; a further one is closed at once with [`RejectReason::TooManyPending`](super::RejectReason).
+    pub max_pending: usize,
+    /// The same limit for one remote address; loopback addresses are exempt.
+    pub max_pending_per_ip: usize,
     /// Size of the queue of [`HostEvents`](super::HostEvents); see there for what happens when
     /// it is full.
     pub event_capacity: usize,
@@ -227,7 +232,7 @@ pub struct HostConfig {
     pub keepalive_interval: Duration,
     /// Messages one connection's send queue holds before the connection is closed (600).
     pub send_queue: usize,
-    /// Flood control: more than this many chat lines or actions within `flood_window` from a
+    /// Flood control: more than this many chat lines, actions, commands or `0x65` info updates within `flood_window` from a
     /// user at or below `flood_level` close the connection (thresholds UNVERIFIED).
     pub flood_max: usize,
     /// The flood-control window.
@@ -262,6 +267,8 @@ impl HostConfig {
             view_ip_level: 120,
             loopback_owner: false,
             max_per_ip: 5,
+            max_pending: 512,
+            max_pending_per_ip: 16,
             event_capacity: 1024,
             allow_incoming_redirects: true,
             visible: true,
@@ -296,6 +303,11 @@ impl HostConfig {
         }
         if self.max_per_ip == 0 {
             return Err(Error::InvalidConfig("max_per_ip must be at least 1"));
+        }
+        if self.max_pending == 0 || self.max_pending_per_ip == 0 {
+            return Err(Error::InvalidConfig(
+                "max_pending limits must be at least 1",
+            ));
         }
         if self.event_capacity == 0 {
             return Err(Error::InvalidConfig("event_capacity must be at least 1"));

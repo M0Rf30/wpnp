@@ -221,6 +221,8 @@ impl UserUpdate {
     }
 
     pub(super) fn encode_with(&self, dst: &mut BytesMut, flagged: bool) -> Result<()> {
+        // Both names are checked before the first byte is written.
+        check_len("user entry", "name", self.new.name.len(), MAX_NAME_LEN)?;
         self.old.write(dst)?;
         self.new.write(dst, flagged)
     }

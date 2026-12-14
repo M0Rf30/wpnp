@@ -246,9 +246,14 @@ pub struct ChatHostArgs {
     /// User limit (1-600)
     #[arg(long, value_name = "N", default_value_t = 500)]
     pub limit: usize,
-    /// Create an administrator account `op` with this password (`/login op <password>`)
+    /// Create an administrator account `op` with this password (`/login op <password>`). A
+    /// password on the command line is visible to every user of the machine (`ps`); prefer
+    /// `--op-password-file` or the variable `WPNP_CHAT_OP_PASSWORD`
     #[arg(long, value_name = "PASSWORD")]
     pub op_password: Option<String>,
+    /// Read the `op` password from the first line of this file
+    #[arg(long, value_name = "FILE", conflicts_with = "op_password")]
+    pub op_password_file: Option<PathBuf>,
     /// Address to listen on
     #[arg(long, default_value = "0.0.0.0", value_name = "IP")]
     pub bind: Ipv4Addr,
@@ -544,12 +549,14 @@ pub struct NapServerArgs {
     /// Read the password of the `--link` entries that name none from this file
     #[arg(long, value_name = "FILE", conflicts_with = "link_password")]
     pub link_password_file: Option<PathBuf>,
-    /// Minimum time between two logins from one address (`0` = no limit)
-    #[arg(long, default_value = "1s", value_name = "DURATION", value_parser = parse_duration)]
-    pub login_interval: Duration,
-    /// Accounts one address may create while the server runs (`0` = no limit)
-    #[arg(long, default_value_t = 20, value_name = "N")]
-    pub max_accounts_per_ip: usize,
+    /// Minimum time between two logins from one address (`0` = no limit) [default: 1s, or the
+    /// config file's `login_interval`]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub login_interval: Option<Duration>,
+    /// Accounts one address may create while the server runs (`0` = no limit) [default: 20, or
+    /// the config file's `max_accounts_per_ip`]
+    #[arg(long, value_name = "N")]
+    pub max_accounts_per_ip: Option<usize>,
     /// Minimum time between two registrations from one address (`0` = no limit)
     #[arg(long, default_value = "30s", value_name = "DURATION", value_parser = parse_duration)]
     pub register_interval: Duration,
@@ -560,19 +567,20 @@ pub struct NapServerArgs {
     /// Accept links from the `--link` servers but do not connect to them
     #[arg(long)]
     pub no_auto_link: bool,
-    /// Pause before connecting to a `--link` server again
-    #[arg(long, default_value = "30s", value_name = "DURATION", value_parser = parse_duration)]
-    pub link_retry: Duration,
+    /// Pause before connecting to a `--link` server again [default: 30s]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub link_retry: Option<Duration>,
     /// Users online, local and linked
     #[arg(long, value_name = "N")]
     pub max_users: Option<usize>,
     /// Connections per address
     #[arg(long, value_name = "N")]
     pub max_clones: Option<usize>,
-    /// Let only registered nicks log in
+    /// Let only registered nicks log in (overrides the config file's `registered_only`)
     #[arg(long)]
     pub registered_only: bool,
-    /// Do not register unknown nicks at their first login
+    /// Do not register unknown nicks at their first login (overrides the config file's
+    /// `auto_register`)
     #[arg(long)]
     pub no_auto_register: bool,
     /// A channel that exists without members: `#NAME` or `#NAME:TOPIC` (repeatable)

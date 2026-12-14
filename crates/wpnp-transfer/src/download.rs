@@ -258,6 +258,8 @@ type Key = (UserName, RawString);
 
 struct Entry {
     id: u64,
+    /// The part file this download writes.
+    part: PathBuf,
     ctl: Arc<Control>,
     total: u64,
     tx: mpsc::UnboundedSender<DlSignal>,
@@ -303,9 +305,18 @@ impl DownloadHub {
         self.paused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `id` is a running or paused download.
-    pub(crate) fn knows(&self, id: u64) -> bool {
-        self.lock().values().any(|e| e.id == id) || self.lock_paused().contains_key(&id)
+    /// Limit the speed of running or paused download `id`; `false` when there is none. The tables
+    /// stay locked, so the download cannot end (and drop its flow) between the check and the
+    /// change.
+    pub(crate) fn set_rate(&self, id: u64, rate: Option<u64>) -> bool {
+        let active = self.lock();
+        let paused = self.lock_paused();
+        if active.values().any(|e| e.id == id) || paused.contains_key(&id) {
+            self.flows.set_rate(id, rate);
+            true
+        } else {
+            false
+        }
     }
 
     /// Cancel running or paused download `id`; `false` when there is none.
@@ -354,6 +365,18 @@ impl DownloadHub {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a running or paused download other than `except` writes the part file `part`. Two
+    /// downloads must not share one (the same file offered by two users, or the same destination
+    /// chosen twice): each would compare and extend what the other writes. A paused download
+    /// counts, it is resumed into that file.
+    fn part_in_use(&self, active: &HashMap<Key, Entry>, part: &Path, except: Option<u64>) -> bool {
+        active.values().any(|e| e.part == part)
+            || self
+                .lock_paused()
+                .iter()
+                .any(|(id, r)| Some(*id) != except && part_path(&r.dest) == part)
+    }
+
     /// Start a download under `id`, or under the next free automatic id.
     pub(crate) fn start_with(
         self: &Arc<Self>,
@@ -379,11 +402,15 @@ impl DownloadHub {
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let key = (req.user.clone(), req.path.clone());
+        let part = part_path(&req.dest);
         let ctl = Arc::new(Control::default());
         let id = {
             let mut active = self.lock();
             if active.contains_key(&key) {
                 return Err(Error::AlreadyDownloading);
+            }
+            if self.part_in_use(&active, &part, if resuming { id } else { None }) {
+                return Err(Error::DestinationInUse);
             }
             let id = match id {
                 Some(id) => {
@@ -408,6 +435,7 @@ impl DownloadHub {
                 key.clone(),
                 Entry {
                     id,
+                    part,
                     ctl: Arc::clone(&ctl),
                     total: u64::from(req.hash.size),
                     tx,
@@ -419,57 +447,70 @@ impl DownloadHub {
             }
             id
         };
-        let this = Arc::clone(self);
-        let c = Arc::clone(&ctl);
-        let task = tokio::spawn(async move {
-            let job = Job {
-                hub: Arc::clone(&this),
-                id,
-                flow: this.flows.flow(id),
-                req,
-                rx,
-                landed: None,
-            };
-            let user = job.req.user.clone();
-            let path = job.req.path.clone();
-            let again = job.req.clone();
-            let result = tokio::select! {
-                r = job.run() => r,
-                () = c.notify.notified() => Err(if c.pause.load(Ordering::Relaxed) {
-                    DownloadError::Paused
-                } else {
-                    DownloadError::Cancelled
-                }),
-            };
-            // The request is parked before the download leaves the active table, so a resume
-            // that follows the event always finds it.
-            if result == Err(DownloadError::Paused) {
-                this.lock_paused().insert(id, again);
-            } else {
-                this.flows.remove(id);
-            }
-            {
-                let mut active = this.lock();
-                if active.get(&key).is_some_and(|e| e.id == id) {
-                    active.remove(&key);
-                }
-            }
-            match &result {
-                Ok(path_done) => this.events.download(
-                    id,
-                    &user,
-                    &path,
-                    DownloadEvent::Completed {
-                        path: path_done.clone(),
-                    },
-                ),
-                Err(e) => this
-                    .events
-                    .download(id, &user, &path, DownloadEvent::Failed(e.clone())),
-            }
-            result
-        });
+        let task = tokio::spawn(Arc::clone(self).run_job(id, key, req, rx, Arc::clone(&ctl)));
         Ok(DownloadHandle { id, ctl, task })
+    }
+
+    /// Run download `id` to its end and book the result: parked when paused, removed from the
+    /// active table otherwise, then reported.
+    async fn run_job(
+        self: Arc<Self>,
+        id: u64,
+        key: Key,
+        req: DownloadRequest,
+        rx: mpsc::UnboundedReceiver<DlSignal>,
+        ctl: Arc<Control>,
+    ) -> std::result::Result<PathBuf, DownloadError> {
+        let job = Job {
+            hub: Arc::clone(&self),
+            id,
+            flow: self.flows.flow(id),
+            req,
+            rx,
+            landed: None,
+        };
+        let user = job.req.user.clone();
+        let path = job.req.path.clone();
+        let again = job.req.clone();
+        let result = tokio::select! {
+            r = job.run() => r,
+            () = ctl.notify.notified() => Err(if ctl.pause.load(Ordering::Relaxed) {
+                DownloadError::Paused
+            } else {
+                DownloadError::Cancelled
+            }),
+        };
+        // The request is parked before the download leaves the active table, so a resume
+        // that follows the event always finds it.
+        let paused = result == Err(DownloadError::Paused);
+        if paused {
+            self.lock_paused().insert(id, again);
+        }
+        {
+            let mut active = self.lock();
+            if active.get(&key).is_some_and(|e| e.id == id) {
+                active.remove(&key);
+            }
+        }
+        // After the download left the table: `set_rate` only acts on known downloads, so
+        // nothing can create the flow again. A paused download keeps its limit.
+        if !paused {
+            self.flows.remove(id);
+        }
+        match &result {
+            Ok(path_done) => self.events.download(
+                id,
+                &user,
+                &path,
+                DownloadEvent::Completed {
+                    path: path_done.clone(),
+                },
+            ),
+            Err(e) => self
+                .events
+                .download(id, &user, &path, DownloadEvent::Failed(e.clone())),
+        }
+        result
     }
 
     fn send_signal(&self, key: &Key, sig: DlSignal) {
@@ -690,7 +731,7 @@ impl Job {
         );
         if st.port != 0 {
             self.emit(DownloadEvent::Connecting);
-            let addr = std::net::SocketAddr::from((st.ip, st.port));
+            let addr = SocketAddrV4::new(st.ip, st.port);
             match connect_and_greet(addr, cfg.connect_timeout, cfg.greeting_timeout).await {
                 Ok(s) => return Ok((Box::new(s), Opening::Get(st.local.clone()))),
                 Err(e) => why = (&e).into(),

@@ -56,6 +56,12 @@ pub async fn lookup(
 ) -> Result<Pick> {
     let wanted = raw(path)?;
     let (size, digest) = if let Some(size) = size {
+        if digest.is_none() {
+            // An all-zero digest means "do not verify"; say so, whatever the log level.
+            eprintln!(
+                "warning: --size without --hash: the downloaded file is not checked against a digest"
+            );
+        }
         (size, digest.unwrap_or([0; 16]))
     } else {
         let files = sec
@@ -181,9 +187,16 @@ pub async fn run(s: &Settings, a: GetArgs) -> Result<()> {
     let mut interrupted = false;
     loop {
         tokio::select! {
-            () = &mut ctrl_c, if !interrupted => {
+            () = &mut ctrl_c => {
+                if interrupted {
+                    // The cancel is stuck (connecting, waiting for a push): a second Ctrl-C
+                    // ends the process; the partial file is kept.
+                    eprintln!("interrupted again; exiting");
+                    std::process::exit(130);
+                }
                 interrupted = true;
                 handle.cancel();
+                ctrl_c.set(shutdown_signal());
             }
             ev = tevents.recv() => match ev {
                 Some(TransferEvent::Download { id: i, event, .. }) if i == id => {

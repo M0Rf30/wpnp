@@ -189,7 +189,7 @@ impl Walk<'_> {
                 Err(e) => self.fail(virt, dir, e.kind()),
             }
         }
-        entries.sort_by_key(fs::DirEntry::file_name);
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
         for entry in entries {
             if self.stopped() {
                 return;

@@ -389,3 +389,22 @@ async fn respond_traced_tells_probe_nodes_budget_and_junk_apart() {
     let (reply, step) = r.respond_traced(t0, from, &mut probe(0x52));
     assert_eq!((reply, step), (None, SeedStep::RateLimited));
 }
+
+#[tokio::test]
+async fn a_full_source_table_does_not_reset_existing_budgets() {
+    let limits = seed_limits(|l| {
+        l.per_source = 1;
+        l.max_sources = 2;
+        l.window = Duration::from_secs(10);
+    });
+    let mut r = responder(limits);
+    let t0 = Instant::now();
+    let answered = |r: &mut SeedResponder, from| r.respond(t0, from, &mut probe(5)).is_some();
+    assert!(answered(&mut r, src(1, 1)));
+    assert!(answered(&mut r, src(2, 1)));
+    // A flood of new sources must not wipe source 1's used-up budget.
+    for last in 10..20 {
+        assert!(!answered(&mut r, src(last, 1)));
+    }
+    assert!(!answered(&mut r, src(1, 1)), "budget still spent");
+}

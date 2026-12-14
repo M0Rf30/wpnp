@@ -41,6 +41,9 @@ pub struct ChatClientConfig {
     /// Size of the queue of frames [`ChatClient`](super::ChatClient) has accepted but not yet
     /// written; a full queue makes the send methods fail with [`Error::QueueFull`](crate::Error::QueueFull).
     pub send_capacity: usize,
+    /// MOTD lines [`ChatClient::motd`](super::ChatClient::motd) keeps; when a host sends more
+    /// (or sends the MOTD again) the oldest lines are dropped.
+    pub max_motd_lines: usize,
 }
 
 impl ChatClientConfig {
@@ -61,6 +64,7 @@ impl ChatClientConfig {
             max_redirects: 3,
             event_capacity: 4096,
             send_capacity: 256,
+            max_motd_lines: 128,
         }
     }
 }

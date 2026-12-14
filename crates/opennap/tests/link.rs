@@ -1714,6 +1714,68 @@ async fn account_records_from_a_peer_follow_the_older_record_and_only_native_has
 }
 
 #[tokio::test]
+async fn staff_records_from_a_peer_are_ignored_when_adoption_is_off() {
+    let srv = start_with(|c| {
+        c.name = "nsrv.nap".into();
+        c.link_adopt_staff = false;
+    })
+    .await;
+    srv.register_account("boss", "pw", "b@example.org", Level::Admin)
+        .expect("account");
+    srv.register_account("plain", "pw", "p@example.org", Level::User)
+        .expect("account");
+    let mut p = synced_peer(&srv).await;
+    let hash = hash_password(b"evil");
+    // older records than ours: the takeover of a staff account, a promotion, a new staff account
+    for rec in [
+        format!(":raw.nap boss {hash} x@example.org User 1 0"),
+        format!(":raw.nap plain {hash} x@example.org Admin 1 0"),
+        format!(":raw.nap fresh {hash} x@example.org Moderator 100 0"),
+        // an ordinary account is adopted as usual; the frames are handled in order
+        format!(":raw.nap newbie {hash} n@example.org User 100 0"),
+    ] {
+        p.send(ty::LINK_REGISTRATION, &rec).await;
+    }
+    until("ordinary record adopted", || {
+        srv.accounts().iter().any(|a| a.nick == "newbie")
+    })
+    .await;
+    let accounts = srv.accounts();
+    let find = |n: &str| accounts.iter().find(|a| a.nick == n);
+    let boss = find("boss").expect("boss");
+    assert_eq!(boss.level, Level::Admin);
+    assert_ne!(boss.pass_hash, hash);
+    assert_eq!(find("plain").expect("plain").level, Level::User);
+    assert!(find("fresh").is_none());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_peer_cannot_fill_the_user_table() {
+    let srv = start_with(|c| {
+        c.name = "nsrv.nap".into();
+        c.max_users = 2;
+    })
+    .await;
+    let _local = Raw::login(srv.local_addr(), "local").await;
+    let mut p = synced_peer(&srv).await;
+    let login = |n: &str| format!("{n} pw 7040 \"c\" 5 unknown 1797193816 508433094 raw.nap 58512");
+    p.send(ty::LOGIN, &login("r1")).await;
+    until("first remote user", || {
+        srv.online().contains(&"r1".to_owned())
+    })
+    .await;
+    p.send(ty::LOGIN, &login("r2")).await;
+    let kill = p.wait(ty::KILL).await;
+    assert!(
+        kill.contains("r2") && kill.contains("server is full"),
+        "{kill}"
+    );
+    assert!(!srv.online().contains(&"r2".to_owned()));
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_whois_notice_reaches_a_moderator_who_asked_for_them_and_travels_toward_remote_ones() {
     let srv = named("nsrv.nap").await;
     let mut boss = Raw::login(srv.local_addr(), "boss").await;

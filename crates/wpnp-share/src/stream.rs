@@ -1,7 +1,7 @@
 //! Small helpers for the plain-text direct connection.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::SocketAddrV4;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ pub fn timed_out(what: &str) -> io::Error {
 /// Open TCP to `addr`, wait for the acceptor's greeting digit (05-transfer §4.1) and return the
 /// stream, ready for the keyword and request line.
 pub async fn connect_and_greet(
-    addr: SocketAddr,
+    addr: SocketAddrV4,
     connect_timeout: Duration,
     greeting_timeout: Duration,
 ) -> io::Result<TcpStream> {
@@ -49,6 +49,7 @@ pub async fn connect_and_greet(
 
 /// Why a request line could not be read.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LineError {
     /// The connection failed or closed before a line arrived.
     Io(io::Error),

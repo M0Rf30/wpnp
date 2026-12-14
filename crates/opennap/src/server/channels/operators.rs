@@ -378,6 +378,15 @@ impl Core {
             if !c.members.contains(&t) {
                 continue;
             }
+            // staff is protected from channel operators like in `on_kick`
+            let tlevel = self.level_of(t);
+            if tlevel >= Level::Moderator && a.level < tlevel {
+                self.reply_notice(a, "permission denied");
+                continue;
+            }
+            let Some(c) = self.channels.get_mut(&key) else {
+                return;
+            };
             let (set, on) = match f.ty {
                 ty::CHANNEL_OP => (&mut c.ops, true),
                 ty::CHANNEL_DEOP => (&mut c.ops, false),
