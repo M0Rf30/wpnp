@@ -58,7 +58,9 @@ async fn same_file(f: &File, path: &Path) -> io::Result<bool> {
     Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
+// std has no stable file identity outside unix, so the swap check is skipped there.
 #[cfg(not(unix))]
+#[allow(clippy::unused_async)]
 async fn same_file(_f: &File, _path: &Path) -> io::Result<bool> {
     Ok(true)
 }

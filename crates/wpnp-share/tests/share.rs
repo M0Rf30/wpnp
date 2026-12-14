@@ -36,6 +36,8 @@ async fn scan_builds_virtual_paths_and_skips_unshareable_files() {
     std::fs::write(d.join("empty.txt"), b"").unwrap();
     std::fs::write(d.join(".hidden"), pattern(10, 3)).unwrap();
     std::fs::write(d.join("movie.avi.wpnp-part"), pattern(10, 3)).unwrap();
+    // Windows refuses `"` in file names.
+    #[cfg(unix)]
     std::fs::write(d.join("quote\"d.txt"), pattern(10, 4)).unwrap();
     std::fs::write(d.join("\u{65e5}\u{672c}.txt"), pattern(10, 5)).unwrap();
 
@@ -47,7 +49,8 @@ async fn scan_builds_virtual_paths_and_skips_unshareable_files() {
         ["Share\\caf\u{e9}.txt", "Share\\music\\live\\a.txt"]
     );
     assert_eq!(diff.added.len(), 2);
-    assert!(diff.skipped_count() >= 3);
+    // Empty, not encodable, and (on unix) the quoted name.
+    assert!(diff.skipped_count() >= if cfg!(unix) { 3 } else { 2 });
     let reason = |name: &str| {
         diff.skipped
             .iter()
@@ -55,6 +58,7 @@ async fn scan_builds_virtual_paths_and_skips_unshareable_files() {
             .map(|s| s.reason)
     };
     assert_eq!(reason("empty.txt"), Some(SkipReason::Empty));
+    #[cfg(unix)]
     assert_eq!(reason("quote\"d.txt"), Some(SkipReason::NameReserved));
     assert_eq!(
         reason("\u{65e5}\u{672c}.txt"),
