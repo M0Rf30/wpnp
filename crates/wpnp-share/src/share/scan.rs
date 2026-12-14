@@ -104,12 +104,13 @@ pub(super) fn scan(cfg: &ShareConfig, cancel: &AtomicBool) -> Result<Scanned, Ca
         }
     }
     // What lies below a folder that could not be read keeps its cached hashes.
-    // Cache keys are canonical paths (`\\?\C:\…` on Windows), while a folder that could not be
-    // read could not be canonicalized either, so compare both without that prefix.
+    // Cache keys are canonical paths, but a folder that could not be read may not canonicalize
+    // (on Windows, `\\?\` prefixes and 8.3 short names differ), so resolve it through its
+    // nearest existing ancestor.
     for f in &w.out.failed {
-        let dir = without_verbatim(&f.dir);
+        let dir = canonical_through_ancestor(&f.dir);
         for (k, v) in &cache.entries {
-            if without_verbatim(k).starts_with(dir) && !w.fresh.entries.contains_key(k) {
+            if (k.starts_with(&dir) || k.starts_with(&f.dir)) && !w.fresh.entries.contains_key(k) {
                 w.fresh.entries.insert(k.clone(), *v);
             }
         }
@@ -338,13 +339,24 @@ fn compute(
     Ok((hash.digest, mp3::media_or_default(analysis)))
 }
 
-/// `p` without a Windows verbatim drive prefix (`\\?\C:\…` → `C:\…`); unchanged elsewhere.
-fn without_verbatim(p: &Path) -> &Path {
-    #[cfg(windows)]
-    if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
-        && !rest.starts_with(r"UNC\")
-    {
-        return Path::new(rest);
+/// `p` canonicalized through its nearest ancestor that exists, with the missing components
+/// appended unchanged; `p` itself when no ancestor resolves.
+fn canonical_through_ancestor(p: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(mut base) = fs::canonicalize(cur) {
+            for part in missing.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
     }
-    p
 }

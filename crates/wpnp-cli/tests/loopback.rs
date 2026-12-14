@@ -120,6 +120,17 @@ fn free_udp() -> u16 {
         .port()
 }
 
+/// `run` a search until it prints a result or `WAIT` passes.
+fn search_until_found(home: &Path, args: &[&str]) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let out = run(home, args);
+        if !out.trim().is_empty() || Instant::now() >= deadline {
+            return out;
+        }
+    }
+}
+
 fn run(home: &Path, args: &[&str]) -> String {
     let out = Cmd::new(BIN)
         .env_remove("RUST_LOG")
@@ -313,8 +324,9 @@ fn primary_share_search_and_get() {
     );
     sharer.wait_for("sharing 1 file(s)");
 
-    // Keyword search.
-    let found = run(
+    // Keyword search. "sharing" is printed once the list is sent, which can be before the
+    // primary has indexed it, so search again until it shows up.
+    let found = search_until_found(
         home.path(),
         &cat(
             &net,
@@ -528,22 +540,14 @@ fn share_survives_a_primary_restart() {
         ),
     );
     sharer.wait_for("sharing 1 file(s)");
-    // "sharing" is printed once the share list is sent, which can be before the primary has
-    // indexed it, so look again until it shows up.
     let search = || {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let out = run(
-                home.path(),
-                &cat(
-                    &net,
-                    &["search", "walrus", "ember", "--timeout", "3s", "--json"],
-                ),
-            );
-            if out.lines().count() > 0 || Instant::now() >= deadline {
-                return out;
-            }
-        }
+        search_until_found(
+            home.path(),
+            &cat(
+                &net,
+                &["search", "walrus", "ember", "--timeout", "3s", "--json"],
+            ),
+        )
     };
     assert_eq!(search().lines().count(), 1);
 

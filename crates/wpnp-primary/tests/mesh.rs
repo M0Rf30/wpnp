@@ -625,8 +625,19 @@ async fn local_browse_returns_every_file() {
         .await
         .unwrap();
     let me = user_on(&n, &s);
+    // Ask the node, not the network: whois goes through the secondary's flood guard (five
+    // messages in ten seconds), and polling it would get the browse below dropped.
     timeout(Duration::from_secs(30), async {
-        while s.whois(&me).await.map_or(0, |w| usize::from(w.file_count)) < N {
+        while n
+            .secondaries()
+            .await
+            .unwrap()
+            .iter()
+            .map(|i| i.files)
+            .max()
+            .unwrap_or(0)
+            < N
+        {
             tokio::time::sleep(ms(50)).await;
         }
     })
