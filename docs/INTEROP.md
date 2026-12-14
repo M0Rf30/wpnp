@@ -268,8 +268,18 @@ Captures in the analysis room (not published; names below); epochs are Unix seco
 ### New and remaining findings
 
 **R-4 (client waits, minor).** See the matrix row. Evidence for the 60 s: logs `it/logs/xt.log` (`elapsed=60.5`).
+**Status: fixed in the implementation, not re-tested against ng.** The mx server now answers a `203` for a
+firewalled uploader with `204 … 0 …` (port 0), as ng does, also across a link (`10018`-wrapped), so the client sees
+both ends are firewalled and fails at once (`crates/opennap/tests/link.rs`,
+`a_download_between_two_firewalled_users_is_answered_with_port_zero`; `tests/server.rs`,
+`firewalled_uploader_gets_a_push`).
 
-**R-5 (`823` loop through an mx hub; fix recommended).** Setup: ng `s1` and ng `s3` both linked to mx `m1`; an admin set
+**R-5 (`823` loop through an mx hub; fix recommended).** **Status: fixed in the implementation, not re-tested
+against ng.** mx forwards `823`/`826` from a link verbatim (origin name and stamp) and never back to the link it came
+from; it keeps the stamp each setting was made with, applies the older-stamp-wins rule to link updates (a newer or
+repeated one is dropped without an answer), and its channel burst carries the stored stamp instead of the time of the
+burst (`crates/opennap/tests/link.rs`, `a_level_update_is_forwarded_verbatim_and_never_echoed`,
+`the_older_level_stamp_wins_and_the_burst_keeps_it`). Setup of the original finding: ng `s1` and ng `s3` both linked to mx `m1`; an admin set
 channel `#lv` to Moderator on m1 (`823 #lv Moderator`, `#lobby User`); `s1` was unlinked and relinked. Result in
 `caps/s1.pcap` (m1 ↔ s1) and `caps/s3_chain.pcap` (m1 ↔ s3): 36 frames `:nap-s1 #lv User 1797198867` from s1 to m1 and 37
 frames from m1 to s1 (36 × `:nap-s3 #lv Moderator 1797198875` and the first `:nap-m1 #lv Moderator 1797198875`); the

@@ -6,6 +6,12 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
 
 ## [Unreleased]
 
+### Fixed
+
+- `opennap` server: channel level and limit (`823`/`826`) from a link follow the older-stamp-wins
+  rule, and the channel burst carries the stamp a setting was made with, so a hub between two
+  servers can no longer start an update loop (INTEROP R-5).
+
 ## [0.2.0] - 2026-12-14
 
 Every crate moves to 0.2.0. Hardening after a full code review: limits on work and memory that

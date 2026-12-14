@@ -187,9 +187,14 @@ impl Core {
                 self.reply_notice(a, "permission denied");
                 return;
             }
-            if let Some(c) = self.channels.get_mut(&key) {
-                c.level = lvl;
+            let Some(c) = self.channels.get_mut(&key) else {
+                return;
+            };
+            if src.is_some() && !link_update_wins(c.level_stamp, stamp, c.level == lvl) {
+                return;
             }
+            c.level = lvl;
+            c.level_stamp = (lvl != Level::User).then_some(stamp);
             self.relay(
                 f.ty,
                 &a.name,
@@ -205,9 +210,14 @@ impl Core {
                 self.reply_notice(a, "invalid limit");
                 return;
             };
-            if let Some(c) = self.channels.get_mut(&key) {
-                c.limit = n;
+            let Some(c) = self.channels.get_mut(&key) else {
+                return;
+            };
+            if src.is_some() && !link_update_wins(c.limit_stamp, stamp, c.limit == n) {
+                return;
             }
+            c.limit = n;
+            c.limit_stamp = (n != 0).then_some(stamp);
             self.relay(
                 f.ty,
                 &a.name,
@@ -639,7 +649,7 @@ impl Core {
                         .word(format!(":{server}").as_bytes())
                         .word(n)
                         .num(c.limit)
-                        .num(unix_now()),
+                        .num(c.limit_stamp.unwrap_or_else(unix_now)),
                 ));
             }
             if c.level != Level::User {
@@ -649,7 +659,7 @@ impl Core {
                         .word(format!(":{server}").as_bytes())
                         .word(n)
                         .word(c.level.name().as_bytes())
-                        .num(unix_now()),
+                        .num(c.level_stamp.unwrap_or_else(unix_now)),
                 ));
             }
             if c.modes != 0 {
@@ -673,5 +683,16 @@ impl Core {
             }
         }
         out
+    }
+}
+
+/// Whether a `823`/`826` announced over a link replaces the local setting: the older stamp wins
+/// (07 §12.7), and a repeat of what is already set is neither applied nor passed on, so two
+/// servers can never bounce the same update. A refused update is not answered (the spec forbids
+/// answering back an update that arrived over a link).
+fn link_update_wins(ours: Option<u64>, theirs: u64, same_value: bool) -> bool {
+    match ours {
+        None => !same_value,
+        Some(ours) => theirs < ours,
     }
 }

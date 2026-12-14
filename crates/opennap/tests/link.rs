@@ -1618,6 +1618,42 @@ async fn a_level_update_is_forwarded_verbatim_and_never_echoed() {
     assert!(!drain(&mut s3).await.iter().any(quiet), "forwarded twice");
 }
 
+#[tokio::test]
+async fn the_older_level_stamp_wins_and_the_burst_keeps_it() {
+    let hub = named("nap-m1").await;
+    let mut s1 = raw_peer_named(&hub, "nap-s1", "pwB", "pwA").await;
+    let mut s3 = raw_peer_named(&hub, "nap-s3", "pwB", "pwA").await;
+    let mut op = Raw::login(hub.local_addr(), "op").await;
+    op.send(ty::CHANNEL_JOIN, "#lv").await;
+    op.barrier().await;
+    let quiet = |f: &NapFrame| f.ty == ty::CHANNEL_LEVEL;
+    let _ = drain(&mut s1).await;
+    let _ = drain(&mut s3).await;
+
+    s3.send(ty::CHANNEL_LEVEL, ":nap-s3 #lv Moderator 1797198868")
+        .await;
+    let _ = s1.wait_frame(ty::CHANNEL_LEVEL).await;
+    // a newer stamp loses: not applied, not passed on, not answered
+    s1.send(ty::CHANNEL_LEVEL, ":nap-s1 #lv User 1797198875")
+        .await;
+    assert!(!drain(&mut s1).await.iter().any(quiet), "answered back");
+    assert!(!drain(&mut s3).await.iter().any(quiet), "passed on");
+    // the same setting again is not passed on either
+    s1.send(ty::CHANNEL_LEVEL, ":nap-s1 #lv Moderator 1797198868")
+        .await;
+    assert!(!drain(&mut s3).await.iter().any(quiet), "repeat passed on");
+
+    // a new peer's burst carries the stamp the level was set with, not the time of the burst
+    let mut s4 = raw_peer_named(&hub, "nap-s4", "pwB", "pwA").await;
+    let levels: Vec<String> = drain(&mut s4)
+        .await
+        .iter()
+        .filter(|f| quiet(f))
+        .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+        .collect();
+    assert_eq!(levels, [":nap-m1 #lv Moderator 1797198868"], "{levels:?}");
+}
+
 // ---- clock check, account records, whois notices ----
 
 fn unix_now() -> u64 {

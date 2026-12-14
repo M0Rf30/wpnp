@@ -64,6 +64,11 @@ pub struct Channel {
     pub bans: Vec<ChanBan>,
     pub level: Level,
     pub limit: u32,
+    /// Unix time `level` was set (locally or by the peer that announced it); `None` while it is
+    /// the default. Links keep the older stamp (07 §12.7) and the burst carries it.
+    pub level_stamp: Option<u64>,
+    /// Same for `limit`.
+    pub limit_stamp: Option<u64>,
     pub modes: u32,
     pub invited: HashSet<String>,
     pub predefined: bool,
@@ -83,6 +88,8 @@ impl Channel {
             bans: Vec::new(),
             level: Level::User,
             limit: 0,
+            level_stamp: None,
+            limit_stamp: None,
             modes: 0,
             invited: HashSet::new(),
             predefined,
