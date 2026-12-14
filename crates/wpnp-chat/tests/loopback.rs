@@ -462,7 +462,11 @@ async fn flood_closes_the_connection() {
         _ => None,
     })
     .await;
-    assert_eq!(why, "PeerClosed");
+    // The host closes with spam still unread, so the kernel may send a reset instead of EOF.
+    assert!(
+        why == "PeerClosed" || why.contains("ConnectionReset"),
+        "{why}"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.user_count() != 0 {
             tokio::task::yield_now().await;

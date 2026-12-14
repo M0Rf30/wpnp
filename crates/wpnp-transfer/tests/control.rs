@@ -245,30 +245,31 @@ async fn the_global_limits_pace_both_directions_and_speeds_are_reported() {
 #[tokio::test]
 async fn a_per_upload_limit_applies_to_that_upload_only() {
     let w = World::new().await;
-    let (mut up, dn) = w.pair().await;
+    let (up, mut dn) = w.pair().await;
     let out = TempDir::new("ctl-out");
+    // Held in the queue, so the upload cannot finish before its limit is set.
+    up.manager.hold_uploads(true);
     let h = dn
         .manager
         .download(w.request(&up, out.join("song.bin")))
         .unwrap();
-    let ev = wait_event(&mut up.events, |e| {
+    wait_event(&mut dn.events, |e| {
         matches!(
             e,
-            TransferEvent::Upload {
-                event: UploadEvent::Started { .. },
+            TransferEvent::Download {
+                event: DownloadEvent::Queued { .. },
                 ..
             }
         )
     })
     .await;
-    let TransferEvent::Upload { id, .. } = ev else {
-        unreachable!()
-    };
+    let id = up.manager.uploads()[0].id;
     assert!(!up.manager.set_upload_rate(id + 100, Some(1)));
     assert!(up.manager.set_upload_rate(id, Some(100_000)));
     let started = Instant::now();
+    up.manager.hold_uploads(false);
     h.wait().await.unwrap();
-    // Most of the file was still to send: it cannot have taken less than a second.
+    // The whole file goes at the limit: it cannot have taken less than a second.
     assert!(
         started.elapsed() >= Duration::from_millis(800),
         "{:?}",
