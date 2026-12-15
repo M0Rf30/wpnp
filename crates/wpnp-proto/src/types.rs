@@ -36,6 +36,14 @@ impl RawString {
         Ok(Self(Bytes::copy_from_slice(b)))
     }
 
+    /// Build from text, encoded as Windows-1252 (the code page [`Display`](fmt::Display) assumes);
+    /// a character the code page does not have becomes `?`. Fails on a NUL character.
+    ///
+    /// Use [`RawString::new`] for bytes of known meaning; this is for text typed by a person.
+    pub fn from_text(text: &str) -> Result<Self> {
+        Self::try_from(Bytes::from(encode_cp1252_lossy(text)))
+    }
+
     /// Wrap bytes already known to hold no NUL (a shared slice of a NUL-terminated field).
     pub(crate) fn from_shared(bytes: Bytes) -> Self {
         debug_assert!(!bytes.contains(&0));
@@ -135,15 +143,45 @@ impl fmt::Debug for RawString {
     }
 }
 
-/// Windows-1252 code points for bytes 0x80..=0x9F (`\u{FFFD}` where the code page has no mapping).
-const CP1252_HIGH: [char; 32] = [
-    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
-    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+/// Windows-1252 code points for bytes 0x80..=0x9F (`None` where the code page has no mapping).
+const CP1252_HIGH: [Option<char>; 32] = [
+    Some('\u{20AC}'),
+    None,
+    Some('\u{201A}'),
+    Some('\u{0192}'),
+    Some('\u{201E}'),
+    Some('\u{2026}'),
+    Some('\u{2020}'),
+    Some('\u{2021}'),
+    Some('\u{02C6}'),
+    Some('\u{2030}'),
+    Some('\u{0160}'),
+    Some('\u{2039}'),
+    Some('\u{0152}'),
+    None,
+    Some('\u{017D}'),
+    None,
+    None,
+    Some('\u{2018}'),
+    Some('\u{2019}'),
+    Some('\u{201C}'),
+    Some('\u{201D}'),
+    Some('\u{2022}'),
+    Some('\u{2013}'),
+    Some('\u{2014}'),
+    Some('\u{02DC}'),
+    Some('\u{2122}'),
+    Some('\u{0161}'),
+    Some('\u{203A}'),
+    Some('\u{0153}'),
+    None,
+    Some('\u{017E}'),
+    Some('\u{0178}'),
 ];
 
-fn decode_cp1252(b: &[u8]) -> Cow<'_, str> {
+/// Decode Windows-1252 for display (bytes the code page leaves unmapped become U+FFFD).
+#[must_use]
+pub fn decode_cp1252(b: &[u8]) -> Cow<'_, str> {
     if b.is_ascii() {
         // Cannot fail: ASCII is valid UTF-8.
         return String::from_utf8_lossy(b);
@@ -151,11 +189,35 @@ fn decode_cp1252(b: &[u8]) -> Cow<'_, str> {
     Cow::Owned(
         b.iter()
             .map(|&c| match c {
-                0x80..=0x9F => CP1252_HIGH[usize::from(c - 0x80)],
+                0x80..=0x9F => CP1252_HIGH[usize::from(c - 0x80)].unwrap_or('\u{FFFD}'),
                 _ => char::from(c),
             })
             .collect(),
     )
+}
+
+/// The Windows-1252 byte of `c`, if the code page has one.
+fn cp1252_byte(c: char) -> Option<u8> {
+    match u32::from(c) {
+        v @ (0..=0x7F | 0xA0..=0xFF) => u8::try_from(v).ok(),
+        _ => CP1252_HIGH
+            .iter()
+            .position(|&h| h == Some(c))
+            .and_then(|i| u8::try_from(0x80 + i).ok()),
+    }
+}
+
+/// Encode as Windows-1252; `None` when a character has no byte in that code page.
+#[must_use]
+pub fn encode_cp1252(s: &str) -> Option<Vec<u8>> {
+    s.chars().map(cp1252_byte).collect()
+}
+
+/// Encode as Windows-1252, writing `?` for each character the code page does not have: the
+/// result has one byte per character of `s`.
+#[must_use]
+pub fn encode_cp1252_lossy(s: &str) -> Vec<u8> {
+    s.chars().map(|c| cp1252_byte(c).unwrap_or(b'?')).collect()
 }
 
 macro_rules! raw_newtype {

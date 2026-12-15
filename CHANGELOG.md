@@ -6,6 +6,12 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
 
 ## [Unreleased]
 
+### Added
+
+- `wpnp-proto`: `RawString::from_text` and `types::encode_cp1252_lossy` encode text as Windows-1252
+  with `?` for characters the code page lacks; `types::encode_cp1252` and `types::decode_cp1252`
+  are public. `wpnp_share::names` uses the same table (its functions are unchanged).
+
 ## [0.2.1] - 2026-12-15
 
 `opennap` and `wpnp-cli` only; the other crates stay at 0.2.0.
