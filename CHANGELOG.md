@@ -6,6 +6,12 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-15
+
+`wpnp-proto`, `wpnp-share`, `wpnp-chat`, `wpnp-primary`, `wpnp-transfer` and `wpnp-net` 0.2.1,
+`opennap` 0.2.2; the other crates stay where they are. Hardening from a review, and APIs the
+remx client needed. Every change is compatible with 0.2.0.
+
 ### Added
 
 - `wpnp-proto`: `RawString::from_text` and `types::encode_cp1252_lossy` encode text as Windows-1252
@@ -42,15 +48,16 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   asked, so a secondary cannot use them to make the node send datagrams to arbitrary hosts. A
   dropped file or push request is answered with a "server is busy" failure instead of silence.
   One source address can hold only 32 unfinished `M` challenges of the 512, so it cannot starve
-  the transfer notices of every other node. A search term longer than 64 bytes counts once per 64 bytes in the scan budget.
+  the transfer notices of every other node. A search term longer than 64 bytes counts once per
+  64 bytes in the scan budget.
 - `wpnp-transfer`: a download takes a failure, queue position or start notice only from the
   primary its request went to (compared by IP address), and a pushed `SEND` only from the
-  address the primary named for the uploader or from the primary's own, so another node can no longer abort a download or
-  point it at an address of its choosing. `Interrupted` after a timeout or a failed write
-  carries the real `received` and `total`. The event pump no longer drops the final
-  `Disconnected` and reports dropped events as `Lagged`, also just before the disconnect and
-  at the end of the stream. The uploader reads a push reply
-  (the offset in decimal) that arrives in several segments.
+  address the primary named for the uploader or from the primary's own, so another node can no
+  longer abort a download or point it at an address of its choosing. `Interrupted` after a
+  timeout or a failed write carries the real `received` and `total`. The event pump no longer
+  drops the final `Disconnected` and reports dropped events as `Lagged`, also just before the
+  disconnect and at the end of the stream. The uploader reads a push reply (the offset in
+  decimal) that arrives in several segments.
 
 ## [0.2.1] - 2026-12-15
 

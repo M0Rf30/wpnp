@@ -15,14 +15,14 @@ homepage = "https://github.com/M0Rf30/wpnp#readme"
 
 [workspace.dependencies]
 # Crates of this workspace. Each is versioned on its own (see CHANGELOG.md).
-opennap = { path = "crates/opennap", version = "0.2.1" }
-wpnp-chat = { path = "crates/wpnp-chat", version = "0.2.0" }
+opennap = { path = "crates/opennap", version = "0.2.2" }
+wpnp-chat = { path = "crates/wpnp-chat", version = "0.2.1" }
 wpnp-cipher = { path = "crates/wpnp-cipher", version = "0.2.0" }
-wpnp-net = { path = "crates/wpnp-net", version = "0.2.0" }
-wpnp-primary = { path = "crates/wpnp-primary", version = "0.2.0" }
-wpnp-proto = { path = "crates/wpnp-proto", version = "0.2.0", default-features = false }
-wpnp-share = { path = "crates/wpnp-share", version = "0.2.0" }
-wpnp-transfer = { path = "crates/wpnp-transfer", version = "0.2.0" }
+wpnp-net = { path = "crates/wpnp-net", version = "0.2.1" }
+wpnp-primary = { path = "crates/wpnp-primary", version = "0.2.1" }
+wpnp-proto = { path = "crates/wpnp-proto", version = "0.2.1", default-features = false }
+wpnp-share = { path = "crates/wpnp-share", version = "0.2.1" }
+wpnp-transfer = { path = "crates/wpnp-transfer", version = "0.2.1" }
 
 # Third party.
 anyhow = "1.0.105"

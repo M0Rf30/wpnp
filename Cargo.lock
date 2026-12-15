@@ -654,7 +654,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "opennap"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "argon2",
  "bytes",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-chat"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-primary"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "hex",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-share"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "serde_json",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "wpnp-transfer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
