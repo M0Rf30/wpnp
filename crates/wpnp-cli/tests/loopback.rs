@@ -224,27 +224,24 @@ fn chat_room_roundtrip() {
     alice.wait_for("topic: loopback topic");
     host.wait_for("alice");
 
-    // A second user, scripted through stdin, talks and leaves.
-    let mut bob = Cmd::new(BIN);
-    let out = bob
-        .env_remove("RUST_LOG")
-        .env("XDG_CONFIG_HOME", home.path())
-        .args(["--name", "bob", "chat", "join", &channel])
-        .write_stdin("hello from bob\n/quit\n")
-        .timeout(Duration::from_secs(30))
-        .output()
-        .unwrap();
+    // A second user talks once alice shows in its member list, then leaves. Writing the
+    // whole script up front let `/quit` race the member list.
+    let mut bob = Proc::spawn(home.path(), &["--name", "bob", "chat", "join", &channel]);
+    bob.wait_for("alice");
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        bob.seen.iter().any(|l| l.contains("topic: loopback topic")),
+        "{:#?}",
+        bob.seen
     );
-    let bob_out = String::from_utf8_lossy(&out.stdout);
-    assert!(bob_out.contains("topic: loopback topic"), "{bob_out}");
-    assert!(bob_out.contains("alice"), "bob saw alice listed: {bob_out}");
+    bob.send("hello from bob");
 
     alice.wait_for("<bob");
     host.wait_for("hello from bob");
+
+    bob.send("/quit");
+    bob.stdin = None;
+    let status = bob.child.wait().expect("bob exits");
+    assert!(status.success(), "bob exited with {status}");
 
     alice.send("/quit");
     host.wait_for("alice");
