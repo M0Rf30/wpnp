@@ -15,8 +15,6 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   the digest of the typed password instead of the clear text.
 - `wpnp-share`: `ShareFile::try_new` refuses a size of 2 GiB or more (`SkipReason::TooLarge`).
 - `wpnp-primary`: `NodeConfig::flood_records` and `flood_window` (defaults 5 and 10 s, as before).
-- `wpnp-transfer`: `DownloadConfig::check_origin` (default on) and
-  `TransferManager::handle_incoming_from`.
 - `wpnp-transfer`: `DownloadConfig::check_origin` (signals, default on),
   `DownloadConfig::check_push_origin` (pushed `SEND`, default on) and
   `TransferManager::handle_incoming_from`. A primary that answers from an address other than
