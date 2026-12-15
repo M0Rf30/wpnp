@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -85,6 +85,13 @@ pub struct DownloadConfig {
     pub range_overlap: u32,
     /// Range requests kept outstanding (the uploader keeps at most 512).
     pub range_window: usize,
+    /// Accept a failure, queue position or start notice only when it comes from the primary the
+    /// request was sent to (compared by IP address, not port), and a pushed `SEND` only from the
+    /// address the primary named for the uploader. The default is `true`: anyone who knows a
+    /// downloader's user name and the requested path could otherwise abort the download or send
+    /// it to an address of their choosing. Turn it off only for a primary that answers from an
+    /// address other than the one asked.
+    pub check_origin: bool,
 }
 
 /// What a finished download does when its destination exists. Existing files are never replaced.
@@ -128,6 +135,7 @@ impl Default for DownloadConfig {
             range_step: 2040,
             range_overlap: 32,
             range_window: 100,
+            check_origin: true,
         }
     }
 }
@@ -258,6 +266,11 @@ type Key = (UserName, RawString);
 
 struct Entry {
     id: u64,
+    /// The IP address of the primary the request went to; `None` when the request's node id is
+    /// not an address (nothing to compare with).
+    node_ip: Option<Ipv4Addr>,
+    /// The uploader's own address, once the primary has named it (`0x1FC2`).
+    uploader_ip: Option<Ipv4Addr>,
     /// The part file this download writes.
     part: PathBuf,
     ctl: Arc<Control>,
@@ -435,6 +448,8 @@ impl DownloadHub {
                 key.clone(),
                 Entry {
                     id,
+                    node_ip: req.peer.addr().map(|a| *a.ip()),
+                    uploader_ip: None,
                     part,
                     ctl: Arc::clone(&ctl),
                     total: u64::from(req.hash.size),
@@ -513,16 +528,30 @@ impl DownloadHub {
         result
     }
 
-    fn send_signal(&self, key: &Key, sig: DlSignal) {
-        if let Some(e) = self.lock().get(key) {
-            let _ = e.tx.send(sig);
+    /// Pass `sig` to the download of `key`, if the primary it came from (`node`) is the one the
+    /// request was sent to. Only the IP address is compared: the UDP port of a node may change
+    /// with its mapping, and the datagram source the primary reports is what it saw.
+    fn send_signal(&self, key: &Key, node: &PeerId, sig: DlSignal) {
+        let mut active = self.lock();
+        let Some(e) = active.get_mut(key) else { return };
+        if self.cfg.check_origin
+            && let Some(want) = e.node_ip
+            && node.addr().map(|a| *a.ip()) != Some(want)
+        {
+            tracing::debug!(user = %key.0, path = %key.1, "transfer message from a node that was not asked, ignored");
+            return;
         }
+        if let DlSignal::Start(st) = &sig {
+            e.uploader_ip = Some(st.ip);
+        }
+        let _ = e.tx.send(sig);
     }
 
     /// `0x1FA4`.
     pub(crate) fn on_failure(&self, f: &TransferFailure) {
         self.send_signal(
             &(f.user.clone(), f.path.clone()),
+            &f.node,
             DlSignal::Failure(f.kind()),
         );
     }
@@ -531,6 +560,7 @@ impl DownloadHub {
     pub(crate) fn on_position(&self, p: &QueuePosition) {
         self.send_signal(
             &(p.user.clone(), p.path.clone()),
+            &p.node,
             DlSignal::Position(p.position),
         );
     }
@@ -539,6 +569,7 @@ impl DownloadHub {
     pub(crate) fn on_start(&self, st: &StartTransfer) {
         self.send_signal(
             &(st.user.clone(), st.path.clone()),
+            &st.node,
             DlSignal::Start(st.clone()),
         );
     }
@@ -554,14 +585,19 @@ impl DownloadHub {
         }
     }
 
-    /// A connection that started with `SEND` (the uploader pushes): hand it to the download that
-    /// asked for it, byte-exact on name and path and with the expected size. Anything else is
-    /// closed.
-    pub(crate) fn on_send<S: Duplex + 'static>(&self, stream: S, req: &SendRequest) {
+    /// A connection that started with `SEND` from `remote` (when known): hand it to the download
+    /// that asked for it, byte-exact on name and path, with the expected size and, once the
+    /// primary has named the uploader's address, from that address. Anything else is closed.
+    pub(crate) fn on_send<S: Duplex + 'static>(
+        &self,
+        stream: S,
+        req: &SendRequest,
+        remote: Option<IpAddr>,
+    ) {
         let sender = {
             let mut active = self.lock();
             match active.get_mut(&(req.name.clone(), req.path.clone())) {
-                Some(e) if e.total == req.size => e.push.take(),
+                Some(e) if e.total == req.size && self.origin_ok(e, remote) => e.push.take(),
                 _ => None,
             }
         };
@@ -571,6 +607,22 @@ impl DownloadHub {
             }
         } else {
             tracing::debug!(user = %req.name, path = %req.path, "unexpected SEND");
+        }
+    }
+
+    /// Whether a push from `remote` may serve `e`: always when the origin is not checked, the
+    /// source is unknown or the uploader's address is not known yet; a connection from this host
+    /// (loopback) always may.
+    fn origin_ok(&self, e: &Entry, remote: Option<IpAddr>) -> bool {
+        if !self.cfg.check_origin {
+            return true;
+        }
+        match (e.uploader_ip, remote) {
+            (Some(want), Some(got)) => {
+                let got = got.to_canonical();
+                got == IpAddr::V4(want) || got.is_loopback()
+            }
+            _ => true,
         }
     }
 
@@ -822,11 +874,17 @@ impl Job {
                         e.to_string(),
                     ))
                 })?;
-                write(&mut stream, &line, idle).await?;
-                self.read_size_text(&mut stream).await?;
+                write(&mut stream, &line, idle, (existing, total)).await?;
+                self.read_size_text(&mut stream, existing).await?;
             }
             Opening::Pushed => {
-                write(&mut stream, &PushReply(mode).to_wire(), idle).await?;
+                write(
+                    &mut stream,
+                    &PushReply(mode).to_wire(),
+                    idle,
+                    (existing, total),
+                )
+                .await?;
             }
         }
         self.emit(DownloadEvent::Started {
@@ -876,6 +934,7 @@ impl Job {
     async fn read_size_text<S: AsyncRead + Unpin>(
         &self,
         stream: &mut S,
+        existing: u64,
     ) -> std::result::Result<(), DownloadError> {
         let expected = size_text(self.total());
         let mut got = vec![0u8; expected.len()];
@@ -883,8 +942,8 @@ impl Job {
         while n < got.len() {
             let r = timeout(self.hub.cfg.idle_timeout, stream.read(&mut got[n..]))
                 .await
-                .map_err(|_| io_timeout("size text"))?
-                .map_err(|e| interrupted(0, self.total(), &e))?;
+                .map_err(|_| io_timeout("size text", existing, self.total()))?
+                .map_err(|e| interrupted(existing, self.total(), &e))?;
             if r == 0 {
                 break;
             }
@@ -900,7 +959,7 @@ impl Job {
             Err(DownloadError::InvalidRequest)
         } else if n == 0 {
             Err(DownloadError::Interrupted {
-                received: 0,
+                received: existing,
                 total: self.total(),
                 reason: IoFailure::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -952,7 +1011,13 @@ impl Job {
                 pending.push_back((s, e));
             }
             if !batch.is_empty() {
-                write(stream, &batch, idle).await?;
+                write(
+                    stream,
+                    &batch,
+                    idle,
+                    (sink.pos.max(sink.existing), sink.total),
+                )
+                .await?;
             }
             let Some(&(s, e)) = pending.front() else {
                 break;
@@ -981,7 +1046,7 @@ impl Job {
         let mut end = [0u8; 2 * RangeRecord::LEN];
         end[..8].copy_from_slice(&RangeRecord::IGNORED.to_bytes());
         end[8..].copy_from_slice(&RangeRecord::IGNORED.to_bytes());
-        let _ = write(stream, &end, idle).await;
+        let _ = write(stream, &end, idle, (sink.total, sink.total)).await;
         Ok(())
     }
 
@@ -1210,10 +1275,10 @@ fn failure(kind: FailureKind) -> DownloadError {
     }
 }
 
-fn io_timeout(what: &str) -> DownloadError {
+fn io_timeout(what: &str, received: u64, total: u64) -> DownloadError {
     DownloadError::Interrupted {
-        received: 0,
-        total: 0,
+        received,
+        total,
         reason: IoFailure::new(std::io::ErrorKind::TimedOut, format!("timed out: {what}")),
     }
 }
@@ -1226,16 +1291,19 @@ fn interrupted(received: u64, total: u64, e: &std::io::Error) -> DownloadError {
     }
 }
 
+/// Write `data` within `limit`. A failure is reported as [`DownloadError::Interrupted`] with
+/// `progress` (bytes received so far and the total).
 async fn write<W: AsyncWrite + Unpin>(
     w: &mut W,
     data: &[u8],
     limit: Duration,
+    progress: (u64, u64),
 ) -> std::result::Result<(), DownloadError> {
     timeout(limit, async {
         w.write_all(data).await?;
         w.flush().await
     })
     .await
-    .map_err(|_| io_timeout("write"))?
-    .map_err(|e| interrupted(0, 0, &e))
+    .map_err(|_| io_timeout("write", progress.0, progress.1))?
+    .map_err(|e| interrupted(progress.0, progress.1, &e))
 }

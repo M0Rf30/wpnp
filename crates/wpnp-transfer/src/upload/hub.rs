@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 use wpnp_net::listener::Prefixed;
 use wpnp_proto::transfer::direct::{
-    GetRequest, Mode, PushReply, RANGE_MODE, RangeRecord, SendRequest, size_text,
+    GetRequest, Mode, PushReply, RANGE_MODE, RangeRecord, SendRequest, size_text, size_text_len,
 };
 use wpnp_proto::transfer::{StartTransfer, UploadCancelled, UploadRequest};
 use wpnp_proto::types::{QueueStatus, RawString, UserName};
@@ -29,8 +29,10 @@ use crate::manager::Signal;
 
 /// Progress events are sent after this many bytes.
 const PROGRESS_STEP: u64 = 64 * 1024;
-/// A push reply made of digits is given this long to arrive completely.
+/// A push reply made of digits is given this long between two segments.
 const REPLY_SETTLE: Duration = Duration::from_millis(100);
+/// A decimal offset is never longer than this (a `u64` has 20 digits).
+const DIGITS_MAX: usize = 32;
 
 pub(crate) struct UploadHub {
     cfg: UploadConfig,
@@ -396,7 +398,7 @@ impl UploadHub {
         .to_wire()
         .map_err(io::Error::other)?;
         write_timed(&mut stream, &line, self.cfg.idle_timeout).await?;
-        let (mode, early) = read_push_reply(&mut stream, self.cfg.request_timeout).await?;
+        let (mode, early) = read_push_reply(&mut stream, self.cfg.request_timeout, size).await?;
         // Range requests may follow the `M` in the same segment; they are not lost.
         let stream = Prefixed::new(early, stream);
         if matches!(mode, Mode::Offset(o) if o >= size) {
@@ -503,11 +505,17 @@ fn range_line_end(buf: &[u8]) -> Option<usize> {
     (mode == RANGE_MODE && !extra.is_empty() && !padding).then(|| buf.len() - extra.len())
 }
 
-/// Read the downloader's answer to a `SEND`: the start offset as decimal digits, or `M`. Bytes that
-/// arrive after the `M` (the first range requests) are returned for the caller to process.
+/// Read the downloader's answer to a `SEND` of a file of `size` bytes: the start offset as decimal
+/// digits, or `M`. Bytes that arrive after the `M` (the first range requests) are returned for the
+/// caller to process.
+///
+/// The digits have no terminator and may arrive in any number of segments: they are complete once
+/// the longest offset the file can have (the digits of `size`) is there, a padding byte follows
+/// them, or the sender stays quiet for [`REPLY_SETTLE`].
 async fn read_push_reply<S: AsyncRead + Unpin>(
     stream: &mut S,
     limit: Duration,
+    size: u64,
 ) -> io::Result<(Mode, Bytes)> {
     let mut buf = [0u8; 512];
     let mut n = timeout(limit, stream.read(&mut buf))
@@ -519,13 +527,69 @@ async fn read_push_reply<S: AsyncRead + Unpin>(
     if buf[0] == RANGE_MODE {
         return Ok((Mode::Ranges, Bytes::copy_from_slice(&buf[1..n])));
     }
-    if buf[0].is_ascii_digit()
-        && n < 32
-        && let Ok(Ok(more)) = timeout(REPLY_SETTLE, stream.read(&mut buf[n..32])).await
-    {
-        n += more;
+    let longest = size_text_len(size);
+    while buf[0].is_ascii_digit() && n < DIGITS_MAX {
+        let digits = buf[..n].iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits >= longest || digits < n {
+            break;
+        }
+        match timeout(REPLY_SETTLE, stream.read(&mut buf[n..DIGITS_MAX])).await {
+            Ok(Ok(more)) if more > 0 => n += more,
+            _ => break,
+        }
     }
     PushReply::parse(&buf[..n])
         .map(|r| (r.0, Bytes::new()))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    use super::*;
+
+    /// Write each part as its own segment, with a pause between them, then keep the stream open.
+    fn segments(parts: &'static [&'static [u8]]) -> tokio::io::DuplexStream {
+        let (mut a, b) = duplex(64);
+        tokio::spawn(async move {
+            for part in parts {
+                a.write_all(part).await.unwrap();
+                a.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        b
+    }
+
+    #[tokio::test]
+    async fn an_offset_split_into_single_digits_is_read_whole() {
+        // The size has three digits: the offset is complete after the third.
+        let mut s = segments(&[b"1", b"2", b"3"]);
+        let (mode, early) = read_push_reply(&mut s, Duration::from_secs(5), 999)
+            .await
+            .unwrap();
+        assert_eq!(mode, Mode::Offset(123));
+        assert!(early.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_short_offset_ends_at_the_quiet_period() {
+        let mut s = segments(&[b"4", b"2"]);
+        let (mode, _) = read_push_reply(&mut s, Duration::from_secs(5), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(mode, Mode::Offset(42));
+    }
+
+    #[tokio::test]
+    async fn range_mode_keeps_the_records_that_follow_the_letter() {
+        let mut s = segments(&[b"M\x00\x00\x00\x00\x00\x00\x00\x10"]);
+        let (mode, early) = read_push_reply(&mut s, Duration::from_secs(5), 999)
+            .await
+            .unwrap();
+        assert_eq!(mode, Mode::Ranges);
+        assert_eq!(early.len(), 8);
+    }
 }

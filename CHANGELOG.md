@@ -15,6 +15,8 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   the digest of the typed password instead of the clear text.
 - `wpnp-share`: `ShareFile::try_new` refuses a size of 2 GiB or more (`SkipReason::TooLarge`).
 - `wpnp-primary`: `NodeConfig::flood_records` and `flood_window` (defaults 5 and 10 s, as before).
+- `wpnp-transfer`: `DownloadConfig::check_origin` (default on) and
+  `TransferManager::handle_incoming_from`.
 
 ### Fixed
 
@@ -31,6 +33,13 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   dropped file or push request is answered with a "server is busy" failure instead of silence.
   One source address can hold only 32 unfinished `M` challenges of the 512, so it cannot starve
   the transfer notices of every other node. A search term longer than 64 bytes counts once per 64 bytes in the scan budget.
+- `wpnp-transfer`: a download takes a failure, queue position or start notice only from the
+  primary its request went to (compared by IP address), and a pushed `SEND` only from the
+  address the primary named for the uploader, so another node can no longer abort a download or
+  point it at an address of its choosing. `Interrupted` after a timeout or a failed write
+  carries the real `received` and `total`. The event pump no longer drops the final
+  `Disconnected` and reports dropped events as `Lagged`. The uploader reads a push reply
+  (the offset in decimal) that arrives in several segments.
 
 ## [0.2.1] - 2026-12-15
 

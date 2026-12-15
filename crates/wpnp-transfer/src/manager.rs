@@ -17,6 +17,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -37,6 +38,42 @@ use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadReque
 use crate::error::Result;
 use crate::event::{Direction, EventSink, ScanSummary, TransferEvent, TransferEvents};
 use crate::upload::{UploadConfig, UploadHub, UploadInfo, UploadPolicy};
+
+/// How long the event pump waits for room in the queue of the consumer for the last event.
+const LAST_EVENT_WAIT: Duration = Duration::from_secs(10);
+
+/// The body of the event pump: pass `events` through `handle` and forward what it hands back to
+/// `tx`. See [`TransferManager::spawn_event_pump`] for the rules.
+async fn forward_events(
+    mut events: impl Stream<Item = SessionEvent> + Unpin,
+    handle: impl Fn(SessionEvent) -> Option<SessionEvent>,
+    tx: mpsc::Sender<SessionEvent>,
+    last_wait: Duration,
+) {
+    // Events dropped (here or by the session) that the consumer has not been told about.
+    let mut lost = 0u64;
+    while let Some(ev) = events.next().await {
+        let Some(ev) = handle(ev) else { continue };
+        match ev {
+            SessionEvent::Lagged(n) => lost = lost.saturating_add(n),
+            SessionEvent::Disconnected(_) => {
+                // The last event: wait for room instead of dropping it. A closed queue (the
+                // consumer is gone) answers at once.
+                let _ = tokio::time::timeout(last_wait, tx.send(ev)).await;
+                return;
+            }
+            ev => {
+                if lost > 0 && tx.try_send(SessionEvent::Lagged(lost)).is_ok() {
+                    lost = 0;
+                }
+                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(ev) {
+                    tracing::warn!("event pump: the consumer is too slow, an event was dropped");
+                    lost = lost.saturating_add(1);
+                }
+            }
+        }
+    }
+}
 
 /// What the transfer code needs from the primary session. Implemented for
 /// [`Secondary`]; tests implement it with an in-process fake.
@@ -667,29 +704,47 @@ impl TransferManager {
     /// the events that are not about transfers.
     ///
     /// The forwarding queue holds [`TransferConfig::event_capacity`] events. The pump never waits
-    /// for the consumer (that would hold up the transfer messages behind it): an event that
-    /// finds the queue full is dropped, and the drop is logged. Read the receiver promptly, or
-    /// call [`handle_event`](Self::handle_event) yourself, which loses nothing.
+    /// for the consumer for an ordinary event (that would hold up the transfer messages behind
+    /// it): an event that finds the queue full is dropped, and the drop is counted and reported
+    /// as [`SessionEvent::Lagged`] before the next event that fits. The final
+    /// [`SessionEvent::Disconnected`] is never dropped: the pump waits for room for it (at most
+    /// ten seconds, for a consumer that is still alive). Read the receiver promptly, or call
+    /// [`handle_event`](Self::handle_event) yourself, which loses nothing.
     #[must_use]
-    pub fn spawn_event_pump(&self, mut events: SessionEvents) -> mpsc::Receiver<SessionEvent> {
+    pub fn spawn_event_pump(&self, events: SessionEvents) -> mpsc::Receiver<SessionEvent> {
         let (tx, rx) = mpsc::channel(self.inner.event_capacity.max(4));
         let mgr = self.clone();
-        let h = tokio::spawn(async move {
-            while let Some(ev) = events.recv().await {
-                if let Some(rest) = mgr.handle_event(ev)
-                    && let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(rest)
-                {
-                    tracing::warn!("event pump: the consumer is too slow, an event was dropped");
-                }
-            }
-        });
+        let h = tokio::spawn(forward_events(
+            events,
+            move |ev| mgr.handle_event(ev),
+            tx,
+            LAST_EVENT_WAIT,
+        ));
         self.track(h);
         rx
     }
 
     /// Handle a classified incoming connection: `GET` is served as an upload, `SEND` is matched
     /// against the downloads waiting for a push. Other classes are returned to the caller.
+    ///
+    /// The remote address is not known here, so a `SEND` is not checked against the address the
+    /// primary named for the uploader; use [`handle_incoming_from`](Self::handle_incoming_from)
+    /// when you accept the connections yourself.
     pub async fn handle_incoming<S>(&self, incoming: Incoming<S>) -> Option<Incoming<S>>
+    where
+        S: Duplex + 'static,
+    {
+        self.handle_incoming_from(incoming, None).await
+    }
+
+    /// [`handle_incoming`](Self::handle_incoming) for a connection from `remote`: a `SEND` is
+    /// accepted only from the address the primary named for the uploader
+    /// ([`DownloadConfig::check_origin`](crate::DownloadConfig::check_origin)).
+    pub async fn handle_incoming_from<S>(
+        &self,
+        incoming: Incoming<S>,
+        remote: Option<IpAddr>,
+    ) -> Option<Incoming<S>>
     where
         S: Duplex + 'static,
     {
@@ -700,7 +755,7 @@ impl TransferManager {
             }
             Incoming::Send { mut stream, .. } => {
                 match read_line(&mut stream, self.inner.request_timeout, SendRequest::parse).await {
-                    Ok(req) => self.inner.downloads.on_send(stream, &req),
+                    Ok(req) => self.inner.downloads.on_send(stream, &req, remote),
                     Err(LineError::Invalid) => tracing::debug!("malformed SEND line"),
                     Err(LineError::Io(e)) => tracing::debug!(error = %e, "SEND: no request line"),
                     Err(_) => tracing::debug!("SEND: request line refused"),
@@ -743,7 +798,8 @@ impl TransferManager {
                     let _ = sock.set_nodelay(true);
                     match classify(sock, opts).await {
                         Ok(incoming) => {
-                            if let Some(rest) = mgr.handle_incoming(incoming).await
+                            if let Some(rest) =
+                                mgr.handle_incoming_from(incoming, Some(peer.ip())).await
                                 && other.try_send(rest).is_err()
                             {
                                 tracing::debug!(%peer, "forwarding queue full or closed, connection dropped");
@@ -804,5 +860,83 @@ mod tests {
         let _b = limits.admit(lo).expect("loopback 2: no per-address cap");
         let _c = limits.admit(A).expect("remote");
         assert!(limits.admit(B).is_none(), "total of 3 reached");
+    }
+
+    fn plain(id: u16) -> SessionEvent {
+        SessionEvent::Message(FromPrimary::Unknown(Frame::new(id, Vec::new())))
+    }
+
+    fn id_of(ev: &SessionEvent) -> u16 {
+        match ev {
+            SessionEvent::Message(FromPrimary::Unknown(f)) => f.id,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pump_reports_what_it_dropped_and_never_drops_the_disconnect() {
+        // Ten events for a queue of two that nobody reads, then the end of the session.
+        let mut events: Vec<SessionEvent> = (1..=10).map(plain).collect();
+        events.push(SessionEvent::Disconnected(
+            wpnp_net::secondary::SecondaryDisconnect::PeerClosed,
+        ));
+        let (tx, mut rx) = mpsc::channel(2);
+        let pump = tokio::spawn(forward_events(
+            futures_util::stream::iter(events),
+            Some,
+            tx,
+            Duration::from_secs(5),
+        ));
+        // The consumer starts reading only now; the pump is waiting for room for the last event.
+        let mut got = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            got.push(ev);
+        }
+        pump.await.unwrap();
+        assert!(
+            matches!(
+                got.last(),
+                Some(SessionEvent::Disconnected(
+                    wpnp_net::secondary::SecondaryDisconnect::PeerClosed
+                ))
+            ),
+            "the last event is the disconnect: {got:?}"
+        );
+        // The first two fit; the rest were lost.
+        assert_eq!(id_of(&got[0]), 1);
+        assert_eq!(id_of(&got[1]), 2);
+    }
+
+    #[tokio::test]
+    async fn lost_events_are_announced_before_the_next_one_that_fits() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let (feed, events) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(forward_events(
+            tokio_stream_of(events),
+            Some,
+            tx,
+            Duration::from_secs(5),
+        ));
+        for id in 1..=4 {
+            feed.send(plain(id)).unwrap();
+        }
+        // The pump runs on this thread: once we yield it has seen all four (two fit, two were
+        // lost) and waits for more.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(id_of(&rx.recv().await.unwrap()), 1);
+        assert_eq!(id_of(&rx.recv().await.unwrap()), 2);
+        feed.send(plain(5)).unwrap();
+        assert!(matches!(rx.recv().await, Some(SessionEvent::Lagged(2))));
+        assert_eq!(id_of(&rx.recv().await.unwrap()), 5);
+        drop(feed);
+        pump.await.unwrap();
+    }
+
+    fn tokio_stream_of(
+        mut rx: mpsc::UnboundedReceiver<SessionEvent>,
+    ) -> std::pin::Pin<Box<dyn Stream<Item = SessionEvent> + Send>> {
+        Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
     }
 }
