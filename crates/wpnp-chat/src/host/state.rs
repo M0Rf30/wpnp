@@ -75,6 +75,9 @@ pub(super) struct State {
     pub(super) pending_by_ip: HashMap<IpAddr, usize>,
     /// Failed `/login` attempts per peer address: count and start of the counting window.
     pub(super) login_fails: HashMap<IpAddr, (u32, Instant)>,
+    /// A `/login` whose comparison the session runs outside the lock; taken in the same
+    /// critical section that set it.
+    pub(super) pending_login: Option<super::commands::LoginJob>,
     pub(super) events: mpsc::Sender<HostEvent>,
     /// Events dropped because the queue was full, reported by `HostEvents` as `Lagged`.
     pub(super) dropped: Arc<AtomicU64>,
@@ -138,6 +141,7 @@ impl State {
             pending: 0,
             pending_by_ip: HashMap::new(),
             login_fails: HashMap::new(),
+            pending_login: None,
             events,
             dropped,
         }

@@ -13,7 +13,7 @@ use wpnp_proto::chat::{ChannelName, HostMessage, MAX_TOPIC};
 use wpnp_proto::types::RawString;
 
 use super::HostEvent;
-use super::config::{ChatAccount, normalize_base};
+use super::config::{ChatAccount, PasswordCheck, normalize_base};
 use super::state::{OWNER_LEVEL, State};
 use crate::raw;
 
@@ -62,6 +62,56 @@ fn watch_line(cmd: &[u8], rest: &[u8]) -> Vec<u8> {
 fn same_secret(a: &[u8], b: &[u8]) -> bool {
     let diff = a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y));
     a.len() == b.len() && diff == 0
+}
+
+/// One `/login` comparison, ready to run without the channel's lock.
+pub(super) struct LoginJob {
+    pub(super) id: u64,
+    pub(super) peer: IpAddr,
+    check: Option<PasswordCheck>,
+    /// The password of the account that has the name typed, else of the first account.
+    stored: Option<Vec<u8>>,
+    /// The level of the account that has the name typed.
+    level: Option<u8>,
+    typed: Vec<u8>,
+}
+
+impl LoginJob {
+    fn new(
+        accounts: &[ChatAccount],
+        check: Option<PasswordCheck>,
+        name: &[u8],
+        typed: &[u8],
+        id: u64,
+        peer: IpAddr,
+    ) -> Self {
+        // Every name is compared, so the position of the account does not show either.
+        let mut found: Option<&ChatAccount> = None;
+        for a in accounts {
+            if same_secret(a.name.as_bytes(), name) {
+                found = Some(a);
+            }
+        }
+        let stand_in = found.or_else(|| accounts.first());
+        Self {
+            id,
+            peer,
+            check,
+            stored: stand_in.map(|a| a.password.as_bytes().to_vec()),
+            level: found.map(|a| a.level),
+            typed: typed.to_vec(),
+        }
+    }
+
+    /// The level to grant: that of the account when the name exists and the password matches.
+    pub(super) fn run(&self) -> Option<u8> {
+        let stored = self.stored.as_deref()?;
+        let ok = match &self.check {
+            Some(check) => check.matches(stored, &self.typed),
+            None => same_secret(stored, &self.typed),
+        };
+        self.level.filter(|_| ok)
+    }
 }
 
 fn parse_num(s: &[u8]) -> Option<u32> {
@@ -299,7 +349,18 @@ impl State {
         self.say(id, format!("[to {to}] {}", raw(text)));
     }
 
-    /// `/login <name> <password>`.
+    /// `/login <name> <password>`: checks the attempt limit, counts the attempt, and decides.
+    ///
+    /// The comparison of a stored digest is slow, so with a [`PasswordCheck`](super::PasswordCheck)
+    /// it is not made here (the caller holds the lock of the whole channel): the job is left in
+    /// `pending_login` for the session to run on a blocking thread, and [`State::login_done`]
+    /// finishes the command. Without a check the comparison is a bytewise one and is made here.
+    ///
+    /// Exactly one comparison is made per attempt: the account of that name, or when there is
+    /// none the first account as a stand-in whose result is discarded, so the time an attempt
+    /// takes does not tell whether a name exists (it does tell that the host has no accounts at
+    /// all). The attempt is counted before the comparison, so connections that log in in
+    /// parallel from one address cannot exceed `login_attempts`; a success clears the count.
     fn login(&mut self, id: u64, rest: &[u8]) {
         let Some(idx) = self.pos(id) else { return };
         let peer = self.users[idx].peer;
@@ -316,31 +377,50 @@ impl State {
         if failed >= self.cfg.login_attempts {
             return self.say(id, "Too many failed logins, try again later.");
         }
+        let start = match self.login_fails.get(&peer) {
+            Some(&(_, t)) if failed > 0 => t,
+            _ => now,
+        };
+        self.login_fails.insert(peer, (failed + 1, start));
         let (name, pass) = split_word(rest);
-        // Every account is compared, so the time does not tell which names exist.
-        let mut acct = None;
-        for a in &self.cfg.accounts {
-            let pass_ok = match &self.cfg.password_check {
-                Some(check) => check.matches(a.password.as_bytes(), pass),
-                None => same_secret(a.password.as_bytes(), pass),
-            };
-            if same_secret(a.name.as_bytes(), name) & pass_ok {
-                acct = Some(a.level);
-            }
+        let job = LoginJob::new(
+            &self.cfg.accounts,
+            self.cfg.password_check.clone(),
+            name,
+            pass,
+            id,
+            peer,
+        );
+        if job.check.is_some() {
+            self.pending_login = Some(job);
+        } else {
+            let level = job.run();
+            self.login_done(id, peer, level);
         }
-        let Some(level) = acct else {
-            let start = match self.login_fails.get(&peer) {
-                Some(&(_, t)) if failed > 0 => t,
-                _ => now,
-            };
-            self.login_fails.insert(peer, (failed + 1, start));
+    }
+
+    /// The end of `/login`: `level` is the level of the account that matched, if any.
+    pub(super) fn login_done(&mut self, id: u64, peer: IpAddr, level: Option<u8>) {
+        let Some(level) = level else {
             return self.say(id, "Invalid login.");
         };
         self.login_fails.remove(&peer);
-        if self.users[idx].level < level {
-            self.set_level(idx, level);
+        if let Some(idx) = self.pos(id) {
+            if self.users[idx].level < level {
+                self.set_level(idx, level);
+            }
+            self.say(id, "Login OK!");
         }
-        self.say(id, "Login OK!");
+    }
+
+    /// The password to store for the one typed in `/mklogin`: the typed one, or what the hash
+    /// hook of the host's [`PasswordCheck`](super::PasswordCheck) makes of it. `None` when the
+    /// hook declines (nothing is stored then, a clear password never sits next to digests).
+    fn stored_password(&self, typed: &[u8]) -> Option<RawString> {
+        match &self.cfg.password_check {
+            Some(check) if check.hashes() => check.hash(typed),
+            _ => Some(raw(typed)),
+        }
     }
 
     // -- moderation --------------------------------------------------------------------------
@@ -639,7 +719,10 @@ impl State {
         if level >= u32::from(me) || replaces_higher {
             return self.say(id, "Your access level is too low to grant that level.");
         }
-        let acct = ChatAccount::new(raw(name), raw(pass), u8::try_from(level).unwrap_or(u8::MAX));
+        let Some(stored) = self.stored_password(pass) else {
+            return self.say(id, "That password cannot be used.");
+        };
+        let acct = ChatAccount::new(raw(name), stored, u8::try_from(level).unwrap_or(u8::MAX));
         self.set_account(acct);
         self.say(id, format!("Login {} created.", raw(name)));
     }

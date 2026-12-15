@@ -127,7 +127,7 @@ where
             frame = reader.next() => {
                 let Some(Ok(frame)) = frame else { break };
                 idle.as_mut().reset(Instant::now() + idle_timeout);
-                if !handle(&host, id, &frame) {
+                if !handle(&host, id, &frame).await {
                     break;
                 }
             }
@@ -146,14 +146,16 @@ where
 }
 
 /// Process one frame; false closes the connection.
-fn handle(host: &Host, id: u64, frame: &wpnp_proto::frame::Frame) -> bool {
+async fn handle(host: &Host, id: u64, frame: &wpnp_proto::frame::Frame) -> bool {
     // Only a malformed info update fails to decode: the host drops the client (06-chat §6).
     let Ok(msg) = ClientMessage::from_frame(frame) else {
         return false;
     };
-    host.with(|s| match msg {
+    let mut login = None;
+    let keep = host.with(|s| match msg {
         ClientMessage::Text(t) | ClientMessage::Line(t) => {
             s.on_chat(id, t.as_bytes());
+            login = s.pending_login.take();
             true
         }
         ClientMessage::Action(t) => {
@@ -164,5 +166,15 @@ fn handle(host: &Host, id: u64, frame: &wpnp_proto::frame::Frame) -> bool {
         // Keepalive, the client-id and redirect notices, a second login, frames of other
         // families: nothing to do, the connection stays.
         _ => true,
-    })
+    });
+    if let Some(job) = login {
+        // The comparison of a digest is slow: it runs on a blocking thread, not under the lock
+        // every user of the channel needs. A panicking check is a failed login.
+        let (id, peer) = (job.id, job.peer);
+        let level = tokio::task::spawn_blocking(move || job.run())
+            .await
+            .unwrap_or(None);
+        host.with(|s| s.login_done(id, peer, level));
+    }
+    keep
 }

@@ -50,20 +50,65 @@ impl fmt::Debug for ChatAccount {
 /// How `/login` compares the password typed with the one a [`ChatAccount`] holds. Without it the two
 /// are compared bytewise; with it the account may hold a digest, and the function says whether
 /// the typed password matches the stored value (`stored`, `typed`).
+///
+/// The comparison of a digest is usually slow on purpose. `/login` runs it outside the host's
+/// lock (on a blocking thread), once per attempt, so a slow check delays only the user who
+/// typed the command. A check that has a [`hash`](Self::hash) hook (see
+/// [`with_hash`](Self::with_hash)) also tells `/mklogin` how to turn the typed password into
+/// the stored value; without a hook `/mklogin` stores the typed password as it is, which a check
+/// that expects digests will never match.
 #[derive(Clone)]
-pub struct PasswordCheck(Arc<CheckFn>);
+pub struct PasswordCheck {
+    check: Arc<CheckFn>,
+    hash: Option<Arc<HashFn>>,
+}
 
 /// `check(stored, typed)`.
 type CheckFn = dyn Fn(&[u8], &[u8]) -> bool + Send + Sync;
 
+/// `hash(typed)`: the value to store, or `None` when the password cannot be stored.
+type HashFn = dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync;
+
 impl PasswordCheck {
     /// Wraps the comparison `check(stored, typed)`.
     pub fn new(check: impl Fn(&[u8], &[u8]) -> bool + Send + Sync + 'static) -> Self {
-        Self(Arc::new(check))
+        Self {
+            check: Arc::new(check),
+            hash: None,
+        }
+    }
+
+    /// Wraps the comparison `check(stored, typed)` and the function `hash(typed)` that makes the
+    /// value an account stores from a password typed in `/mklogin`, so that the channel never
+    /// keeps a clear password next to digests. `hash` returns `None` for a password it cannot
+    /// store (`/mklogin` then creates nothing). It runs under the host's lock, once per
+    /// `/mklogin`, a command only users with the `logins` level can run.
+    pub fn with_hash(
+        check: impl Fn(&[u8], &[u8]) -> bool + Send + Sync + 'static,
+        hash: impl Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            check: Arc::new(check),
+            hash: Some(Arc::new(hash)),
+        }
+    }
+
+    /// Whether this check has a hash hook.
+    #[must_use]
+    pub fn hashes(&self) -> bool {
+        self.hash.is_some()
+    }
+
+    /// The value to store for the typed password `typed`: what the hash hook returns, or `None`
+    /// when there is no hook, the hook declines, or the result is not a valid protocol string.
+    #[must_use]
+    pub fn hash(&self, typed: &[u8]) -> Option<RawString> {
+        let h = self.hash.as_ref()?;
+        RawString::new(h(typed)?).ok()
     }
 
     pub(crate) fn matches(&self, stored: &[u8], typed: &[u8]) -> bool {
-        (self.0)(stored, typed)
+        (self.check)(stored, typed)
     }
 }
 
