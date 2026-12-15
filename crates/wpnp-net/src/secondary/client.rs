@@ -754,3 +754,39 @@ where
     tokio::spawn(actor.run());
     Ok((Secondary { shared }, SecondaryEvents::new(event_rx, lagged)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base(name: &str) -> Vec<u8> {
+        login_base_name(&RawString::new(name).unwrap())
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn digits_ok(sent: &[u8], keeps: &[u8]) {
+        let (head, tail) = sent.split_at(sent.len() - 3);
+        assert_eq!(head, keeps);
+        let n: u32 = std::str::from_utf8(tail).unwrap().parse().unwrap();
+        assert!((105..=956).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn the_login_name_is_shaped_as_documented_on_the_config() {
+        assert_eq!(base("alice123"), b"alice123");
+        digits_ok(&base("bob"), b"bob");
+        digits_ok(&base("a"), b"ax");
+        // Five bytes but no digits at the end.
+        digits_ok(&base("alice"), b"alice");
+        // 40 bytes without digits: cut to 37, then three digits.
+        digits_ok(&base(&"n".repeat(60)), "n".repeat(37).as_bytes());
+        // The digits are looked for after the cut to 40 bytes: here they survive it, ...
+        let long = format!("{}123{}", "n".repeat(37), "z".repeat(20));
+        assert_eq!(base(&long), long.as_bytes()[..40]);
+        // ... and here they do not.
+        let lost = format!("{}123", "n".repeat(57));
+        digits_ok(&base(&lost), "n".repeat(37).as_bytes());
+    }
+}
