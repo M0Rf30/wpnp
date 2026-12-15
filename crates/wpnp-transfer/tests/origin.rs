@@ -170,6 +170,8 @@ async fn a_push_is_accepted_only_from_the_uploaders_address() {
     for (from, accepted) in [
         (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77)), false),
         (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)), true),
+        // The IP of the primary that was asked: an uploader on its LAN or behind its NAT.
+        (IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), true),
     ] {
         let s = setup(4242, |_| {});
         let h = s.mgr.download(s.request()).unwrap();
@@ -202,6 +204,33 @@ async fn a_push_is_accepted_only_from_the_uploaders_address() {
             assert_eq!(err, DownloadError::PushTimeout);
         }
     }
+}
+
+#[tokio::test]
+async fn the_push_check_has_its_own_switch() {
+    // Signals stay checked; a push from any address is accepted.
+    let s = setup(4242, |c| c.download.check_push_origin = false);
+    let h = s.mgr.download(s.request()).unwrap();
+    s.feed(&s.failure(other(), "forged"));
+    s.feed(&s.start(asked(), Ipv4Addr::new(203, 0, 113, 77), 0));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (mut up, down) = push_stream(&s, SIZE).await;
+    let rest = s
+        .mgr
+        .handle_incoming_from(
+            Incoming::Send {
+                stream: down,
+                consumed: "SEND".into(),
+            },
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))),
+        )
+        .await;
+    assert!(rest.is_none());
+    let err = h.wait().await.unwrap_err();
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(100), up.read_to_end(&mut answer)).await;
+    assert!(answer.starts_with(b"0"), "{answer:?}");
+    assert!(matches!(err, DownloadError::Interrupted { .. }), "{err:?}");
 }
 
 #[tokio::test]

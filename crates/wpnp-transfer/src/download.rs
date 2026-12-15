@@ -86,12 +86,18 @@ pub struct DownloadConfig {
     /// Range requests kept outstanding (the uploader keeps at most 512).
     pub range_window: usize,
     /// Accept a failure, queue position or start notice only when it comes from the primary the
-    /// request was sent to (compared by IP address, not port), and a pushed `SEND` only from the
-    /// address the primary named for the uploader. The default is `true`: anyone who knows a
-    /// downloader's user name and the requested path could otherwise abort the download or send
-    /// it to an address of their choosing. Turn it off only for a primary that answers from an
-    /// address other than the one asked.
+    /// request was sent to (compared by IP address, not port). The default is `true`: anyone who
+    /// knows a downloader's user name and the requested path could otherwise abort the download
+    /// or send it to an address of their choosing. A primary that answers from an address other
+    /// than the one asked needs this turned off. See also
+    /// [`check_push_origin`](Self::check_push_origin).
     pub check_origin: bool,
+    /// Accept a pushed `SEND` only from the address the primary named for the uploader in its
+    /// start notice, or from the IP of the primary that was asked (an uploader on the primary's
+    /// LAN or behind the same NAT shows up there), or from this host. The default is `true`.
+    /// Turn it off when uploaders reach this host from addresses that are neither, such as a
+    /// dual-WAN uploader.
+    pub check_push_origin: bool,
 }
 
 /// What a finished download does when its destination exists. Existing files are never replaced.
@@ -136,6 +142,7 @@ impl Default for DownloadConfig {
             range_overlap: 32,
             range_window: 100,
             check_origin: true,
+            check_push_origin: true,
         }
     }
 }
@@ -611,16 +618,18 @@ impl DownloadHub {
     }
 
     /// Whether a push from `remote` may serve `e`: always when the origin is not checked, the
-    /// source is unknown or the uploader's address is not known yet; a connection from this host
-    /// (loopback) always may.
+    /// source is unknown or the uploader's address is not known yet; otherwise from the address
+    /// the primary named, the primary that was asked, or this host (loopback).
     fn origin_ok(&self, e: &Entry, remote: Option<IpAddr>) -> bool {
-        if !self.cfg.check_origin {
+        if !self.cfg.check_push_origin {
             return true;
         }
         match (e.uploader_ip, remote) {
-            (Some(want), Some(got)) => {
+            (Some(named), Some(got)) => {
                 let got = got.to_canonical();
-                got == IpAddr::V4(want) || got.is_loopback()
+                got == IpAddr::V4(named)
+                    || e.node_ip.is_some_and(|n| got == IpAddr::V4(n))
+                    || got.is_loopback()
             }
             _ => true,
         }

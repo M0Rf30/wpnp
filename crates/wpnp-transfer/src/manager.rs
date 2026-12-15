@@ -52,6 +52,16 @@ async fn forward_events(
 ) {
     // Events dropped (here or by the session) that the consumer has not been told about.
     let mut lost = 0u64;
+    // The report of losses ends the stream: it goes out before the last event and at the end of
+    // the stream, waiting for room like the last event does.
+    let flush = |lost: u64| {
+        let tx = tx.clone();
+        async move {
+            if lost > 0 {
+                let _ = tokio::time::timeout(last_wait, tx.send(SessionEvent::Lagged(lost))).await;
+            }
+        }
+    };
     while let Some(ev) = events.next().await {
         let Some(ev) = handle(ev) else { continue };
         match ev {
@@ -59,6 +69,7 @@ async fn forward_events(
             SessionEvent::Disconnected(_) => {
                 // The last event: wait for room instead of dropping it. A closed queue (the
                 // consumer is gone) answers at once.
+                flush(lost).await;
                 let _ = tokio::time::timeout(last_wait, tx.send(ev)).await;
                 return;
             }
@@ -73,6 +84,7 @@ async fn forward_events(
             }
         }
     }
+    flush(lost).await;
 }
 
 /// What the transfer code needs from the primary session. Implemented for
@@ -738,8 +750,8 @@ impl TransferManager {
     }
 
     /// [`handle_incoming`](Self::handle_incoming) for a connection from `remote`: a `SEND` is
-    /// accepted only from the address the primary named for the uploader
-    /// ([`DownloadConfig::check_origin`](crate::DownloadConfig::check_origin)).
+    /// accepted only from the address the primary named for the uploader or the primary asked
+    /// ([`DownloadConfig::check_push_origin`](crate::DownloadConfig::check_push_origin)).
     pub async fn handle_incoming_from<S>(
         &self,
         incoming: Incoming<S>,
@@ -932,6 +944,46 @@ mod tests {
         assert_eq!(id_of(&rx.recv().await.unwrap()), 5);
         drop(feed);
         pump.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_loss_report_goes_out_before_the_disconnect_and_at_the_end() {
+        let disc =
+            || SessionEvent::Disconnected(wpnp_net::secondary::SecondaryDisconnect::PeerClosed);
+        // Three events for a queue of one nobody reads yet, then the disconnect.
+        let (tx, mut rx) = mpsc::channel(1);
+        let events = vec![plain(1), plain(2), plain(3), disc()];
+        let pump = tokio::spawn(forward_events(
+            futures_util::stream::iter(events),
+            Some,
+            tx,
+            Duration::from_secs(5),
+        ));
+        let mut got = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            got.push(ev);
+        }
+        pump.await.unwrap();
+        assert_eq!(id_of(&got[0]), 1);
+        assert!(matches!(got[1], SessionEvent::Lagged(2)), "{got:?}");
+        assert!(matches!(got[2], SessionEvent::Disconnected(_)), "{got:?}");
+
+        // The same when the stream just ends.
+        let (tx, mut rx) = mpsc::channel(1);
+        let pump = tokio::spawn(forward_events(
+            futures_util::stream::iter(vec![plain(1), plain(2), plain(3)]),
+            Some,
+            tx,
+            Duration::from_secs(5),
+        ));
+        let mut got = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            got.push(ev);
+        }
+        pump.await.unwrap();
+        assert_eq!(id_of(&got[0]), 1);
+        assert!(matches!(got[1], SessionEvent::Lagged(2)), "{got:?}");
+        assert_eq!(got.len(), 2);
     }
 
     fn tokio_stream_of(
