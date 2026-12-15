@@ -497,6 +497,48 @@ async fn slot_status_text_follows_the_slots() {
     assert_eq!(last(&up), "9002 2 of 2 available");
 }
 
+#[tokio::test(start_paused = true)]
+async fn upload_limits_change_at_run_time_without_cutting_uploads() {
+    let share = ShareIndex::from_files([synthetic("S\\big.bin", 1_000_000)]);
+    let mut up = Solo::bare(share, cfg(1, 1, 5));
+    let last = |up: &Solo| {
+        String::from_utf8_lossy(up.signal.status.lock().unwrap().last().unwrap().as_bytes())
+            .into_owned()
+    };
+    let limits = up.mgr.upload_limits();
+    assert_eq!(
+        (limits.slots, limits.per_user_max, limits.max_queue),
+        (1, 1, 5)
+    );
+    up.request("a_1", "S\\big.bin", true);
+    expect_ready(&up.next().await, "a_1");
+    up.request("b_2", "S\\big.bin", true);
+    expect_queued(&up.next().await, "b_2", 1);
+
+    // More slots: the waiting request starts, and the slot text says so.
+    up.mgr.set_upload_slots(2);
+    expect_ready(&up.next().await, "b_2");
+    assert_eq!(last(&up), "9000 0 of 2 available");
+    assert_eq!(up.mgr.upload_limits().slots, 2);
+
+    // Fewer slots: both reservations stay; a newcomer waits.
+    up.mgr.set_upload_slots(1);
+    assert_eq!(up.mgr.uploads().len(), 2);
+    assert_eq!(last(&up), "9000 0 of 1 available");
+    up.request("c_3", "S\\big.bin", true);
+    expect_queued(&up.next().await, "c_3", 1);
+
+    // A smaller queue refuses new requests but keeps c.
+    up.mgr.set_upload_queue_max(1);
+    up.request("d_4", "S\\big.bin", true);
+    expect_refused(&up.next().await, RefusalStatus::busy(1));
+    assert_eq!(up.mgr.upload_queue_len(), 1);
+
+    // A user with a second file: the per-user limit applies to the next request.
+    up.mgr.set_upload_per_user_max(2);
+    assert_eq!(up.mgr.upload_limits().per_user_max, 2);
+}
+
 const NODE_A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const NODE_B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 

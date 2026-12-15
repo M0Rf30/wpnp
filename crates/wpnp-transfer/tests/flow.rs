@@ -7,7 +7,7 @@ use wpnp_proto::frame::Frame;
 use wpnp_proto::session::FromPrimary as SecondaryReply;
 use wpnp_share::share::ShareIndex;
 use wpnp_transfer::event::{DownloadEvent, TransferEvent, UploadEvent};
-use wpnp_transfer::{DownloadError, DownloadRequest, RangePolicy};
+use wpnp_transfer::{DownloadError, DownloadRequest, DownloadState, RangePolicy};
 
 mod common;
 use common::{
@@ -637,6 +637,74 @@ async fn losing_the_session_fails_pending_downloads_and_passes_other_events_on()
             .is_some()
     );
     assert_eq!(h.wait().await.unwrap_err(), DownloadError::SessionClosed);
+}
+
+#[tokio::test]
+async fn downloads_lists_the_running_ones_with_their_state() {
+    let w = World::new().await;
+    let up = w
+        .relay
+        .peer(
+            "alice_1",
+            1,
+            w.share.clone(),
+            |c| {
+                c.upload.slots = 1;
+                c.upload.per_user_max = 1;
+            },
+            true,
+        )
+        .await;
+    let mut dn = w
+        .relay
+        .peer("bob_2", 2, ShareIndex::from_files([]), |_| {}, true)
+        .await;
+    let out = TempDir::new("out");
+    assert_eq!(dn.manager.downloads(), []);
+
+    let hog =
+        wpnp_proto::session::FromPrimary::UploadRequest(wpnp_proto::transfer::UploadRequest {
+            node: w.relay.peer_id(&dn.name),
+            user: name("hog_3"),
+            path: raw("Music\\song.bin"),
+            line_type: wpnp_proto::types::LineType::Dsl,
+            queue: false,
+        });
+    up.manager.handle_frame(&hog.to_frame().unwrap()).unwrap();
+
+    let req = w.request(&up, out.join("b"));
+    let handle = dn.manager.download(req.clone()).unwrap();
+    wait_event(&mut dn.events, |e| {
+        matches!(
+            e,
+            TransferEvent::Download {
+                event: DownloadEvent::Queued { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let listed = dn.manager.downloads();
+    assert_eq!(listed.len(), 1);
+    let d = &listed[0];
+    assert_eq!(d.id, handle.id());
+    assert_eq!(d.user, up.name);
+    assert_eq!(d.path, req.path);
+    assert_eq!(d.node, req.peer);
+    assert_eq!((d.received, d.total), (0, SIZE as u64));
+    assert_eq!(d.state, DownloadState::Queued { position: 1 });
+
+    let cancel =
+        wpnp_proto::session::FromPrimary::UploadCancelled(wpnp_proto::transfer::UploadCancelled {
+            node: w.relay.peer_id(&dn.name),
+            user: name("hog_3"),
+            path: raw("Music\\song.bin"),
+        });
+    up.manager
+        .handle_frame(&cancel.to_frame().unwrap())
+        .unwrap();
+    handle.wait().await.unwrap();
+    assert_eq!(dn.manager.downloads(), []);
 }
 
 #[tokio::test]

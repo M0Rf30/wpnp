@@ -42,13 +42,16 @@ pub mod event;
 pub mod manager;
 pub mod upload;
 
-pub use download::{DownloadConfig, DownloadHandle, DownloadRequest, ExistsPolicy, RangePolicy};
+pub use download::{
+    DownloadConfig, DownloadHandle, DownloadInfo, DownloadRequest, DownloadState, ExistsPolicy,
+    RangePolicy,
+};
 pub use error::{DownloadError, Error, IoFailure, Result};
 pub use event::{
     Direction, DownloadEvent, ScanSummary, TransferEvent, TransferEvents, UploadEvent,
 };
 pub use manager::{Signal, TransferConfig, TransferManager};
-pub use upload::{Admission, UploadConfig, UploadInfo, UploadPolicy, UploadState};
+pub use upload::{Admission, UploadConfig, UploadInfo, UploadLimits, UploadPolicy, UploadState};
 pub use wpnp_proto::secondary::SearchResult;
 pub use wpnp_proto::transfer::UploadRequest;
 pub use wpnp_proto::types::{FileHash, PeerId, RawString, UserName};

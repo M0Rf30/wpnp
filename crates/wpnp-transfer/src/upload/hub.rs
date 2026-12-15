@@ -23,7 +23,7 @@ use wpnp_share::share::ShareIndex;
 use wpnp_share::stream::{LineError, connect_and_greet, read_line_prefix, timed_out};
 
 use super::sched::{Claim, Out, Scheduler};
-use super::{Admission, UploadConfig, UploadInfo, UploadPolicy};
+use super::{Admission, UploadConfig, UploadInfo, UploadLimits, UploadPolicy};
 use crate::event::{EventSink, UploadEvent};
 use crate::manager::Signal;
 
@@ -195,6 +195,24 @@ impl UploadHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .held()
+    }
+
+    pub(crate) fn limits(&self) -> UploadLimits {
+        self.sched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limits()
+    }
+
+    /// Change one or more limits (`f` edits a copy of the current ones); the slot text is
+    /// published when the slot count changed.
+    pub(crate) fn update_limits(&self, f: impl FnOnce(&mut UploadLimits)) {
+        let now = Instant::now();
+        self.apply(|s, out| {
+            let mut limits = s.limits();
+            f(&mut limits);
+            s.set_limits(limits, now, out);
+        });
     }
 
     pub(crate) fn set_held(&self, held: bool) {

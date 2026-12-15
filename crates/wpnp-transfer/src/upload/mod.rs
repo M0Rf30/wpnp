@@ -50,6 +50,19 @@ pub struct UploadInfo {
     pub sent: u64,
 }
 
+/// The limits of the upload server that can change while it runs, as returned by
+/// [`TransferManager::upload_limits`](crate::TransferManager::upload_limits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UploadLimits {
+    /// [`UploadConfig::slots`].
+    pub slots: usize,
+    /// [`UploadConfig::per_user_max`].
+    pub per_user_max: usize,
+    /// [`UploadConfig::max_queue`].
+    pub max_queue: usize,
+}
+
 /// Limits and timers of the upload server.
 #[derive(Clone, Debug)]
 #[non_exhaustive]

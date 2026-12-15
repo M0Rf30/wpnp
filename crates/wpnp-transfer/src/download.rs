@@ -209,6 +209,79 @@ impl DownloadRequest {
     }
 }
 
+/// Where a running download stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DownloadState {
+    /// The request is out; nothing came back yet.
+    Requested,
+    /// The uploader queued us at this 1-based position.
+    Queued {
+        /// Position in the uploader's queue.
+        position: u32,
+    },
+    /// The uploader is ready; connecting to it.
+    Connecting,
+    /// The uploader cannot be reached; we asked it to connect to us.
+    WaitingForPush,
+    /// Data is flowing.
+    Receiving,
+}
+
+/// One running download, as returned by
+/// [`TransferManager::downloads`](crate::TransferManager::downloads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DownloadInfo {
+    /// The id used in the events of this download.
+    pub id: u64,
+    /// The uploader.
+    pub user: UserName,
+    /// The uploader's primary.
+    pub node: PeerId,
+    /// The uploader's path of the file.
+    pub path: RawString,
+    /// Bytes on disk so far (including a resumed part); 0 until data flows.
+    pub received: u64,
+    /// Expected file size.
+    pub total: u64,
+    /// Where it stands.
+    pub state: DownloadState,
+}
+
+/// What the events of a running download say, kept for [`DownloadInfo`].
+#[derive(Debug)]
+struct Live {
+    node: PeerId,
+    now: Mutex<(DownloadState, u64)>,
+}
+
+impl Live {
+    fn new(node: PeerId) -> Arc<Self> {
+        Arc::new(Self {
+            node,
+            now: Mutex::new((DownloadState::Requested, 0)),
+        })
+    }
+
+    fn update(&self, ev: &DownloadEvent) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        match ev {
+            DownloadEvent::Requested => now.0 = DownloadState::Requested,
+            DownloadEvent::Queued { position } => {
+                now.0 = DownloadState::Queued {
+                    position: *position,
+                };
+            }
+            DownloadEvent::Connecting => now.0 = DownloadState::Connecting,
+            DownloadEvent::WaitingForPush => now.0 = DownloadState::WaitingForPush,
+            DownloadEvent::Started { offset, .. } => *now = (DownloadState::Receiving, *offset),
+            DownloadEvent::Progress { received, .. } => now.1 = *received,
+            _ => {}
+        }
+    }
+}
+
 /// A running download.
 #[derive(Debug)]
 pub struct DownloadHandle {
@@ -282,6 +355,7 @@ struct Entry {
     part: PathBuf,
     ctl: Arc<Control>,
     total: u64,
+    live: Arc<Live>,
     tx: mpsc::UnboundedSender<DlSignal>,
     push: Option<oneshot::Sender<BoxedStream>>,
 }
@@ -358,6 +432,28 @@ impl DownloadHub {
         true
     }
 
+    /// The running downloads (not the paused ones), by id.
+    pub(crate) fn infos(&self) -> Vec<DownloadInfo> {
+        let mut v: Vec<_> = self
+            .lock()
+            .iter()
+            .map(|((user, path), e)| {
+                let (state, received) = *e.live.now.lock().unwrap_or_else(PoisonError::into_inner);
+                DownloadInfo {
+                    id: e.id,
+                    user: user.clone(),
+                    node: e.live.node.clone(),
+                    path: path.clone(),
+                    received,
+                    total: e.total,
+                    state,
+                }
+            })
+            .collect();
+        v.sort_by_key(|i| i.id);
+        v
+    }
+
     /// Pause running download `id`; `false` when it is not running.
     pub(crate) fn pause(&self, id: u64) -> bool {
         match self.lock().values().find(|e| e.id == id) {
@@ -424,6 +520,7 @@ impl DownloadHub {
         let key = (req.user.clone(), req.path.clone());
         let part = part_path(&req.dest);
         let ctl = Arc::new(Control::default());
+        let live = Live::new(req.peer.clone());
         let id = {
             let mut active = self.lock();
             if active.contains_key(&key) {
@@ -460,6 +557,7 @@ impl DownloadHub {
                     part,
                     ctl: Arc::clone(&ctl),
                     total: u64::from(req.hash.size),
+                    live: Arc::clone(&live),
                     tx,
                     push: None,
                 },
@@ -469,7 +567,7 @@ impl DownloadHub {
             }
             id
         };
-        let task = tokio::spawn(Arc::clone(self).run_job(id, key, req, rx, Arc::clone(&ctl)));
+        let task = tokio::spawn(Arc::clone(self).run_job(id, key, req, rx, Arc::clone(&ctl), live));
         Ok(DownloadHandle { id, ctl, task })
     }
 
@@ -482,6 +580,7 @@ impl DownloadHub {
         req: DownloadRequest,
         rx: mpsc::UnboundedReceiver<DlSignal>,
         ctl: Arc<Control>,
+        live: Arc<Live>,
     ) -> std::result::Result<PathBuf, DownloadError> {
         let job = Job {
             hub: Arc::clone(&self),
@@ -489,6 +588,7 @@ impl DownloadHub {
             flow: self.flows.flow(id),
             req,
             rx,
+            live,
             landed: None,
         };
         let user = job.req.user.clone();
@@ -669,6 +769,7 @@ struct Job {
     flow: Arc<Flow>,
     req: DownloadRequest,
     rx: mpsc::UnboundedReceiver<DlSignal>,
+    live: Arc<Live>,
     /// Where the finished file went (differs from `req.dest` when that name was taken).
     landed: Option<PathBuf>,
 }
@@ -679,6 +780,7 @@ fn io_err(e: &std::io::Error) -> DownloadError {
 
 impl Job {
     fn emit(&self, ev: DownloadEvent) {
+        self.live.update(&ev);
         self.hub
             .events
             .download(self.id, &self.req.user, &self.req.path, ev);
@@ -1315,4 +1417,32 @@ async fn write<W: AsyncWrite + Unpin>(
     .await
     .map_err(|_| io_timeout("write", progress.0, progress.1))?
     .map_err(|e| interrupted(progress.0, progress.1, &e))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn the_listing_follows_the_events() {
+        let live = Live::new(PeerId::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)));
+        let now = || *live.now.lock().unwrap();
+        assert_eq!(now(), (DownloadState::Requested, 0));
+        live.update(&DownloadEvent::Queued { position: 3 });
+        assert_eq!(now(), (DownloadState::Queued { position: 3 }, 0));
+        live.update(&DownloadEvent::Connecting);
+        assert_eq!(now(), (DownloadState::Connecting, 0));
+        live.update(&DownloadEvent::Started {
+            offset: 4096,
+            total: 10_000,
+        });
+        assert_eq!(now(), (DownloadState::Receiving, 4096));
+        live.update(&DownloadEvent::Progress {
+            received: 9000,
+            total: 10_000,
+        });
+        assert_eq!(now(), (DownloadState::Receiving, 9000));
+    }
 }

@@ -335,6 +335,48 @@ async fn upload_requests_are_refused_or_limited() {
     assert_eq!(srv.recv().await, ClientMsg::UploadAccept(np("carol", &a)));
 }
 
+#[tokio::test]
+async fn upload_limits_change_while_the_client_runs() {
+    let shares = Shares::new(&[
+        ("a.mp3", &content(1000, b"a")),
+        ("b.mp3", &content(2000, b"b")),
+    ])
+    .await;
+    let mut cfg = NapClientConfig::new("bob")
+        .password("x")
+        .listen(lo())
+        .share(shares.index.clone());
+    cfg.max_uploads_per_user = 1;
+    let (client, _events, mut srv, _) = connect(cfg).await;
+    for _ in 0..2 {
+        assert!(matches!(srv.recv().await, ClientMsg::ShareAdd(_)));
+    }
+    let data = client.data_server();
+    assert_eq!((data.max_uploads(), data.max_uploads_per_user()), (4, 1));
+
+    let a = Shares::wire("a.mp3");
+    let b = Shares::wire("b.mp3");
+    srv.send(up("alice", &a)).await;
+    assert_eq!(srv.recv().await, ClientMsg::UploadAccept(np("alice", &a)));
+    srv.send(up("alice", &b)).await;
+    assert!(matches!(
+        srv.recv().await,
+        ClientMsg::LimitReached { limit: 1, .. }
+    ));
+
+    // A higher per-user limit admits the second one; the first keeps its reservation.
+    data.set_max_uploads_per_user(2);
+    assert_eq!(data.max_uploads_per_user(), 2);
+    srv.send(up("alice", &b)).await;
+    assert_eq!(srv.recv().await, ClientMsg::UploadAccept(np("alice", &b)));
+
+    // Fewer slots than are in use: nothing is cut, the next request finds no slot.
+    data.set_max_uploads(1);
+    assert_eq!(data.uploads().len(), 2);
+    srv.send(up("carol", &a)).await;
+    assert_eq!(srv.recv().await, ClientMsg::AcceptFailed(np("carol", &a)));
+}
+
 async fn raw_connect(port: u16) -> TcpStream {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await

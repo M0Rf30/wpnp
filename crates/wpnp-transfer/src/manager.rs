@@ -34,10 +34,10 @@ use wpnp_proto::types::{QueueStatus, RawString, UserName};
 use wpnp_share::share::{ScanDiff, ShareFile, ShareIndex};
 use wpnp_share::stream::{Duplex, LineError, read_line};
 
-use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadRequest};
+use crate::download::{DownloadConfig, DownloadHandle, DownloadHub, DownloadInfo, DownloadRequest};
 use crate::error::Result;
 use crate::event::{Direction, EventSink, ScanSummary, TransferEvent, TransferEvents};
-use crate::upload::{UploadConfig, UploadHub, UploadInfo, UploadPolicy};
+use crate::upload::{UploadConfig, UploadHub, UploadInfo, UploadLimits, UploadPolicy};
 
 /// How long the event pump waits for room in the queue of the consumer for the last event.
 const LAST_EVENT_WAIT: Duration = Duration::from_secs(10);
@@ -543,6 +543,41 @@ impl TransferManager {
     #[must_use]
     pub fn uploads(&self) -> Vec<UploadInfo> {
         self.inner.uploads.infos()
+    }
+
+    /// The running downloads with their progress, by id. Paused downloads are not listed (they
+    /// have no connection; [`resume_download`](Self::resume_download) takes their id).
+    #[must_use]
+    pub fn downloads(&self) -> Vec<DownloadInfo> {
+        self.inner.downloads.infos()
+    }
+
+    /// The upload limits in force: those of [`UploadConfig`] or what the setters below made of
+    /// them.
+    #[must_use]
+    pub fn upload_limits(&self) -> UploadLimits {
+        self.inner.uploads.limits()
+    }
+
+    /// Change the number of simultaneous uploads ([`UploadConfig::slots`]; it is also the count
+    /// in the queue status text, which is sent again). Uploads that are running or hold a
+    /// reserved slot are never cut: a lower number only stops new ones from starting until
+    /// enough have ended. A higher number starts queued requests at once.
+    pub fn set_upload_slots(&self, slots: usize) {
+        self.inner.uploads.update_limits(|l| l.slots = slots);
+    }
+
+    /// Change the uploads one remote user may have at once ([`UploadConfig::per_user_max`]),
+    /// with the semantics of [`set_upload_slots`](Self::set_upload_slots).
+    pub fn set_upload_per_user_max(&self, max: usize) {
+        self.inner.uploads.update_limits(|l| l.per_user_max = max);
+    }
+
+    /// Change the number of requests that may wait in the queue ([`UploadConfig::max_queue`]).
+    /// Requests already queued stay, even above the new size; only new ones are refused as busy
+    /// until the queue is below it.
+    pub fn set_upload_queue_max(&self, max: usize) {
+        self.inner.uploads.update_limits(|l| l.max_queue = max);
     }
 
     /// Hold (`true`) or release the upload queue. While held no upload starts: new requests wait

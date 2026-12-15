@@ -1,6 +1,6 @@
 //! State shared by the client handle, the session task and the transfer tasks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -50,6 +50,10 @@ pub(crate) struct Data {
     /// The data port announced at login (0 = firewalled).
     pub port: u16,
     pub transfers: Arc<Transfers>,
+    /// [`NapClientConfig::max_uploads`], changeable at run time.
+    pub max_uploads: AtomicUsize,
+    /// [`NapClientConfig::max_uploads_per_user`], changeable at run time.
+    pub max_uploads_per_user: AtomicU32,
     /// Cancelled when the data side shuts down: stops the listener and every transfer.
     pub token: CancellationToken,
     pub next_id: AtomicU64,
@@ -62,12 +66,15 @@ pub(crate) struct Data {
 impl Data {
     pub fn new(cfg: NapClientConfig, port: u16) -> Self {
         let max_pushes = cfg.max_data_connections.max(1);
+        let (max_uploads, max_per_user) = (cfg.max_uploads, cfg.max_uploads_per_user);
         let transfers = Arc::new(Transfers::new(cfg.max_upload_rate, cfg.max_download_rate));
         Self {
             nick: cfg.nick.clone(),
             cfg,
             port,
             transfers,
+            max_uploads: AtomicUsize::new(max_uploads),
+            max_uploads_per_user: AtomicU32::new(max_per_user),
             token: CancellationToken::new(),
             next_id: AtomicU64::new(1),
             push_slots: Arc::new(tokio::sync::Semaphore::new(max_pushes)),

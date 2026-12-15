@@ -2,6 +2,7 @@
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tokio::net::TcpListener;
 
@@ -150,6 +151,35 @@ impl DataServer {
     #[must_use]
     pub fn download_limit(&self) -> Option<u64> {
         self.inner.data.transfers.download_limit.rate()
+    }
+
+    /// Change how many uploads may run or wait at the same time
+    /// ([`NapClientConfig::max_uploads`]). Uploads that hold a slot are never cut: a lower number
+    /// only makes later requests answer "no free upload slot" until enough slots are free.
+    pub fn set_max_uploads(&self, max: usize) {
+        self.inner.data.max_uploads.store(max, Ordering::Relaxed);
+    }
+
+    /// The number of upload slots in force.
+    #[must_use]
+    pub fn max_uploads(&self) -> usize {
+        self.inner.data.max_uploads.load(Ordering::Relaxed)
+    }
+
+    /// Change how many uploads one downloader may have
+    /// ([`NapClientConfig::max_uploads_per_user`]); more are answered `619`. Like
+    /// [`set_max_uploads`](Self::set_max_uploads), it only affects requests that come later.
+    pub fn set_max_uploads_per_user(&self, max: u32) {
+        self.inner
+            .data
+            .max_uploads_per_user
+            .store(max, Ordering::Relaxed);
+    }
+
+    /// The per-downloader upload limit in force.
+    #[must_use]
+    pub fn max_uploads_per_user(&self) -> u32 {
+        self.inner.data.max_uploads_per_user.load(Ordering::Relaxed)
     }
 
     /// Stop the listener and cancel every running transfer.

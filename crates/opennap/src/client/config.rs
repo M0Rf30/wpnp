@@ -107,9 +107,11 @@ pub struct NapClientConfig {
     pub data_idle_timeout: Duration,
     /// How long an accepted upload (`608`) waits for the downloader to arrive.
     pub reservation_timeout: Duration,
-    /// Uploads running or waiting at the same time.
+    /// Uploads running or waiting at the same time. Changed at run time with
+    /// [`DataServer::set_max_uploads`](super::DataServer::set_max_uploads).
     pub max_uploads: usize,
-    /// Uploads per downloader; more are answered `619` (07 §9.1).
+    /// Uploads per downloader; more are answered `619` (07 §9.1). Changed at run time with
+    /// [`DataServer::set_max_uploads_per_user`](super::DataServer::set_max_uploads_per_user).
     pub max_uploads_per_user: u32,
     /// Most entries one browse collects.
     pub max_browse_entries: usize,

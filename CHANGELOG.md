@@ -20,6 +20,13 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   `TransferManager::handle_incoming_from`. A primary that answers from an address other than
   the one asked needs `check_origin = false`; an uploader that pushes from an address that is
   neither the one the primary named nor the primary's own needs `check_push_origin = false`.
+- `wpnp-transfer`: `TransferManager::set_upload_slots`, `set_upload_per_user_max`,
+  `set_upload_queue_max` and `upload_limits` (`UploadLimits`) change the upload limits at run
+  time; running and reserved uploads and queued requests are never cut, only new admissions
+  change. `TransferManager::downloads` lists the running downloads (`DownloadInfo`,
+  `DownloadState`) with their received and total bytes.
+- `opennap`: `DataServer::set_max_uploads` and `set_max_uploads_per_user` (with getters) change
+  the upload limits of a running client for later requests.
 
 ### Fixed
 

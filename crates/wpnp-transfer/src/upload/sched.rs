@@ -17,7 +17,7 @@ use wpnp_proto::transfer::{
 use wpnp_proto::types::{PeerId, RawString, UserName};
 use wpnp_share::share::ShareFile;
 
-use super::{UploadConfig, UploadInfo, UploadState};
+use super::{UploadConfig, UploadInfo, UploadLimits, UploadState};
 use crate::event::UploadEvent;
 
 /// A request for a file that is already sending replaces the sending record only when that one
@@ -101,6 +101,26 @@ impl Scheduler {
 
     pub(crate) fn held(&self) -> bool {
         self.held
+    }
+
+    pub(crate) fn limits(&self) -> UploadLimits {
+        UploadLimits {
+            slots: self.cfg.slots,
+            per_user_max: self.cfg.per_user_max,
+            max_queue: self.cfg.max_queue,
+        }
+    }
+
+    /// Change the limits. Only admissions are affected: a record that runs, or holds a reserved
+    /// slot, or waits in the queue stays, even when the new limit is below what is in use (the
+    /// excess drains as uploads end). More room promotes the queue.
+    pub(crate) fn set_limits(&mut self, limits: UploadLimits, now: Instant, out: &mut Vec<Out>) {
+        self.cfg.slots = limits.slots;
+        self.cfg.per_user_max = limits.per_user_max;
+        self.cfg.max_queue = limits.max_queue;
+        if !self.held {
+            self.promote(now, out);
+        }
     }
 
     /// Hold or release the queue. Releasing promotes whatever can start.
@@ -639,5 +659,138 @@ mod tests {
         s.tick(t0 + Duration::from_secs(1), &mut out);
         assert!(has_ready(&out));
         assert_eq!(s.infos()[0].state, UploadState::Ready);
+    }
+
+    /// A request of `who` (a user on its own node) for `path`, queueing when busy.
+    fn req_of(who: u8, path: &str) -> UploadRequest {
+        UploadRequest {
+            node: PeerId::new(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, who), 7777)),
+            user: UserName(raw(&format!("user{who}_2"))),
+            path: raw(path),
+            line_type: LineType::Dsl,
+            queue: true,
+        }
+    }
+
+    fn sched(slots: usize, per_user_max: usize, max_queue: usize) -> Scheduler {
+        Scheduler::new(UploadConfig {
+            slots,
+            per_user_max,
+            max_queue,
+            // The test file is small; it must not get the extra slots of small files.
+            small_file_limit: 0,
+            ..UploadConfig::default()
+        })
+    }
+
+    fn ask(s: &mut Scheduler, t0: Instant, who: u8, path: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        s.request(t0, &req_of(who, path), Some(file()), false, &mut out);
+        out
+    }
+
+    fn states(s: &Scheduler) -> Vec<UploadState> {
+        s.infos().iter().map(|i| i.state).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn more_slots_start_the_queue_at_once() {
+        let t0 = Instant::now();
+        let mut s = sched(1, 2, 10);
+        ask(&mut s, t0, 1, "S\\a");
+        ask(&mut s, t0, 2, "S\\b");
+        ask(&mut s, t0, 3, "S\\c");
+        assert_eq!(
+            states(&s),
+            [
+                UploadState::Ready,
+                UploadState::Queued { position: 1 },
+                UploadState::Queued { position: 2 }
+            ]
+        );
+        let mut limits = s.limits();
+        limits.slots = 2;
+        let mut out = Vec::new();
+        s.set_limits(limits, t0, &mut out);
+        assert!(has_ready(&out));
+        assert_eq!(
+            states(&s),
+            [
+                UploadState::Ready,
+                UploadState::Ready,
+                UploadState::Queued { position: 1 }
+            ]
+        );
+        assert_eq!(s.slots(), (0, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fewer_slots_cut_nothing_and_only_hold_back_new_uploads() {
+        let t0 = Instant::now();
+        let mut s = sched(2, 2, 10);
+        ask(&mut s, t0, 1, "S\\a");
+        ask(&mut s, t0, 2, "S\\b");
+        let ids: Vec<u64> = s.infos().iter().map(|i| i.id).collect();
+        let mut limits = s.limits();
+        limits.slots = 1;
+        let mut out = Vec::new();
+        s.set_limits(limits, t0, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(states(&s), [UploadState::Ready, UploadState::Ready]);
+        assert_eq!(s.slots(), (0, 1));
+
+        // A newcomer waits, and does not start while two are still using one slot.
+        ask(&mut s, t0, 3, "S\\c");
+        out.clear();
+        s.release(ids[0], t0, &mut out);
+        assert!(!has_ready(&out));
+        assert_eq!(states(&s)[1], UploadState::Queued { position: 1 });
+        s.release(ids[1], t0, &mut out);
+        assert!(has_ready(&out));
+        assert_eq!(states(&s), [UploadState::Ready]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_higher_per_user_limit_starts_that_users_waiting_request() {
+        let t0 = Instant::now();
+        let mut s = sched(4, 1, 10);
+        ask(&mut s, t0, 1, "S\\a");
+        ask(&mut s, t0, 1, "S\\b");
+        assert_eq!(
+            states(&s),
+            [UploadState::Ready, UploadState::Queued { position: 1 }]
+        );
+        let mut limits = s.limits();
+        limits.per_user_max = 2;
+        let mut out = Vec::new();
+        s.set_limits(limits, t0, &mut out);
+        assert_eq!(states(&s), [UploadState::Ready, UploadState::Ready]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_smaller_queue_keeps_its_entries_and_refuses_new_ones() {
+        let t0 = Instant::now();
+        let mut s = sched(1, 2, 3);
+        for who in 1..=3 {
+            ask(&mut s, t0, who, "S\\a");
+        }
+        assert_eq!(s.queue_size(), 2);
+        let mut limits = s.limits();
+        limits.max_queue = 1;
+        let mut out = Vec::new();
+        s.set_limits(limits, t0, &mut out);
+        assert_eq!(s.queue_size(), 2, "queued entries stay");
+        let out = ask(&mut s, t0, 4, "S\\a");
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::Msg(ToPrimary::UploadRefused(_)))),
+            "{out:?}"
+        );
+        assert_eq!(s.queue_size(), 2);
+
+        limits.max_queue = 10;
+        s.set_limits(limits, t0, &mut Vec::new());
+        ask(&mut s, t0, 4, "S\\a");
+        assert_eq!(s.queue_size(), 3);
     }
 }

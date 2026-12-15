@@ -469,8 +469,8 @@ pub(crate) fn answer_upload_request(sh: &Data, req: &NickPath) {
             &req.path,
             Arc::clone(file),
             sh.cfg.reservation_timeout,
-            sh.cfg.max_uploads,
-            sh.cfg.max_uploads_per_user,
+            sh.max_uploads.load(Ordering::Relaxed),
+            sh.max_uploads_per_user.load(Ordering::Relaxed),
         ),
     };
     match verdict {
