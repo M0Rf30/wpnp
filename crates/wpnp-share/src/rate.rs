@@ -132,8 +132,8 @@ impl Flow {
         }
     }
 
-    /// Change this transfer's own limit; `None` removes it.
-    /// Limit transfer `id` alone to `rate` bytes per second (`None`: only the global limit).
+    /// Limit this transfer alone to `rate` bytes per second; `None` removes its own limit and
+    /// leaves only the global one.
     pub fn set_rate(&self, rate: Option<u64>) {
         self.own.set(rate);
     }
@@ -144,9 +144,8 @@ impl Flow {
         self.own.rate()
     }
 
-    /// Bytes counted so far.
+    /// Bytes counted so far for this transfer.
     #[must_use]
-    /// Bytes counted so far for transfer `id`.
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }

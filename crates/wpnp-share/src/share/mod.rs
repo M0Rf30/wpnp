@@ -97,7 +97,8 @@ impl ShareConfig {
     }
 }
 
-/// A shared file. Build one with [`ShareFile::new`]; fields may be added.
+/// A shared file. Build one with [`ShareFile::new`] or [`ShareFile::try_new`]; fields may be
+/// added.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShareFile {
@@ -136,6 +137,29 @@ impl ShareFile {
         }
     }
 
+    /// Like [`ShareFile::new`], but refuses a file the protocol cannot list: `size` is the
+    /// 32-bit size of every wire message, and files of [`MAX_FILE_SIZE`] bytes or more are not
+    /// shared (05-transfer §7.2). The error is [`SkipReason::TooLarge`].
+    pub fn try_new(
+        path: RawString,
+        real: PathBuf,
+        root: PathBuf,
+        size: u64,
+        hash: FileHash,
+        media: MediaInfo,
+    ) -> std::result::Result<Self, SkipReason> {
+        if size >= MAX_FILE_SIZE {
+            return Err(SkipReason::TooLarge);
+        }
+        Ok(Self::new(path, real, root, size, hash, media))
+    }
+
+    /// The size as the wire messages carry it: a size that does not fit saturates at
+    /// `u32::MAX` rather than wrapping to a small number. [`Snapshot`] holds no such file.
+    fn wire_size(&self) -> u32 {
+        u32::try_from(self.size).unwrap_or(u32::MAX)
+    }
+
     /// The `0x0FA1` entry for this file.
     #[must_use]
     pub fn index_entry(&self) -> IndexAddFile {
@@ -143,7 +167,7 @@ impl ShareFile {
             path: self.path.clone(),
             info: FileInfo {
                 hash: self.hash,
-                size: self.size as u32,
+                size: self.wire_size(),
                 media: self.media,
             },
         }
@@ -156,7 +180,7 @@ impl ShareFile {
         SharedFile {
             path: self.path.clone(),
             hash: self.hash,
-            size: self.size as u32,
+            size: self.wire_size(),
             media: (self.media != MediaInfo::NONE).then_some(self.media),
         }
     }
@@ -183,7 +207,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Build from a list of files. Later duplicates of a virtual path are dropped.
+    /// Build from a list of files. Later duplicates of a virtual path are dropped, and so are
+    /// files of [`MAX_FILE_SIZE`] bytes or more (see [`ShareFile::try_new`]): their size does
+    /// not fit the protocol, and a wrapped size would announce a different file.
     #[must_use]
     pub fn from_files(files: impl IntoIterator<Item = ShareFile>) -> Self {
         Self::from_arcs(files.into_iter().map(Arc::new))
@@ -192,7 +218,7 @@ impl Snapshot {
     fn from_arcs(files: impl IntoIterator<Item = Arc<ShareFile>>) -> Self {
         let mut s = Self::default();
         for f in files {
-            if s.by_path.contains_key(f.path.as_bytes()) {
+            if f.size >= MAX_FILE_SIZE || s.by_path.contains_key(f.path.as_bytes()) {
                 continue;
             }
             let i = s.files.len();

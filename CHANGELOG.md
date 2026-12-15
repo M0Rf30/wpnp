@@ -13,12 +13,16 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   are public. `wpnp_share::names` uses the same table (its functions are unchanged).
 - `wpnp-chat`: `PasswordCheck::with_hash`, `hash` and `hashes`: with a hash hook `/mklogin` stores
   the digest of the typed password instead of the clear text.
+- `wpnp-share`: `ShareFile::try_new` refuses a size of 2 GiB or more (`SkipReason::TooLarge`).
 
 ### Fixed
 
 - `wpnp-chat`: `/login` runs the (slow) password check outside the channel's lock, once per
   attempt instead of once per account; attempts are counted before the check, so parallel
   attempts cannot exceed `login_attempts`. A doc comment named a type that does not exist.
+- `wpnp-share`: `Snapshot::from_files` leaves out files of 2 GiB or more, and `ShareFile`'s wire
+  size saturates instead of wrapping modulo 2^32.
+- Docs: how `SecondaryConfig::name` is shaped at login; duplicated doc lines on the rate limiter.
 
 ## [0.2.1] - 2026-12-15
 

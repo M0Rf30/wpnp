@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use wpnp_proto::search::MediaCode;
-use wpnp_proto::types::{FileHash, MediaInfo};
+use wpnp_proto::types::{FileHash, MediaInfo, RawString};
 use wpnp_share::share::{
     ShareConfig, ShareFile, ShareIndex, ShareQuery, ShareRoot, SkipReason, Snapshot, eligible,
 };
@@ -344,4 +344,42 @@ async fn cancel_scan_without_a_scan_does_nothing() {
     let idx = ShareIndex::new(config(&d, None)).unwrap();
     idx.cancel_scan();
     assert_eq!(idx.rescan().await.unwrap().added.len(), 1);
+}
+
+fn huge(size: u64) -> (RawString, PathBuf, PathBuf, u64, FileHash, MediaInfo) {
+    (
+        raw("Share\\huge.bin"),
+        PathBuf::from("/nonexistent"),
+        PathBuf::from("/nonexistent"),
+        size,
+        FileHash {
+            digest: [7; 16],
+            size: 5,
+        },
+        MediaInfo::NONE,
+    )
+}
+
+fn try_new(size: u64) -> Result<ShareFile, SkipReason> {
+    let (path, real, root, size, hash, media) = huge(size);
+    ShareFile::try_new(path, real, root, size, hash, media)
+}
+
+#[test]
+fn a_file_that_does_not_fit_the_wire_size_is_refused_not_wrapped() {
+    // 4 GiB + 5 would wrap to 5 bytes in a 32-bit size field.
+    assert!(matches!(try_new((1 << 32) + 5), Err(SkipReason::TooLarge)));
+    assert!(try_new(1 << 31).is_err());
+    let ok = try_new((1 << 31) - 1).unwrap();
+    assert_eq!(ok.index_entry().info.size, (1 << 31) - 1);
+
+    // `new` takes anything; the snapshot leaves out what cannot be listed, and a file that got
+    // past it is never listed with a wrapped size.
+    let (path, real, root, size, hash, media) = huge((1 << 32) + 5);
+    let big = ShareFile::new(path, real, root, size, hash, media);
+    assert_eq!(big.index_entry().info.size, u32::MAX);
+    assert_eq!(big.shared_file().size, u32::MAX);
+    let snap = Snapshot::from_files([big, file("Share\\small.bin", 0)]);
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap.index_entries().len(), 1);
 }

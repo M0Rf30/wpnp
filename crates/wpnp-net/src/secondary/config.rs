@@ -15,8 +15,13 @@ pub type ShareEntry = IndexAddFile;
 #[non_exhaustive]
 pub struct SecondaryConfig {
     /// Base user name sent in `0x03E9` (03-secondary §4). The primary appends `_<client ID>`.
-    /// A name that is shorter than 5 bytes or does not end in three digits gets random digits
-    /// appended by the client (not the primary), so that the assigned name is known.
+    ///
+    /// The client shapes the name first, so that the assigned name is known: it keeps at most
+    /// the first 40 bytes; a name that is shorter than 5 bytes or does not end in three digits
+    /// is cut to at most 37 bytes, padded with `x` to at least 2 bytes and given three random
+    /// digits (105–956). `"bob"` becomes `"bobNNN"`, a 40-byte name without digits loses its last
+    /// three bytes, and `"alice123"` is sent as it is. Read the result from
+    /// [`SecondarySessionInfo::base_name`](super::SecondarySessionInfo) and `user_name`.
     pub name: RawString,
     /// Connection speed announced at login.
     pub line_type: LineType,
