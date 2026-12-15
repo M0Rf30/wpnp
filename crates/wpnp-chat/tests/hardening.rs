@@ -3,6 +3,8 @@
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{join, raw, start_host, system, text, until, user};
@@ -10,7 +12,7 @@ use tokio::io::duplex;
 use tokio::net::TcpListener;
 use wpnp_chat::{
     ChatAccount, ChatClient, ChatClientConfig, ChatEvent, Error, Host, HostConfig, HostEvent,
-    RejectReason,
+    PasswordCheck, RejectReason,
 };
 
 const ALICE: &str = "alice123_10001";
@@ -479,4 +481,143 @@ async fn the_host_reports_accepted_before_joined() {
         });
     }
     assert_eq!(kinds, ["accepted", "joined"]);
+}
+
+/// A check for digests that are the password reversed, counting its calls.
+fn reversing_check(calls: Arc<AtomicUsize>) -> PasswordCheck {
+    PasswordCheck::with_hash(
+        move |stored, typed| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            stored.iter().rev().eq(typed)
+        },
+        |typed| (typed != b"unhashable").then(|| typed.iter().rev().copied().collect()),
+    )
+}
+
+#[tokio::test]
+async fn mklogin_stores_what_the_hash_hook_makes_and_never_the_clear_password() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let check = reversing_check(calls);
+    assert_eq!(check.hash(b"abc"), Some(raw("cba")));
+    assert_eq!(PasswordCheck::new(|_, _| true).hash(b"abc"), None);
+    let (host, _hev, channel) = start_host("Lobby", |c| c.password_check = Some(check)).await;
+    let (alice, mut aev) = join(&channel, ALICE).await;
+    let (bob, mut bev) = join(&channel, BOB).await;
+    assert!(host.set_level(ALICE.as_bytes(), 225));
+
+    command(&alice, &mut aev, "/mklogin guest hunter2 70", "created").await;
+    assert_eq!(host.accounts(), [account("guest", "2retnuh", 70)]);
+    // The hook declines: nothing is created.
+    command(
+        &alice,
+        &mut aev,
+        "/mklogin bad unhashable 70",
+        "cannot be used",
+    )
+    .await;
+    assert_eq!(host.accounts().len(), 1);
+
+    command(&bob, &mut bev, "/login guest hunter2", "Login OK!").await;
+    assert_eq!(
+        host.users()
+            .iter()
+            .find(|u| u.entry.name.to_string() == BOB)
+            .unwrap()
+            .level,
+        70
+    );
+}
+
+fn account(name: &str, password: &str, level: u8) -> ChatAccount {
+    ChatAccount::new(raw(name), raw(password), level)
+}
+
+#[tokio::test]
+async fn login_makes_one_check_per_attempt_and_a_stand_in_never_grants() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let check = reversing_check(calls.clone());
+    let (host, _hev, channel) = start_host("Lobby", |c| {
+        c.password_check = Some(check);
+        c.login_attempts = 10;
+    })
+    .await;
+    host.set_account(account("root", "terces", 150)).unwrap();
+    host.set_account(account("guest", "tseug", 70)).unwrap();
+    host.set_account(account("ops", "spo", 100)).unwrap();
+    let (alice, mut aev) = join(&channel, ALICE).await;
+
+    // Unknown name with the right password of another account: the stand-in matches, yet no.
+    command(&alice, &mut aev, "/login nobody secret", "Invalid login.").await;
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    // Known name, wrong password.
+    command(&alice, &mut aev, "/login root nope", "Invalid login.").await;
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    command(&alice, &mut aev, "/login root secret", "Login OK!").await;
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(host.users()[0].level, 150);
+}
+
+#[tokio::test]
+async fn a_slow_login_check_does_not_hold_up_the_channel() {
+    // The check waits until bob's command has been answered; with the channel locked during
+    // the check, that never happens and the check gives up (a failed login).
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let check = PasswordCheck::new(move |stored, typed| {
+        let opened = gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        opened && stored == typed
+    });
+    let (host, _hev, channel) = start_host("Lobby", |c| c.password_check = Some(check)).await;
+    host.set_account(account("root", "s3cret", 150)).unwrap();
+    let (alice, mut aev) = join(&channel, ALICE).await;
+    let (bob, mut bev) = join(&channel, BOB).await;
+
+    alice.send_text("/login root s3cret").unwrap();
+    command(&bob, &mut bev, "/level", "Your access level").await;
+    release.send(()).unwrap();
+    assert_eq!(until(&mut aev, system).await, "Login OK!");
+    assert_eq!(host.users()[0].level, 150);
+}
+
+#[tokio::test]
+async fn parallel_logins_from_one_address_cannot_exceed_the_attempt_limit() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let check = PasswordCheck::new(move |_, _| {
+        c.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        false
+    });
+    let (host, _hev, channel) = start_host("Lobby", |c| {
+        c.password_check = Some(check);
+        c.login_attempts = 2;
+    })
+    .await;
+    host.set_account(account("root", "s3cret", 150)).unwrap();
+    let mut users = Vec::new();
+    for name in [ALICE, BOB, "carol123_10003"] {
+        users.push(join(&channel, name).await);
+    }
+    // All share 127.0.0.1 and type at once: two checks run, the third attempt is refused.
+    for (who, _) in &users {
+        who.send_text("/login root wrong").unwrap();
+    }
+    let mut replies = Vec::new();
+    for (_, events) in &mut users {
+        replies.push(until(events, system).await);
+    }
+    replies.sort();
+    assert_eq!(
+        replies,
+        [
+            "Invalid login.",
+            "Invalid login.",
+            "Too many failed logins, try again later."
+        ]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

@@ -11,6 +11,14 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
 - `wpnp-proto`: `RawString::from_text` and `types::encode_cp1252_lossy` encode text as Windows-1252
   with `?` for characters the code page lacks; `types::encode_cp1252` and `types::decode_cp1252`
   are public. `wpnp_share::names` uses the same table (its functions are unchanged).
+- `wpnp-chat`: `PasswordCheck::with_hash`, `hash` and `hashes`: with a hash hook `/mklogin` stores
+  the digest of the typed password instead of the clear text.
+
+### Fixed
+
+- `wpnp-chat`: `/login` runs the (slow) password check outside the channel's lock, once per
+  attempt instead of once per account; attempts are counted before the check, so parallel
+  attempts cannot exceed `login_attempts`. A doc comment named a type that does not exist.
 
 ## [0.2.1] - 2026-12-15
 
