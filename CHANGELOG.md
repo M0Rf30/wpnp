@@ -25,10 +25,12 @@ Each crate is versioned on its own; a release lists the crates it covers. The fo
   size saturates instead of wrapping modulo 2^32.
 - Docs: how `SecondaryConfig::name` is shaped at login; duplicated doc lines on the rate limiter.
 - `wpnp-primary`: the flood guard no longer limits the node's own local user and no longer counts
-  the answers to a request (`UploadRefused`, `UploadQueued`, `UploadReady`); a dropped file or
-  push request is answered with a "server is busy" failure instead of silence. One source address
-  can hold only 32 of the 512 `M` challenges, so it cannot starve the transfer notices of every
-  other node. A search term longer than 64 bytes counts once per 64 bytes in the scan budget.
+  the answers to a request (`UploadRefused`, `UploadQueued`, `UploadReady`); those answers are
+  relayed only for a file request that was delivered to that secondary and only to the node that
+  asked, so a secondary cannot use them to make the node send datagrams to arbitrary hosts. A
+  dropped file or push request is answered with a "server is busy" failure instead of silence.
+  One source address can hold only 32 unfinished `M` challenges of the 512, so it cannot starve
+  the transfer notices of every other node. A search term longer than 64 bytes counts once per 64 bytes in the scan budget.
 
 ## [0.2.1] - 2026-12-15
 

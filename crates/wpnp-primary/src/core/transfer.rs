@@ -18,7 +18,7 @@ use super::txn::BUSY;
 use super::{Core, SessionId};
 use crate::events::NodeMetrics;
 
-/// Challenges (`m_in` records) one source address may hold; the table as a whole holds
+/// Unfinished challenges (`m_in` records) one source address may hold; the table as a whole holds
 /// [`MAX_CHALLENGES`].
 const MAX_CHALLENGES_PER_IP: usize = 32;
 
@@ -211,10 +211,21 @@ impl Core {
             Body::QueuePosition(b) => (&b.dst, FromPrimary::QueuePosition(b.deliver(source))),
             _ => return false,
         };
-        match self.lookup_user(dst.0.as_bytes()) {
-            Some(sid) => self.send_to_secondary(sid, &msg),
-            None => false,
+        let Some(sid) = self.lookup_user(dst.0.as_bytes()) else {
+            return false;
+        };
+        let owed = match &msg {
+            FromPrimary::UploadRequest(r) => Some((r.node.clone(), r.user.clone(), r.path.clone())),
+            _ => None,
+        };
+        let sent = self.send_to_secondary(sid, &msg);
+        if sent
+            && let Some((node, user, path)) = owed
+            && let Some(s) = self.sessions.get_mut(&sid)
+        {
+            s.owed.delivered(node, user, path, Instant::now());
         }
+        sent
     }
 
     pub(super) fn on_transfer_packet(&mut self, from: SocketAddrV4, p: Packet, now: Instant) {
@@ -229,8 +240,14 @@ impl Core {
                     e.tok_b
                 } else {
                     // The offer proves nothing about its source yet: one address gets a share
-                    // of the table, so it cannot starve the challenges of the others.
-                    let from_ip = self.m_in.keys().filter(|k| k.0.ip() == from.ip()).count();
+                    // of the table, so it cannot starve the challenges of the others. Only
+                    // exchanges that are not finished count, so a busy peer or NAT that has
+                    // just delivered a burst is not locked out.
+                    let from_ip = self
+                        .m_in
+                        .iter()
+                        .filter(|(k, e)| !e.done && k.0.ip() == from.ip())
+                        .count();
                     if from_ip >= MAX_CHALLENGES_PER_IP || self.m_in.len() >= MAX_CHALLENGES {
                         return;
                     }

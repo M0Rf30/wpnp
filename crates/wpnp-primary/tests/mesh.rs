@@ -25,7 +25,7 @@ use wpnp_proto::chat::id::LIST_REQUEST;
 use wpnp_proto::chat::{Announce, ListEntry};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::session::{FromPrimary, ToPrimary};
-use wpnp_proto::transfer::relay::Packet;
+use wpnp_proto::transfer::relay::{Body, FailureBody, Packet};
 use wpnp_proto::transfer::signal::{REQUEST_TIMED_OUT, RequestFile, UploadQueued};
 use wpnp_proto::types::{FileHash, FileInfo, MediaInfo, PeerId, RawString};
 use wpnp_proto::udp::tx::{Family, PmRequest, PmStatusReply, Step};
@@ -406,31 +406,93 @@ async fn a_flooding_secondary_is_told_the_node_is_busy_but_the_local_user_is_not
     b.shutdown().await;
 }
 
+fn queued(to: &UserRef, i: usize, position: u32) -> Frame {
+    ToPrimary::UploadQueued(UploadQueued {
+        node: to.peer.clone(),
+        user: to.user.clone(),
+        path: RawString::new(format!("x\\song{i}.mp3")).unwrap(),
+        position,
+    })
+    .to_frame()
+    .unwrap()
+}
+
 #[tokio::test]
-async fn the_answers_to_requests_are_not_counted_by_the_flood_guard() {
+async fn answers_are_relayed_for_delivered_requests_and_not_counted_by_the_flood_guard() {
+    let (a, b) = mesh().await;
+    let (sb, mut eb) = login(&b, "bobby123", Vec::new()).await;
+    let (local, mut levents) = a.local_user().await.unwrap();
+    tokio::time::sleep(ms(200)).await;
+    let bob = user_on(&b, &sb);
+
+    // Nine requests reach bob (the local user is not limited); bob answers all nine, more than
+    // the flood guard would let through.
+    for i in 0..9 {
+        local.send_frame(file_request(&bob, i)).unwrap();
+    }
+    let mut asked = Vec::new();
+    while asked.len() < 9 {
+        let r = next_event(&mut eb, |e| match e {
+            SecondaryEvent::Message(FromPrimary::UploadRequest(r)) => Some(r),
+            _ => None,
+        })
+        .await;
+        asked.push(r);
+    }
+    for (i, r) in asked.iter().enumerate() {
+        let q = UploadQueued {
+            node: r.node.clone(),
+            user: r.user.clone(),
+            path: r.path.clone(),
+            position: 1 + i as u32,
+        };
+        sb.send_frame(ToPrimary::UploadQueued(q).to_frame().unwrap())
+            .unwrap();
+    }
+    for _ in 0..9 {
+        next_event(&mut levents, |e| match e {
+            SecondaryEvent::Message(FromPrimary::QueuePosition(p)) => Some(p),
+            _ => None,
+        })
+        .await;
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_answer_nobody_asked_for_is_not_relayed() {
     let (a, b) = mesh().await;
     let (sb, _eb) = login(&b, "bobby123", Vec::new()).await;
     let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
     tokio::time::sleep(ms(200)).await;
     let alice = user_on(&a, &sa);
 
-    for i in 0..9_u32 {
-        let queued = UploadQueued {
-            node: alice.peer.clone(),
-            user: alice.user.clone(),
-            path: RawString::new(format!("x\\song{i}.mp3")).unwrap(),
-            position: 1 + i,
-        };
-        sb.send_frame(ToPrimary::UploadQueued(queued).to_frame().unwrap())
-            .unwrap();
+    // Never asked, and a hundred of them.
+    for i in 0..100 {
+        sb.send_frame(queued(&alice, i, 1)).unwrap();
     }
-    for _ in 0..9 {
-        next_event(&mut ea, |e| match e {
-            SecondaryEvent::Message(FromPrimary::QueuePosition(p)) => Some(p),
-            _ => None,
-        })
-        .await;
-    }
+    // One for a delivered request, but addressed to another node.
+    let bob = user_on(&b, &sb);
+    sa.send_frame(file_request(&bob, 0)).unwrap();
+    let stray = ToPrimary::UploadQueued(UploadQueued {
+        node: PeerId::new(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 77), 6257)),
+        user: alice.user.clone(),
+        path: RawString::new("x\\song0.mp3").unwrap(),
+        position: 1,
+    });
+    sb.send_frame(stray.to_frame().unwrap()).unwrap();
+    let got = timeout(ms(800), async {
+        loop {
+            match ea.recv().await {
+                Some(SecondaryEvent::Message(FromPrimary::QueuePosition(p))) => return Some(p),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await;
+    assert!(got.is_err(), "an unsolicited answer was relayed: {got:?}");
     a.shutdown().await;
     b.shutdown().await;
 }
@@ -502,6 +564,41 @@ async fn one_address_cannot_fill_the_table_of_transfer_challenges() {
         timeout(ms(1000), other.recv_from(&mut buf)).await.is_ok(),
         "no challenge for another address"
     );
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn finished_exchanges_do_not_count_against_the_challenge_cap_of_an_address() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let (s, _events) = login(&n, "alice123", Vec::new()).await;
+    let to = n.udp_addr();
+    let busy = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let who = s.info().user_name.clone();
+    // Forty complete exchanges from one address, more than the cap of unfinished ones.
+    for i in 0..40_u32 {
+        let tok_a = udp_token_generate(0x41, [0, i as u8, 0, 0]);
+        let UdpMessage::Transfer(Packet::Challenge { tok_b, .. }) =
+            exchange(&busy, to, &UdpMessage::Transfer(Packet::Offer { tok_a })).await
+        else {
+            panic!("no challenge for exchange {i}");
+        };
+        let body = Body::Failure(FailureBody {
+            src: who.clone(),
+            dst: who.clone(),
+            path: RawString::new("x\\a.mp3").unwrap(),
+            status: RawString::new("File not shared").unwrap(),
+        });
+        let reply = exchange(
+            &busy,
+            to,
+            &UdpMessage::Transfer(Packet::Message { tok_a, tok_b, body }),
+        )
+        .await;
+        assert!(
+            matches!(reply, UdpMessage::Transfer(Packet::Delivered { .. })),
+            "{reply:?}"
+        );
+    }
     n.shutdown().await;
 }
 

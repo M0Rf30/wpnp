@@ -1,7 +1,8 @@
 //! Secondary sessions (03-secondary, 04-primary §8, §9).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
 
 use bytes::Bytes;
 use rand::RngExt;
@@ -11,7 +12,7 @@ use tracing::debug;
 use wpnp_proto::frame::Frame;
 use wpnp_proto::secondary::{AltPrimaries, ClientId, Keepalive, Login};
 use wpnp_proto::session::{FromPrimary as ToSecondary, ToPrimary};
-use wpnp_proto::types::{LineType, QueueStatus, RawString, UserName};
+use wpnp_proto::types::{LineType, PeerId, QueueStatus, RawString, UserName};
 
 use super::txn::Pending;
 use super::{Admission, Core, SessionId};
@@ -47,6 +48,9 @@ pub(crate) struct Session {
     pub(crate) recent: RecentSearches,
     pub(crate) limiter: SearchLimiter,
     pub(crate) flood: FloodGuard,
+    /// Requests for files delivered to this secondary that it may still answer
+    /// (`UploadRefused`, `UploadQueued`, `UploadReady`).
+    pub(crate) owed: Owed,
     /// A bogus queue status was seen: ignore everything from now on (§8.2).
     pub(crate) ignore: bool,
     /// Channel list entries are forwarded until this time (06-chat §10.2).
@@ -54,6 +58,64 @@ pub(crate) struct Session {
     pub(crate) status: QueueStatus,
     /// Browse output waiting for room in the session's send queue (in order).
     pub(crate) backlog: VecDeque<Pending>,
+}
+
+/// How long a delivered file request may be answered: a queued download can wait for hours.
+const OWED_TTL: Duration = Duration::from_hours(6);
+/// Delivered requests remembered per secondary; the oldest is forgotten beyond it.
+const MAX_OWED: usize = 4096;
+
+/// The file requests delivered to a secondary, by (requesting user, path). Its answers are
+/// relayed only for these, to the node that asked, so a secondary cannot make this node send
+/// datagrams to addresses nobody asked it about.
+#[derive(Default)]
+pub(crate) struct Owed(HashMap<(UserName, RawString), (PeerId, Instant)>);
+
+impl Owed {
+    /// Remember a request of `user` at `node` for `path`, delivered at `now`.
+    pub(crate) fn delivered(
+        &mut self,
+        node: PeerId,
+        user: UserName,
+        path: RawString,
+        now: Instant,
+    ) {
+        if self.0.len() >= MAX_OWED && !self.0.contains_key(&(user.clone(), path.clone())) {
+            self.0
+                .retain(|_, (_, t)| now.saturating_duration_since(*t) < OWED_TTL);
+            if self.0.len() >= MAX_OWED
+                && let Some(oldest) = self
+                    .0
+                    .iter()
+                    .min_by_key(|(_, (_, t))| *t)
+                    .map(|(k, _)| k.clone())
+            {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert((user, path), (node, now));
+    }
+
+    /// Whether the secondary may answer the request of `user` at `node` for `path` at `now`;
+    /// `last` ends it (a refusal is the final answer).
+    pub(crate) fn answer(
+        &mut self,
+        node: &PeerId,
+        user: &UserName,
+        path: &RawString,
+        now: Instant,
+        last: bool,
+    ) -> bool {
+        let key = (user.clone(), path.clone());
+        let ok = self
+            .0
+            .get(&key)
+            .is_some_and(|(n, t)| n == node && now.saturating_duration_since(*t) < OWED_TTL);
+        if ok && last {
+            self.0.remove(&key);
+        }
+        ok
+    }
 }
 
 /// What whois tells about a user.
@@ -170,6 +232,7 @@ impl Core {
                 recent: RecentSearches::default(),
                 limiter: SearchLimiter::default(),
                 flood: FloodGuard::default(),
+                owed: Owed::default(),
                 ignore: false,
                 channel_until: None,
                 status: QueueStatus::default(),
@@ -517,11 +580,12 @@ impl Core {
                     self.refuse_busy(id, r.node, r.user, r.path);
                 }
             }
-            // The answers to a request are not counted: the downloader waits for them, and
-            // they are bounded by the requests that were let through.
+            // An answer is relayed only for a request that was delivered to this secondary (and
+            // so only to the node that asked); the downloader waits for it, so it is not counted
+            // by the flood guard.
             m @ (ToPrimary::UploadRefused(_)
             | ToPrimary::UploadQueued(_)
-            | ToPrimary::UploadReady(_)) => self.on_transfer_request(id, m, now),
+            | ToPrimary::UploadReady(_)) => self.on_upload_answer(id, m, now),
             // IDs the primary does not serve, and ones added later, are ignored (03-secondary §3).
             _ => debug!(id, "unhandled secondary message"),
         }
@@ -545,6 +609,25 @@ impl Core {
                 ix.add(Bytes::from(path), file.info, max_files, left);
             }
         });
+    }
+
+    /// Relay the answer of a secondary to a file request, when that request was delivered to it.
+    fn on_upload_answer(&mut self, id: SessionId, m: ToPrimary, now: Instant) {
+        let (node, user, path, last) = match &m {
+            ToPrimary::UploadRefused(r) => (&r.node, &r.user, &r.path, true),
+            ToPrimary::UploadQueued(q) => (&q.node, &q.user, &q.path, false),
+            ToPrimary::UploadReady(r) => (&r.node, &r.user, &r.path, false),
+            _ => return,
+        };
+        let ok = self
+            .sessions
+            .get_mut(&id)
+            .is_some_and(|s| s.owed.answer(node, user, path, now, last));
+        if ok {
+            self.on_transfer_request(id, m, now);
+        } else {
+            debug!(id, "answer to a request nobody made, dropped");
+        }
     }
 
     /// Whether a counted message of session `id` is within the flood limits. The node's own
