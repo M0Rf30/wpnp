@@ -503,15 +503,25 @@ impl Core {
             }
             ToPrimary::BrowseEnd(b) => self.on_browse_end(id, &b.peer, &b.user),
             ToPrimary::ListRequest(_) => self.on_list_request(id, now),
-            m @ (ToPrimary::RequestFile(_)
-            | ToPrimary::RequestPush(_)
-            | ToPrimary::UploadRefused(_)
-            | ToPrimary::UploadQueued(_)
-            | ToPrimary::UploadReady(_)) => {
+            ToPrimary::RequestFile(r) => {
                 if self.flood_ok(id, now) {
-                    self.on_transfer_request(id, m, now);
+                    self.on_transfer_request(id, ToPrimary::RequestFile(r), now);
+                } else {
+                    self.refuse_busy(id, r.node, r.user, r.path);
                 }
             }
+            ToPrimary::RequestPush(r) => {
+                if self.flood_ok(id, now) {
+                    self.on_transfer_request(id, ToPrimary::RequestPush(r), now);
+                } else {
+                    self.refuse_busy(id, r.node, r.user, r.path);
+                }
+            }
+            // The answers to a request are not counted: the downloader waits for them, and
+            // they are bounded by the requests that were let through.
+            m @ (ToPrimary::UploadRefused(_)
+            | ToPrimary::UploadQueued(_)
+            | ToPrimary::UploadReady(_)) => self.on_transfer_request(id, m, now),
             // IDs the primary does not serve, and ones added later, are ignored (03-secondary §3).
             _ => debug!(id, "unhandled secondary message"),
         }
@@ -537,11 +547,14 @@ impl Core {
         });
     }
 
+    /// Whether a counted message of session `id` is within the flood limits. The node's own
+    /// user is trusted and never limited.
     fn flood_ok(&mut self, id: SessionId, now: Instant) -> bool {
+        let (max, window) = (self.env.cfg.flood_records, self.env.cfg.flood_window);
         let ok = self
             .sessions
             .get_mut(&id)
-            .is_some_and(|s| s.flood.admit(now));
+            .is_some_and(|s| s.local || s.flood.admit(now, max, window));
         if !ok {
             debug!(id, "flood guard: message dropped");
         }

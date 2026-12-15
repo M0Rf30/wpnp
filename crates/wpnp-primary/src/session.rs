@@ -14,9 +14,6 @@ const SEARCH_WINDOW: Duration = Duration::from_secs(60);
 const SAME_KEY: usize = 4;
 /// Entries of the recent-search table (04-primary §10.4).
 const RECENT: usize = 8;
-/// Flood guard: records kept and their age limit (04-primary §8.3).
-const FLOOD_RECORDS: usize = 5;
-const FLOOD_WINDOW: Duration = Duration::from_secs(10);
 
 /// The 10-slot, 60-second search limiter of one secondary.
 #[derive(Debug, Default)]
@@ -138,22 +135,29 @@ impl IndexBucket {
 
 /// Throttle for bursts of searches and messages. The spec disconnects a secondary that has more
 /// than 5 records in 10 s (04-primary §8.3); this node drops the excess message instead, which
-/// 04-primary allows ("implementations may treat it as a per-session throttle").
+/// 04-primary allows ("implementations may treat it as a per-session throttle"). The limits are
+/// [`NodeConfig::flood_records`](crate::NodeConfig::flood_records) and
+/// [`flood_window`](crate::NodeConfig::flood_window).
 #[derive(Debug, Default)]
 pub(crate) struct FloodGuard {
     records: VecDeque<Instant>,
 }
 
 impl FloodGuard {
-    pub(crate) fn admit(&mut self, now: Instant) -> bool {
+    /// Count a message at `now`; `false` (not counted) when `max` records of the last `window`
+    /// are already held. `max == 0` admits everything.
+    pub(crate) fn admit(&mut self, now: Instant, max: usize, window: Duration) -> bool {
+        if max == 0 {
+            return true;
+        }
         while self
             .records
             .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= FLOOD_WINDOW)
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
         {
             self.records.pop_front();
         }
-        if self.records.len() >= FLOOD_RECORDS {
+        if self.records.len() >= max {
             return false;
         }
         self.records.push_back(now);
@@ -336,10 +340,25 @@ mod tests {
     fn flood_guard_throttles() {
         let base = Instant::now();
         let mut g = FloodGuard::default();
+        let window = Duration::from_secs(10);
         for _ in 0..5 {
-            assert!(g.admit(base));
+            assert!(g.admit(base, 5, window));
         }
-        assert!(!g.admit(t(base, 9)));
-        assert!(g.admit(t(base, 10)));
+        assert!(!g.admit(t(base, 9), 5, window));
+        assert!(g.admit(t(base, 10), 5, window));
+    }
+
+    #[test]
+    fn flood_guard_follows_its_limits_and_zero_turns_it_off() {
+        let base = Instant::now();
+        let window = Duration::from_secs(10);
+        let mut g = FloodGuard::default();
+        assert!(g.admit(base, 2, window));
+        assert!(g.admit(base, 2, window));
+        assert!(!g.admit(base, 2, window));
+        let mut off = FloodGuard::default();
+        for _ in 0..100 {
+            assert!(off.admit(base, 0, window));
+        }
     }
 }

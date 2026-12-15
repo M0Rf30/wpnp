@@ -30,12 +30,20 @@ pub(crate) fn parse_keywords(keywords: &[u8], max_terms: usize) -> Option<Keywor
     (k.terms().len() <= max_terms && k.is_searchable()).then_some(k)
 }
 
+/// Bytes of a search term that count as one work unit per examined entry.
+const TERM_UNIT: usize = 64;
+
 impl Target {
-    /// Work units one examined entry costs: one per keyword term (each scans the path), one for a
-    /// digest.
+    /// Work units one examined entry costs: one per keyword term of up to [`TERM_UNIT`] bytes
+    /// (each scans the path; a longer term takes proportionally longer), one for a digest.
     pub(crate) fn weight(&self) -> u64 {
         match self {
-            Self::Keywords(k) => (k.terms().len() as u64).max(1),
+            Self::Keywords(k) => k
+                .terms()
+                .iter()
+                .map(|t| t.text.len().div_ceil(TERM_UNIT).max(1) as u64)
+                .sum::<u64>()
+                .max(1),
             Self::Digest(_) => 1,
         }
     }
@@ -269,6 +277,23 @@ mod tests {
             ));
         }
         ix
+    }
+
+    #[test]
+    fn a_long_term_costs_more_scan_work_than_a_short_one() {
+        let short = kw("blue song", MediaCode::Any).target;
+        assert_eq!(short.weight(), 2, "one unit per short term");
+        let phrase = format!("\"{}\"", "ab ".repeat(60).trim_end());
+        let long = kw(&phrase, MediaCode::Any).target;
+        let Target::Keywords(k) = &long else {
+            unreachable!()
+        };
+        assert_eq!(k.terms().len(), 1);
+        assert_eq!(
+            long.weight(),
+            k.terms()[0].text.len().div_ceil(TERM_UNIT) as u64
+        );
+        assert!(long.weight() >= 3, "a 179-byte phrase costs several units");
     }
 
     #[test]

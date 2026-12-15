@@ -286,8 +286,8 @@ pub struct NodeConfig {
     pub max_index_bytes_per_ip: usize,
     /// Searches of other nodes answered per second; the rest are dropped.
     pub remote_searches_per_second: u32,
-    /// Search work per second, in index entries examined times keyword terms (a digest search
-    /// costs one unit per entry). Searches of other nodes are dropped once three quarters of it
+    /// Search work per second, in index entries examined times keyword terms (a term longer
+    /// than 64 bytes counts once per 64 bytes; a digest search costs one unit per entry). Searches of other nodes are dropped once three quarters of it
     /// are used; the rest is kept for the node's own secondaries, whose searches stop when it is
     /// gone. One search uses at most a quarter of it and resumes where the previous one stopped.
     pub search_scan_budget_per_second: u64,
@@ -312,6 +312,15 @@ pub struct NodeConfig {
     /// Datagrams the node accepts per second from one IP address; the excess is dropped
     /// (default 500).
     pub udp_datagrams_per_ip_per_second: u32,
+    /// Flood guard: messages (searches, whois, browse, private messages and transfer requests)
+    /// one remote secondary may send within [`flood_window`](Self::flood_window) (default 5);
+    /// the excess is dropped, and a dropped file or push request is answered with a "server is
+    /// busy" failure. The node's own local user is exempt, and so are the answers a secondary
+    /// gives to a request (`UploadRefused`, `UploadQueued`, `UploadReady`). `0` turns the guard
+    /// off (04-primary §8.3).
+    pub flood_records: usize,
+    /// The window of the flood guard (default 10 s).
+    pub flood_window: Duration,
     /// Connections accepted but not yet classified and admitted, over all addresses (default
     /// 256). A connection beyond it is closed at once, so idle sockets cannot starve logins.
     pub max_pending_connections: usize,
@@ -375,6 +384,8 @@ impl NodeConfig {
             result_datagrams_per_origin_per_second: 80,
             link_frames_per_second: 1000,
             udp_datagrams_per_ip_per_second: 500,
+            flood_records: 5,
+            flood_window: Duration::from_secs(10),
             max_pending_connections: 256,
             max_pending_connections_per_ip: 8,
             event_capacity: 1024,

@@ -25,7 +25,8 @@ use wpnp_proto::chat::id::LIST_REQUEST;
 use wpnp_proto::chat::{Announce, ListEntry};
 use wpnp_proto::frame::Frame;
 use wpnp_proto::session::{FromPrimary, ToPrimary};
-use wpnp_proto::transfer::signal::{REQUEST_TIMED_OUT, RequestFile};
+use wpnp_proto::transfer::relay::Packet;
+use wpnp_proto::transfer::signal::{REQUEST_TIMED_OUT, RequestFile, UploadQueued};
 use wpnp_proto::types::{FileHash, FileInfo, MediaInfo, PeerId, RawString};
 use wpnp_proto::udp::tx::{Family, PmRequest, PmStatusReply, Step};
 use wpnp_proto::udp::{LegacyProbe, LinkConfirm, LinkProbe, TxPacket, UdpMessage};
@@ -341,6 +342,167 @@ async fn transfer_notices_are_relayed() {
 
     a.shutdown().await;
     b.shutdown().await;
+}
+
+const BUSY: &[u8] = b"The server is busy. Try again later.";
+
+fn file_request(to: &UserRef, i: usize) -> Frame {
+    ToPrimary::RequestFile(RequestFile {
+        node: to.peer.clone(),
+        user: to.user.clone(),
+        path: RawString::new(format!("x\\song{i}.mp3")).unwrap(),
+        queue: false,
+    })
+    .to_frame()
+    .unwrap()
+}
+
+/// The `UploadRequest`s that arrive within `window`.
+async fn upload_requests(events: &mut SecondaryEvents, window: Duration) -> usize {
+    let mut n = 0;
+    let _ = timeout(window, async {
+        while let Some(e) = events.recv().await {
+            n += usize::from(matches!(
+                e,
+                SecondaryEvent::Message(FromPrimary::UploadRequest(_))
+            ));
+        }
+    })
+    .await;
+    n
+}
+
+#[tokio::test]
+async fn a_flooding_secondary_is_told_the_node_is_busy_but_the_local_user_is_not_limited() {
+    let (a, b) = mesh().await;
+    let (sb, mut eb) = login(&b, "bobby123", Vec::new()).await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    let (local, _levents) = a.local_user().await.unwrap();
+    tokio::time::sleep(ms(200)).await;
+    let bob = user_on(&b, &sb);
+
+    // Seven requests in a burst: five are relayed, the other two are refused at once.
+    for i in 0..7 {
+        sa.send_frame(file_request(&bob, i)).unwrap();
+    }
+    for _ in 0..2 {
+        let f = next_event(&mut ea, |e| match e {
+            SecondaryEvent::Message(FromPrimary::TransferFailure(x)) => Some(x),
+            _ => None,
+        })
+        .await;
+        assert_eq!(f.status.as_bytes(), BUSY);
+        assert_eq!(f.user, bob.user);
+    }
+    assert_eq!(upload_requests(&mut eb, ms(700)).await, 5);
+
+    // The node's own user is trusted: all twelve go through.
+    for i in 0..12 {
+        local.send_frame(file_request(&bob, i)).unwrap();
+    }
+    assert_eq!(upload_requests(&mut eb, ms(1500)).await, 12);
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_answers_to_requests_are_not_counted_by_the_flood_guard() {
+    let (a, b) = mesh().await;
+    let (sb, _eb) = login(&b, "bobby123", Vec::new()).await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    tokio::time::sleep(ms(200)).await;
+    let alice = user_on(&a, &sa);
+
+    for i in 0..9_u32 {
+        let queued = UploadQueued {
+            node: alice.peer.clone(),
+            user: alice.user.clone(),
+            path: RawString::new(format!("x\\song{i}.mp3")).unwrap(),
+            position: 1 + i,
+        };
+        sb.send_frame(ToPrimary::UploadQueued(queued).to_frame().unwrap())
+            .unwrap();
+    }
+    for _ in 0..9 {
+        next_event(&mut ea, |e| match e {
+            SecondaryEvent::Message(FromPrimary::QueuePosition(p)) => Some(p),
+            _ => None,
+        })
+        .await;
+    }
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_flood_limits_are_configurable() {
+    let a = start_tuned(
+        A_IP,
+        "nodea",
+        &[],
+        limits(),
+        None,
+        |c| {
+            c.flood_records = 2;
+            c.flood_window = Duration::from_secs(60);
+        },
+        None,
+    )
+    .await;
+    let (sa, mut ea) = login(&a, "alice123", Vec::new()).await;
+    let ghost = UserRef::new(
+        PeerId::new(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 9), 9)),
+        sa.info().user_name.clone(),
+    );
+    for i in 0..3 {
+        sa.send_frame(file_request(&ghost, i)).unwrap();
+    }
+    // The third is refused at once; the other two end with the timeout notice much later.
+    let first = next_event(&mut ea, |e| match e {
+        SecondaryEvent::Message(FromPrimary::TransferFailure(x)) => Some(x),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first.status.as_bytes(), BUSY);
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_address_cannot_fill_the_table_of_transfer_challenges() {
+    let n = start_with(A_IP, "nodea", &[], limits(), None).await;
+    let to = n.udp_addr();
+    let greedy = UdpSocket::bind(SocketAddrV4::new(B_IP, 0)).await.unwrap();
+    let offer = |i: u32| {
+        // The first random byte does not reach the token (§9).
+        let tok_a = udp_token_generate(0x41, [0, i as u8, (i >> 8) as u8, 0]);
+        udp_encode(
+            [9, 8, 7, 6],
+            &UdpMessage::Transfer(Packet::Offer { tok_a })
+                .to_bytes()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    for i in 0..100 {
+        greedy.send_to(&offer(i), to).await.unwrap();
+    }
+    let mut challenges = 0;
+    let mut buf = vec![0u8; 2048];
+    while let Ok(Ok(_)) = timeout(ms(500), greedy.recv_from(&mut buf)).await {
+        challenges += 1;
+    }
+    assert_eq!(challenges, 32, "challenges one address was given");
+    // Another address is not affected by what the first one holds.
+    let other = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 0))
+        .await
+        .unwrap();
+    other.send_to(&offer(1000), to).await.unwrap();
+    assert!(
+        timeout(ms(1000), other.recv_from(&mut buf)).await.is_ok(),
+        "no challenge for another address"
+    );
+    n.shutdown().await;
 }
 
 struct Room;

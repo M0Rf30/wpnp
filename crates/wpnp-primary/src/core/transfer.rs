@@ -14,8 +14,13 @@ use wpnp_proto::transfer::{TransferFailure, UploadCancelled};
 use wpnp_proto::types::{PeerId, RawString, UserName};
 use wpnp_proto::udp::{Token, UdpMessage};
 
+use super::txn::BUSY;
 use super::{Core, SessionId};
 use crate::events::NodeMetrics;
+
+/// Challenges (`m_in` records) one source address may hold; the table as a whole holds
+/// [`MAX_CHALLENGES`].
+const MAX_CHALLENGES_PER_IP: usize = 32;
 
 /// What the initiator's secondary is told when its request is never answered.
 pub(crate) enum Fail {
@@ -175,6 +180,24 @@ impl Core {
         }
     }
 
+    /// Tell the secondary `session` that its request was not taken because it sent too many
+    /// messages (`0x1FA4`), so the download fails at once instead of waiting for a timeout.
+    pub(super) fn refuse_busy(
+        &mut self,
+        session: SessionId,
+        node: PeerId,
+        user: UserName,
+        path: RawString,
+    ) {
+        let msg = FromPrimary::TransferFailure(TransferFailure {
+            node,
+            user,
+            path,
+            status: Self::raw(BUSY),
+        });
+        self.send_to_secondary(session, &msg);
+    }
+
     /// Hand a body to the local user it addresses; `false` when there is no such user or the
     /// message could not be passed on (it does not encode, or the secondary's queue is full or
     /// gone). Only `true` may be acknowledged with a `D`; otherwise the sender's record stays
@@ -205,7 +228,10 @@ impl Core {
                     e.touched = now;
                     e.tok_b
                 } else {
-                    if self.m_in.len() >= MAX_CHALLENGES {
+                    // The offer proves nothing about its source yet: one address gets a share
+                    // of the table, so it cannot starve the challenges of the others.
+                    let from_ip = self.m_in.keys().filter(|k| k.0.ip() == from.ip()).count();
+                    if from_ip >= MAX_CHALLENGES_PER_IP || self.m_in.len() >= MAX_CHALLENGES {
                         return;
                     }
                     let tok_b = Self::new_token();

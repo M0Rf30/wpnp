@@ -51,7 +51,7 @@ const BACKLOG_HIGH: usize = 512;
 const MAX_LOCAL_BROWSES: usize = 2;
 const TIMED_OUT: &str = "Request timed out.";
 /// What a browser is told when the node cannot hold another listing for it.
-const BUSY: &str = "The server is busy. Try again later.";
+pub(super) const BUSY: &str = "The server is busy. Try again later.";
 
 pub(crate) struct WhoisOut {
     pub(crate) session: SessionId,
